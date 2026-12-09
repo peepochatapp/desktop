@@ -344,6 +344,61 @@ pub fn apply_emote_suggestion(
     }
 }
 
+pub fn tab_complete<F>(
+    text: &str,
+    cursor: usize,
+    state: Option<&EmoteTabCompleterState>,
+    reverse: bool,
+    find_matches: F,
+) -> Option<(AppliedSuggestion, EmoteTabCompleterState)>
+where
+    F: FnOnce(&str) -> Vec<Arc<CatalogEmote>>,
+{
+    let (matches, index, replace_range) = match state {
+        Some(tab) if is_tab_state_current(state, text, cursor) => {
+            if tab.matches.is_empty() {
+                return None;
+            }
+            let index = if reverse {
+                prev_suggestion_index(tab.index, tab.matches.len())
+            } else {
+                next_suggestion_index(tab.index, tab.matches.len())
+            };
+            (tab.matches.clone(), index, tab.replace_range.clone())
+        }
+        _ => {
+            let range = get_search_range(text, cursor);
+            if clamp_floor_char_boundary(text, cursor) == range.start {
+                return None;
+            }
+            let word = get_word_at_cursor(text, cursor)?;
+            let query = word.word.strip_suffix(' ').unwrap_or(&word.word);
+            if query.trim().is_empty() {
+                return None;
+            }
+            let matches = find_matches(query);
+            if matches.is_empty() {
+                return None;
+            }
+            let index = if reverse { matches.len() - 1 } else { 0 };
+            (matches, index, word.range)
+        }
+    };
+
+    let replace_start = replace_range.start;
+    let applied = apply_emote_suggestion(text, Some(replace_range), &matches[index].code, true);
+    let next_range = replace_start..applied.caret;
+    let expected_word = applied.value[next_range.clone()].to_owned();
+    let next_state = EmoteTabCompleterState {
+        matches,
+        index,
+        replace_range: next_range,
+        expected_word,
+    };
+
+    Some((applied, next_state))
+}
+
 pub fn insert_emote_at_end(text: &str, code: &str) -> String {
     if text.is_empty() {
         return format!("{code} ");
@@ -691,5 +746,297 @@ mod tests {
         assert_eq!(insert_emote_at_end("", "Kappa"), "Kappa ");
         assert_eq!(insert_emote_at_end("hi", "Kappa"), "hi Kappa ");
         assert_eq!(insert_emote_at_end("hi ", "Kappa"), "hi Kappa ");
+    }
+
+    fn tab_matcher(emotes: &[Arc<CatalogEmote>]) -> impl Fn(&str) -> Vec<Arc<CatalogEmote>> + '_ {
+        move |word| {
+            find_tab_emote_matches(
+                emotes,
+                word,
+                EmoteCompletionSearchMode::StartsWith,
+                EMOTE_COMPLETION_MAX_SUGGESTIONS,
+            )
+        }
+    }
+
+    #[test]
+    fn tab_complete_first_press_and_forward_cycling_wraps() {
+        let mut emotes = sample_emotes();
+        emotes.push(emote("KappaClaus", EmoteProvider::Bttv));
+        let matcher = tab_matcher(&emotes);
+
+        let (applied, state) = tab_complete("Ka", 2, None, false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "Kappa ".to_string(),
+                caret: 6,
+            }
+        );
+        assert_eq!(state.index, 0);
+        assert_eq!(state.replace_range, 0..6);
+        assert_eq!(state.expected_word, "Kappa ");
+        assert_eq!(
+            codes(&state.matches),
+            vec!["Kappa", "KappaClaus", "KappaPride"]
+        );
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), false, |_| {
+                panic!("should reuse active tab matches")
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "KappaClaus ".to_string(),
+                caret: 11,
+            }
+        );
+        assert_eq!(state.index, 1);
+        assert_eq!(state.replace_range, 0..11);
+        assert_eq!(state.expected_word, "KappaClaus ");
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), false, |_| {
+                panic!("should reuse active tab matches")
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "KappaPride ".to_string(),
+                caret: 11,
+            }
+        );
+        assert_eq!(state.index, 2);
+        assert_eq!(state.replace_range, 0..11);
+        assert_eq!(state.expected_word, "KappaPride ");
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), false, |_| {
+                panic!("should reuse active tab matches")
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "Kappa ".to_string(),
+                caret: 6,
+            }
+        );
+        assert_eq!(state.index, 0);
+        assert_eq!(state.replace_range, 0..6);
+        assert_eq!(state.expected_word, "Kappa ");
+    }
+
+    #[test]
+    fn tab_complete_reverse_starts_at_last_and_cycles_backwards() {
+        let mut emotes = sample_emotes();
+        emotes.push(emote("KappaClaus", EmoteProvider::Bttv));
+        let matcher = tab_matcher(&emotes);
+
+        let (applied, state) = tab_complete("Ka", 2, None, true, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "KappaPride ".to_string(),
+                caret: 11,
+            }
+        );
+        assert_eq!(state.index, 2);
+        assert_eq!(state.replace_range, 0..11);
+        assert_eq!(state.expected_word, "KappaPride ");
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), true, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "KappaClaus ".to_string(),
+                caret: 11,
+            }
+        );
+        assert_eq!(state.index, 1);
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), true, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "Kappa ".to_string(),
+                caret: 6,
+            }
+        );
+        assert_eq!(state.index, 0);
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), true, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "KappaPride ".to_string(),
+                caret: 11,
+            }
+        );
+        assert_eq!(state.index, 2);
+    }
+
+    #[test]
+    fn tab_complete_in_middle_of_sentence_preserves_single_space_and_cycles() {
+        let emotes = sample_emotes();
+        let matcher = tab_matcher(&emotes);
+
+        let (applied, state) = tab_complete("hello Ka world", 8, None, false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "hello Kappa world".to_string(),
+                caret: 12,
+            }
+        );
+        assert_eq!(state.replace_range, 6..12);
+        assert_eq!(state.expected_word, "Kappa ");
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "hello KappaPride world".to_string(),
+                caret: 17,
+            }
+        );
+        assert_eq!(state.replace_range, 6..17);
+        assert_eq!(state.expected_word, "KappaPride ");
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "hello Kappa world".to_string(),
+                caret: 12,
+            }
+        );
+        assert_eq!(state.replace_range, 6..12);
+        assert_eq!(state.expected_word, "Kappa ");
+    }
+
+    #[test]
+    fn tab_complete_starts_new_sequence_after_edit() {
+        let emotes = sample_emotes();
+        let matcher = tab_matcher(&emotes);
+
+        let (_, prev_state) = tab_complete("Ka", 2, None, false, &matcher).unwrap();
+
+        let edited = "Kappa cat";
+        let (applied, next_state) =
+            tab_complete(edited, edited.len(), Some(&prev_state), false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "Kappa catJAM ".to_string(),
+                caret: 13,
+            }
+        );
+        assert_eq!(next_state.index, 0);
+        assert_eq!(next_state.replace_range, 6..13);
+        assert_eq!(next_state.expected_word, "catJAM ");
+        assert_eq!(codes(&next_state.matches), vec!["catJAM"]);
+
+        let replaced = "KEK";
+        let (applied, next_state) =
+            tab_complete(replaced, replaced.len(), Some(&prev_state), false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "KEKW ".to_string(),
+                caret: 5,
+            }
+        );
+        assert_eq!(next_state.replace_range, 0..5);
+        assert_eq!(next_state.expected_word, "KEKW ");
+    }
+
+    #[test]
+    fn tab_complete_strips_single_trailing_space_on_fresh_sequence() {
+        let emotes = sample_emotes();
+        let matcher = tab_matcher(&emotes);
+
+        let (applied, state) = tab_complete("Ka ", 3, None, false, |query| {
+            assert_eq!(query, "Ka");
+            matcher(query)
+        })
+        .unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "Kappa ".to_string(),
+                caret: 6,
+            }
+        );
+        assert_eq!(state.replace_range, 0..6);
+        assert_eq!(state.expected_word, "Kappa ");
+    }
+
+    #[test]
+    fn tab_complete_returns_none_at_word_start_empty_blank_or_no_matches() {
+        let emotes = sample_emotes();
+        let matcher = tab_matcher(&emotes);
+
+        assert_eq!(tab_complete("", 0, None, false, &matcher), None);
+        assert_eq!(tab_complete("Ka", 0, None, false, &matcher), None);
+        assert_eq!(tab_complete("hello world", 0, None, false, &matcher), None);
+        assert_eq!(tab_complete("   ", 2, None, false, &matcher), None);
+        assert_eq!(tab_complete("xyz", 3, None, false, &matcher), None);
+
+        let empty_state = EmoteTabCompleterState {
+            matches: Vec::new(),
+            index: 0,
+            replace_range: 0..6,
+            expected_word: "Kappa ".to_string(),
+        };
+        assert_eq!(
+            tab_complete("Kappa ", 6, Some(&empty_state), false, &matcher),
+            None
+        );
+    }
+
+    #[test]
+    fn tab_complete_handles_multibyte_prefix_byte_offsets() {
+        let emotes = sample_emotes();
+        let matcher = tab_matcher(&emotes);
+        let text = "héllo Ka";
+        let prefix_len = "héllo ".len();
+
+        let (applied, state) = tab_complete(text, text.len(), None, false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "héllo Kappa ".to_string(),
+                caret: prefix_len + "Kappa ".len(),
+            }
+        );
+        assert_eq!(
+            state.replace_range,
+            prefix_len..(prefix_len + "Kappa ".len())
+        );
+        assert_eq!(state.expected_word, "Kappa ");
+
+        let (applied, state) =
+            tab_complete(&applied.value, applied.caret, Some(&state), false, &matcher).unwrap();
+        assert_eq!(
+            applied,
+            AppliedSuggestion {
+                value: "héllo KappaPride ".to_string(),
+                caret: prefix_len + "KappaPride ".len(),
+            }
+        );
+        assert_eq!(
+            state.replace_range,
+            prefix_len..(prefix_len + "KappaPride ".len())
+        );
+        assert_eq!(state.expected_word, "KappaPride ");
     }
 }

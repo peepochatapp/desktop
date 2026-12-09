@@ -4,15 +4,15 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::FluentBuilder,
     px,
 };
 use peepochat_emotes::completion::{
     ColonCompletionOptions, EmoteCompletionSearchMode, EmoteTabCompleterState,
     apply_emote_suggestion, find_colon_emote_suggestions, find_tab_emote_matches,
-    get_word_at_cursor, insert_emote_at_end, is_tab_state_current, next_suggestion_index,
-    prev_suggestion_index,
+    insert_emote_at_end, is_tab_state_current, next_suggestion_index, prev_suggestion_index,
+    tab_complete,
 };
 use peepochat_model::{CatalogEmote, ChatMessage};
 
@@ -109,6 +109,17 @@ impl Composer {
                 }),
                 cx.observe(&session, |_, _, cx| cx.notify()),
             ];
+        let input_focus = input.read(cx).focus_handle(cx);
+        let weak = cx.weak_entity();
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if !input_focus.is_focused(window) {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.on_keystroke(&event.keystroke, window, cx)
+            });
+        }));
         let mut composer = Self {
             login,
             room,
@@ -244,61 +255,24 @@ impl Composer {
         cx.notify();
     }
 
-    fn tab_complete(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn tab_complete(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value().to_string();
         let cursor = self.input.read(cx).cursor();
-        let state = if is_tab_state_current(self.tab.as_ref(), &value, cursor) {
-            let mut state = self.tab.take().expect("tab state checked above");
-            state.index = if reverse {
-                prev_suggestion_index(state.index, state.matches.len())
-            } else {
-                next_suggestion_index(state.index, state.matches.len())
-            };
-            state
-        } else {
-            let Some(word) = get_word_at_cursor(&value, cursor) else {
-                return false;
-            };
+        let completed = tab_complete(&value, cursor, self.tab.as_ref(), reverse, |word| {
             let mut matches = find_tab_emote_matches(
                 &self.candidates(cx),
-                &word.word,
+                word,
                 EmoteCompletionSearchMode::StartsWith,
                 TAB_MATCH_LIMIT,
             );
-            matches.extend(self.chatter_matches(&word.word, cx));
-            if matches.is_empty() {
-                return false;
-            }
-            EmoteTabCompleterState {
-                index: if reverse { matches.len() - 1 } else { 0 },
-                matches,
-                replace_range: word.range,
-                expected_word: String::new(),
-            }
-        };
-        let Some(choice) = state.matches.get(state.index).cloned() else {
-            return false;
-        };
-        let applied = apply_emote_suggestion(
-            &value,
-            Some(state.replace_range.clone()),
-            &choice.code,
-            true,
-        );
-        let end = state.replace_range.start + choice.code.len();
-        let replace_range = state.replace_range.start..end;
-        let expected_word = applied
-            .value
-            .get(replace_range.clone())
-            .unwrap_or_default()
-            .to_owned();
-        self.set_text(applied.value, applied.caret, window, cx);
-        self.tab = Some(EmoteTabCompleterState {
-            replace_range,
-            expected_word,
-            ..state
+            matches.extend(self.chatter_matches(word, cx));
+            matches
         });
-        true
+        let Some((applied, state)) = completed else {
+            return;
+        };
+        self.set_text(applied.value, applied.caret, window, cx);
+        self.tab = Some(state);
     }
 
     fn chatter_matches(&self, word: &str, cx: &App) -> Vec<Arc<CatalogEmote>> {
@@ -337,9 +311,12 @@ impl Composer {
             .collect()
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let modifiers = &event.keystroke.modifiers;
+    fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let key = keystroke.key.as_str();
+        let modifiers = &keystroke.modifiers;
+        if modifiers.platform || modifiers.function {
+            return;
+        }
         let colon_open = !self.colon.suggestions.is_empty();
         match key {
             "tab" if !modifiers.control && !modifiers.alt => {
@@ -351,24 +328,24 @@ impl Composer {
                     self.tab_complete(modifiers.shift, window, cx);
                 }
             }
-            "up" if colon_open => {
+            "up" if colon_open && !modifiers.modified() => {
                 cx.stop_propagation();
                 self.colon.current =
                     prev_suggestion_index(self.colon.current, self.colon.suggestions.len());
                 cx.notify();
             }
-            "down" if colon_open => {
+            "down" if colon_open && !modifiers.modified() => {
                 cx.stop_propagation();
                 self.colon.current =
                     next_suggestion_index(self.colon.current, self.colon.suggestions.len());
                 cx.notify();
             }
-            "enter" if colon_open && !modifiers.shift => {
+            "enter" if colon_open && !modifiers.modified() => {
                 cx.stop_propagation();
                 let index = self.colon.current;
                 self.apply_colon(index, window, cx);
             }
-            "escape" => {
+            "escape" if !modifiers.modified() => {
                 if colon_open {
                     cx.stop_propagation();
                     self.colon = ColonState::default();
@@ -631,7 +608,6 @@ impl Render for Composer {
                                     .border_1()
                                     .border_color(palette.border.opacity(0.5))
                                     .bg(palette.input.opacity(0.3))
-                                    .capture_key_down(cx.listener(Self::on_key_down))
                                     .child(
                                         Textarea::new(&self.input)
                                             .appearance(false)
