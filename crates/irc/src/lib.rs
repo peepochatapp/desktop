@@ -1,4 +1,5 @@
 pub mod backoff;
+pub mod chatters;
 pub mod client;
 pub mod join_queue;
 pub mod line;
