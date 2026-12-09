@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FollowMode, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState,
-    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, WeakEntity, Window, div, list, prelude::FluentBuilder, px,
+    Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity,
+    EventEmitter, FocusHandle, Focusable, FollowMode, FontWeight, HitboxBehavior,
+    InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, list,
+    point, prelude::FluentBuilder, px,
 };
 use peepochat_config::AppConfig;
 use peepochat_model::{ChatMessage, TimelineEntry, TimelineItem};
@@ -23,6 +25,7 @@ use super::row::{
     BodyModel, ModerationContext, RowCallbacks, RowEnv, RowState, UserTarget, build_chat_body,
     build_system_details, lucide,
 };
+use super::selection::{ChatSelection, Granularity};
 use super::user_card::{UserCard, UserCardEvent};
 use crate::images::{ImageStore, remote_image};
 use crate::session::{Room, RoomStatus, Session, SessionEvent};
@@ -44,6 +47,10 @@ pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
 
 const CHATLOGS_URL: &str = "https://logs.rcw.lol";
 const LIST_OVERDRAW: f32 = 600.;
+const SELECTION_SCROLL_MAX: f32 = 24.;
+pub const SELECTION_KEY_CONTEXT: &str = "ChatPane";
+
+gpui_kit::actions!(chat_pane, [CopySelection, ClearSelection]);
 
 pub enum PaneEvent {
     RemoveFromSplit(String),
@@ -141,6 +148,10 @@ pub struct ChatPane {
     resume: Option<ResumeScroll>,
     focus_handle: FocusHandle,
     uptime_task: Option<Task<()>>,
+    selection: ChatSelection,
+    row_ids: Vec<SharedString>,
+    selection_pointer: Option<Point<Pixels>>,
+    messages_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -188,8 +199,15 @@ impl ChatPane {
         ];
         let config = session.read(cx).config().clone();
         let callbacks = Self::callbacks(&login, &session, cx);
+        let selection = ChatSelection::default();
         let env = Rc::new(Self::build_env(
-            &config, &session, &room, callbacks, window, cx,
+            &config,
+            &session,
+            &room,
+            callbacks,
+            selection.clone(),
+            window,
+            cx,
         ));
         Self {
             login,
@@ -214,6 +232,10 @@ impl ChatPane {
             resume: None,
             focus_handle: cx.focus_handle(),
             uptime_task: None,
+            selection,
+            row_ids: Vec::new(),
+            selection_pointer: None,
+            messages_bounds: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -343,6 +365,7 @@ impl ChatPane {
         session: &Entity<Session>,
         room: &Entity<Room>,
         callbacks: Rc<RowCallbacks>,
+        selection: ChatSelection,
         window: &Window,
         cx: &App,
     ) -> RowEnv {
@@ -384,6 +407,7 @@ impl ChatPane {
             scale_factor: window.scale_factor(),
             callbacks,
             name_colors: RefCell::new(HashMap::new()),
+            selection,
         }
     }
 
@@ -430,6 +454,7 @@ impl ChatPane {
             &self.session,
             &self.room,
             callbacks,
+            self.selection.clone(),
             window,
             cx,
         ));
@@ -462,12 +487,22 @@ impl ChatPane {
     }
 
     fn sync_entries(&mut self, cx: &App) {
-        let room = self.room.read(cx);
-        let revision = room.timeline.revision();
+        let revision = self.room.read(cx).timeline.revision();
         if self.seen_revision == Some(revision) {
             return;
         }
         self.seen_revision = Some(revision);
+        self.apply_timeline(cx);
+        self.row_ids = self
+            .entries
+            .iter()
+            .map(|entry| SharedString::from(entry.item.id().to_owned()))
+            .collect();
+        self.selection.set_order(self.row_ids.iter().cloned());
+    }
+
+    fn apply_timeline(&mut self, cx: &App) {
+        let room = self.room.read(cx);
         let items = room.timeline.items();
         let new_ids: HashSet<&str> = items.iter().map(TimelineItem::id).collect();
         let old_ids: HashSet<String> = self
@@ -637,6 +672,147 @@ impl ChatPane {
             ping_range: entry.ping.clone(),
         };
         self.env.render_item(&entry.item, body.as_deref(), &state)
+    }
+
+    fn begin_selection(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(point) = self.selection.hit(event.position) else {
+            if self.selection.clear() {
+                cx.notify();
+            }
+            return;
+        };
+        if event.modifiers.shift && self.selection.has_selection() {
+            self.selection.resume(point);
+        } else {
+            let granularity = match event.click_count {
+                0 | 1 => Granularity::Character,
+                2 => Granularity::Word,
+                _ => Granularity::Flow,
+            };
+            self.selection.start(point, granularity);
+        }
+        self.selection_pointer = Some(event.position);
+        cx.notify();
+    }
+
+    fn drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.selection_pointer = Some(position);
+        let target = match self.messages_bounds.get() {
+            Some(bounds) => point(
+                position.x,
+                position.y.clamp(bounds.top(), bounds.bottom() - px(1.)),
+            ),
+            None => position,
+        };
+        if let Some(point) = self.selection.hit(target)
+            && self.selection.extend(point)
+        {
+            cx.notify();
+        }
+    }
+
+    fn end_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_pointer = None;
+        if self.selection.finish() {
+            if self.selection.has_selection() {
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn step_selection_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection.is_selecting() {
+            return;
+        }
+        let (Some(pointer), Some(bounds)) = (self.selection_pointer, self.messages_bounds.get())
+        else {
+            return;
+        };
+        let overshoot = if pointer.y < bounds.top() {
+            pointer.y - bounds.top()
+        } else if pointer.y > bounds.bottom() {
+            pointer.y - bounds.bottom()
+        } else {
+            return;
+        };
+        let step = overshoot.clamp(px(-SELECTION_SCROLL_MAX), px(SELECTION_SCROLL_MAX));
+        self.list.scroll_by(step);
+        self.drag_selection(pointer, cx);
+        window.request_animation_frame();
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selection.has_selection() {
+            cx.propagate();
+            return;
+        }
+        let entries = &self.entries;
+        let text = self.selection.copy_text(&self.row_ids, |index| {
+            entries
+                .get(index)
+                .map_or_else(String::new, |entry| match &entry.item.entry {
+                    TimelineEntry::Chat(message) => {
+                        format!("{}: {}", message.display_name, message.text)
+                    }
+                    TimelineEntry::System(message) => message.text.clone(),
+                })
+        });
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn render_selection_listener(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bounds_cell = self.messages_bounds.clone();
+        let pane = cx.weak_entity();
+        canvas(
+            move |bounds, window, _| {
+                bounds_cell.set(Some(bounds));
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |_, hitbox, window, _| {
+                let down = pane.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && hitbox.is_hovered(window)
+                    {
+                        let _ = down.update(cx, |pane, cx| {
+                            pane.begin_selection(event, cx);
+                            if pane.selection.has_selection() {
+                                window.focus(&pane.focus_handle, cx);
+                            }
+                        });
+                    }
+                });
+                let moved = pane.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let _ = moved.update(cx, |pane, cx| {
+                        if !pane.selection.is_selecting() {
+                            return;
+                        }
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            pane.drag_selection(event.position, cx);
+                        } else {
+                            pane.end_selection(window, cx);
+                        }
+                    });
+                });
+                let up = pane.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = up.update(cx, |pane, cx| pane.end_selection(window, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
     }
 
     fn resume_scroll(&mut self, cx: &mut Context<Self>) {
@@ -1045,6 +1221,8 @@ impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_env(window, cx);
         self.sync_entries(cx);
+        self.selection.begin_frame();
+        self.step_selection_scroll(window, cx);
         self.step_resume_scroll(window);
         self.refresh_bodies(cx);
         let live = self.room.read(cx).stream.is_some();
@@ -1071,6 +1249,15 @@ impl Render for ChatPane {
         div()
             .id(SharedString::from(format!("pane-{}", self.login)))
             .track_focus(&self.focus_handle)
+            .key_context(SELECTION_KEY_CONTEXT)
+            .on_action(cx.listener(|pane, _: &CopySelection, _, cx| pane.copy_selection(cx)))
+            .on_action(cx.listener(|pane, _: &ClearSelection, _, cx| {
+                if pane.selection.clear() {
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .size_full()
             .relative()
             .min_h_0()
@@ -1087,6 +1274,7 @@ impl Render for ChatPane {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .child(self.render_selection_listener(cx))
                     .child(messages)
                     .when(paused, |this| {
                         this.child(

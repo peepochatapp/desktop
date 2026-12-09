@@ -50,6 +50,16 @@ macro_rules! secondary {
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("t"), AddChannel, None),
+        KeyBinding::new(
+            secondary!("c"),
+            crate::chat::pane::CopySelection,
+            Some(crate::chat::pane::SELECTION_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "escape",
+            crate::chat::pane::ClearSelection,
+            Some(crate::chat::pane::SELECTION_KEY_CONTEXT),
+        ),
         KeyBinding::new(secondary!("."), ToggleSettings, None),
         KeyBinding::new(secondary!("."), ToggleSettings, Some("Input")),
         KeyBinding::new(secondary!(","), ToggleSettings, None),

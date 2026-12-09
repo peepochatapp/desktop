@@ -5,4 +5,5 @@ pub mod inline_flow;
 pub mod pane;
 pub mod presentation;
 pub mod row;
+pub mod selection;
 pub mod user_card;

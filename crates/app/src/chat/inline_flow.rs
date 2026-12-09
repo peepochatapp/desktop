@@ -7,7 +7,11 @@ use gpui_kit::{
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, font, point, px, size,
+    Window, fill, font, point, px, size,
+};
+
+use super::selection::{
+    ChatSelection, FlowGeometry, FragmentCarets, FragmentGeometry, LineGeometry,
 };
 
 pub type FlowClickHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -111,6 +115,7 @@ impl TextSpan {
 }
 
 pub struct Atom {
+    pub copy_text: SharedString,
     pub width: Pixels,
     pub height: Pixels,
     pub margin_left: Pixels,
@@ -122,6 +127,7 @@ pub struct Atom {
 impl Atom {
     pub fn new(width: Pixels, height: Pixels, element: impl IntoElement) -> Self {
         Self {
+            copy_text: SharedString::default(),
             width,
             height,
             margin_left: Pixels::ZERO,
@@ -129,6 +135,11 @@ impl Atom {
             margin_y: Pixels::ZERO,
             element: element.into_any_element(),
         }
+    }
+
+    pub fn copy_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.copy_text = text.into();
+        self
     }
 
     pub fn margin_x(mut self, left: Pixels, right: Pixels) -> Self {
@@ -272,9 +283,17 @@ pub struct FlowShared {
     layout: Option<FlowLayout>,
 }
 
+pub struct FlowSelectable {
+    pub selection: ChatSelection,
+    pub row: SharedString,
+    pub flow: u32,
+    pub color: Hsla,
+}
+
 pub struct InlineFlow {
     id: ElementId,
     items: Vec<FlowItem>,
+    selectable: Option<FlowSelectable>,
     font_family: SharedString,
     font_size: Pixels,
     line_height: Pixels,
@@ -289,6 +308,7 @@ pub fn inline_flow(
     InlineFlow {
         id: id.into(),
         items: Vec::new(),
+        selectable: None,
         font_family: font_family.into(),
         font_size,
         line_height,
@@ -299,6 +319,24 @@ impl InlineFlow {
     pub fn items(mut self, items: impl IntoIterator<Item = FlowItem>) -> Self {
         self.items.extend(items);
         self
+    }
+
+    pub fn selectable(mut self, selectable: FlowSelectable) -> Self {
+        self.selectable = Some(selectable);
+        self
+    }
+
+    fn copy_offsets(&self) -> (String, Vec<usize>) {
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            starts.push(text.len());
+            match item {
+                FlowItem::Text(span) => text.push_str(&span.text),
+                FlowItem::Atom(atom) => text.push_str(&atom.copy_text),
+            }
+        }
+        (text, starts)
     }
 
     fn text_runs(&self, span: &TextSpan, hovered: bool) -> Vec<TextRun> {
@@ -336,6 +374,7 @@ impl InlineFlow {
 pub struct FlowPrepaint {
     layout: FlowLayout,
     hitboxes: Vec<(usize, Hitbox)>,
+    text_hitbox: Option<Hitbox>,
 }
 
 impl Element for InlineFlow {
@@ -411,6 +450,10 @@ impl Element for InlineFlow {
             let mut state = shared.borrow_mut();
             ensure_layout(&mut state, bounds.size.width, window, cx).clone()
         };
+        let text_hitbox = self
+            .selectable
+            .is_some()
+            .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
         let mut hitboxes = Vec::new();
         for line in &layout.lines {
             for fragment in &line.fragments {
@@ -450,7 +493,11 @@ impl Element for InlineFlow {
                 }
             }
         }
-        FlowPrepaint { layout, hitboxes }
+        FlowPrepaint {
+            layout,
+            hitboxes,
+            text_hitbox,
+        }
     }
 
     fn paint(
@@ -470,8 +517,22 @@ impl Element for InlineFlow {
             .map(|(item, _)| *item)
             .collect();
 
+        let (copy_text, starts) = self.copy_offsets();
+        let selected = self.selectable.as_ref().and_then(|selectable| {
+            selectable
+                .selection
+                .range_for(&selectable.row, selectable.flow, copy_text.len())
+        });
+        let highlight = self.selectable.as_ref().map(|selectable| selectable.color);
+        let mut geometry_lines = Vec::with_capacity(prepaint.layout.lines.len());
+
         for line in &prepaint.layout.lines {
+            let line_top = bounds.origin.y + line.top;
+            let line_bottom = line_top + line.height;
+            let mut geometry_fragments = Vec::with_capacity(line.fragments.len());
             for fragment in &line.fragments {
+                let left = bounds.origin.x + fragment.x;
+                let right = left + fragment.width;
                 match &fragment.kind {
                     FragmentKind::Text { item, range } => {
                         let FlowItem::Text(span) = &self.items[*item] else {
@@ -490,6 +551,22 @@ impl Element for InlineFlow {
                         let shaped = window
                             .text_system()
                             .shape_line(text, font_size, &runs, None);
+                        let copy_range = starts[*item] + range.start..starts[*item] + range.end;
+                        if let (Some(selected), Some(color)) = (&selected, highlight) {
+                            let from = selected.start.max(copy_range.start);
+                            let to = selected.end.min(copy_range.end);
+                            if from < to {
+                                let x0 = left + shaped.x_for_index(from - copy_range.start);
+                                let x1 = left + shaped.x_for_index(to - copy_range.start);
+                                window.paint_quad(fill(
+                                    Bounds::from_corners(
+                                        point(x0, line_top),
+                                        point(x1, line_bottom),
+                                    ),
+                                    color,
+                                ));
+                            }
+                        }
                         let ascent = shaped.ascent;
                         let content_height = ascent + shaped.descent.abs();
                         let origin = point(
@@ -498,14 +575,61 @@ impl Element for InlineFlow {
                         );
                         let _ =
                             shaped.paint(origin, content_height, TextAlign::Left, None, window, cx);
+                        geometry_fragments.push(FragmentGeometry {
+                            left,
+                            right,
+                            range: copy_range,
+                            carets: FragmentCarets::Text(Box::new(shaped)),
+                        });
                     }
                     FragmentKind::Atom { item } => {
                         if let FlowItem::Atom(atom) = &mut self.items[*item] {
+                            let start = starts[*item];
+                            let copy_range = start..start + atom.copy_text.len();
+                            if let (Some(selected), Some(color)) = (&selected, highlight)
+                                && selected.start <= copy_range.start
+                                && copy_range.end <= selected.end
+                                && selected.start < selected.end
+                                && (copy_range.start < copy_range.end
+                                    || (selected.start < copy_range.start
+                                        && copy_range.end < selected.end))
+                            {
+                                window.paint_quad(fill(
+                                    Bounds::from_corners(
+                                        point(left, line_top),
+                                        point(right, line_bottom),
+                                    ),
+                                    color,
+                                ));
+                            }
                             atom.element.paint(window, cx);
+                            geometry_fragments.push(FragmentGeometry {
+                                left,
+                                right,
+                                range: copy_range,
+                                carets: FragmentCarets::Atom,
+                            });
                         }
                     }
                 }
             }
+            geometry_lines.push(LineGeometry {
+                bottom: line_bottom,
+                fragments: geometry_fragments,
+            });
+        }
+
+        if let Some(selectable) = &self.selectable {
+            if let Some(hitbox) = &prepaint.text_hitbox {
+                window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            }
+            selectable.selection.register(FlowGeometry {
+                row: selectable.row.clone(),
+                flow: selectable.flow,
+                bounds,
+                text: copy_text,
+                lines: geometry_lines,
+            });
         }
 
         for (item, hitbox) in &prepaint.hitboxes {

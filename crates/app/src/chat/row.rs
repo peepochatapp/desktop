@@ -28,8 +28,9 @@ use peepochat_twitch::moderation::permissions::{
 };
 use peepochat_twitch::rcw::ResolvedMemberBadge;
 
-use super::inline_flow::{Atom, FlowClickHandler, FlowItem, TextSpan, inline_flow};
+use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextSpan, inline_flow};
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
+use super::selection::ChatSelection;
 use crate::images::{ImageStore, remote_image};
 use crate::theme::{Palette, parse_hex_color};
 use crate::ui::text::{ShadcnRadius, TailwindText};
@@ -79,6 +80,7 @@ pub struct RowEnv {
     pub scale_factor: f32,
     pub callbacks: Rc<RowCallbacks>,
     pub name_colors: std::cell::RefCell<HashMap<String, Option<Hsla>>>,
+    pub selection: ChatSelection,
 }
 
 #[derive(Clone, Default)]
@@ -282,7 +284,7 @@ impl RowEnv {
                     .nowrap()
                     .into(),
             );
-            items.push(Atom::new(px(6.), px(0.), div()).into());
+            items.push(Atom::new(px(6.), px(0.), div()).copy_text(" ").into());
         }
     }
 
@@ -402,6 +404,11 @@ impl RowEnv {
         let container = container.tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
         });
+        let mut copy = emote.code.clone();
+        for overlay in &emote.overlays {
+            copy.push(' ');
+            copy.push_str(&overlay.code);
+        }
         Atom::new(
             width.max(height),
             height,
@@ -413,6 +420,7 @@ impl RowEnv {
                 .child(container),
         )
         .margin_y(self.metrics.emote_margin)
+        .copy_text(copy)
     }
 
     fn gif_atom(&self, gif: &ChatGif) -> Atom {
@@ -435,6 +443,7 @@ impl RowEnv {
                 .overflow_hidden()
                 .child(remote_image(url).w(width).h(height).corner_radius(px(4.))),
         )
+        .copy_text(gif.url.clone())
     }
 
     fn body_items(
@@ -544,7 +553,13 @@ impl RowEnv {
         }
     }
 
-    fn flow(&self, id: impl Into<gpui_kit::ElementId>, items: Vec<FlowItem>) -> AnyElement {
+    fn flow(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        row: &str,
+        flow: u32,
+        items: Vec<FlowItem>,
+    ) -> AnyElement {
         inline_flow(
             id,
             self.font_family.clone(),
@@ -552,6 +567,12 @@ impl RowEnv {
             self.metrics.line_height,
         )
         .items(items)
+        .selectable(FlowSelectable {
+            selection: self.selection.clone(),
+            row: SharedString::from(row.to_owned()),
+            flow,
+            color: self.palette.primary.opacity(0.35),
+        })
         .into_any_element()
     }
 
@@ -695,17 +716,28 @@ impl RowEnv {
                     &mut items,
                 );
             }
-            content =
-                content
-                    .child(div().group_hover("chat-row", |style| style.hidden()).child(
-                        self.flow(SharedString::from(format!("{id}-deleted")), hidden_items),
-                    ))
-                    .child(
-                        div()
-                            .hidden()
-                            .group_hover("chat-row", |style| style.block())
-                            .child(self.flow(SharedString::from(format!("{id}-body")), items)),
-                    );
+            content = content
+                .child(
+                    div()
+                        .group_hover("chat-row", |style| style.hidden())
+                        .child(self.flow(
+                            SharedString::from(format!("{id}-deleted")),
+                            &message.id,
+                            0,
+                            hidden_items,
+                        )),
+                )
+                .child(
+                    div()
+                        .hidden()
+                        .group_hover("chat-row", |style| style.block())
+                        .child(self.flow(
+                            SharedString::from(format!("{id}-body")),
+                            &message.id,
+                            0,
+                            items,
+                        )),
+                );
         } else {
             if let Some(body) = body {
                 self.body_items(
@@ -717,7 +749,12 @@ impl RowEnv {
                     &mut items,
                 );
             }
-            content = content.child(self.flow(SharedString::from(format!("{id}-body")), items));
+            content = content.child(self.flow(
+                SharedString::from(format!("{id}-body")),
+                &message.id,
+                0,
+                items,
+            ));
         }
 
         let content: AnyElement = if message.flags.is_first {
@@ -1066,7 +1103,12 @@ impl RowEnv {
                     .bg(palette.chat_notice_background)
                     .px_3()
                     .py_1()
-                    .child(self.flow(SharedString::from(format!("{id}-head")), items));
+                    .child(self.flow(
+                        SharedString::from(format!("{id}-head")),
+                        &message.id,
+                        0,
+                        items,
+                    ));
                 if let Some(details) = details {
                     let mut detail_items = Vec::new();
                     self.body_items(
@@ -1078,7 +1120,12 @@ impl RowEnv {
                         &mut detail_items,
                     );
                     block = block.child(div().mt_1().when(is_raid, |this| this.pl_6()).child(
-                        self.flow(SharedString::from(format!("{id}-details")), detail_items),
+                        self.flow(
+                            SharedString::from(format!("{id}-details")),
+                            &message.id,
+                            1,
+                            detail_items,
+                        ),
                     ));
                 }
                 shell.child(block).into_any_element()
@@ -1142,9 +1189,12 @@ impl RowEnv {
                                     .px_3()
                                     .py_1p5()
                                     .bg(palette.chat_announcement_background)
-                                    .child(
-                                        self.flow(SharedString::from(format!("{id}-body")), items),
-                                    ),
+                                    .child(self.flow(
+                                        SharedString::from(format!("{id}-body")),
+                                        &message.id,
+                                        0,
+                                        items,
+                                    )),
                             ),
                     )
                     .into_any_element()
@@ -1155,7 +1205,12 @@ impl RowEnv {
                 items.push(self.icon_atom("shield", palette.muted_foreground).into());
                 self.mod_action_items(message, &mut items);
                 shell
-                    .child(self.flow(SharedString::from(format!("{id}-body")), items))
+                    .child(self.flow(
+                        SharedString::from(format!("{id}-body")),
+                        &message.id,
+                        0,
+                        items,
+                    ))
                     .into_any_element()
             }
             _ => {
@@ -1169,7 +1224,12 @@ impl RowEnv {
                     &mut items,
                 );
                 shell
-                    .child(self.flow(SharedString::from(format!("{id}-body")), items))
+                    .child(self.flow(
+                        SharedString::from(format!("{id}-body")),
+                        &message.id,
+                        0,
+                        items,
+                    ))
                     .into_any_element()
             }
         }
