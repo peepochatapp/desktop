@@ -7,6 +7,7 @@ use gpui_kit::{Context, EventEmitter};
 use indexmap::{IndexMap, IndexSet};
 use peepochat_config::AppConfig;
 use peepochat_emotes::catalog::EmoteCatalog;
+use peepochat_emotes::picker::EmotePickerPlatform;
 use peepochat_irc::timeline::{
     ClearChatOptions, DeletedMessagesBehavior as TimelineDeletedBehavior, DisconnectTimelineAnchor,
     Timeline,
@@ -42,6 +43,7 @@ pub struct Room {
     pub self_state: Option<SelfChatState>,
     pub status: RoomStatus,
     pub catalog: Arc<EmoteCatalog>,
+    pub picker: Arc<Vec<EmotePickerPlatform>>,
     pub badges: Arc<BadgeCatalog>,
     pub stream: Option<LiveStream>,
     pub recent_requested: bool,
@@ -79,6 +81,7 @@ impl Room {
             self_state: None,
             status: RoomStatus::Connecting,
             catalog: Arc::new(EmoteCatalog::empty()),
+            picker: Arc::default(),
             badges: Arc::new(BadgeCatalog::default()),
             stream: None,
             recent_requested: false,

@@ -1,5 +1,6 @@
 mod auth;
 mod credentials;
+mod picker;
 mod room;
 
 use std::collections::{HashMap, HashSet};
@@ -11,7 +12,8 @@ use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Task, W
 use indexmap::IndexMap;
 use peepochat_config::is_unread_indicator_enabled_for_channel;
 use peepochat_config::{AppConfig, ConfigStore, TwitchAccount};
-use peepochat_emotes::catalog::EmoteCatalog;
+use peepochat_emotes::catalog::{EmoteCatalog, ThirdPartyEmoteSets};
+use peepochat_emotes::picker::{EmotePickerPlatform, PickerBuildInput, build_picker_platforms};
 use peepochat_emotes::providers::{
     GlobalEmotes, RoomEmotes, ThirdPartyEmoteFetchOptions, ThirdPartyEmoteService,
 };
@@ -24,16 +26,14 @@ use peepochat_irc::send::{
     CHAT_RATE_LIMIT_TOO_FAST_MESSAGE, CHAT_RATE_LIMIT_TOO_MANY_MESSAGE, ChatRateLimitResult,
     ChatRateLimiter, ChatSenderPrivileges, is_privileged_channel_sender,
 };
-use peepochat_model::{
-    CatalogEmote, ChatEvent, ConnectionRole, TimelineItem, TwitchUser, normalize_login,
-};
+use peepochat_model::{ChatEvent, ConnectionRole, TimelineItem, TwitchUser, normalize_login};
 use peepochat_twitch::badges::{
     BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
 };
 use peepochat_twitch::commands::{
     ChatCommandContext, ChatCommandResult, CommandFeedbackLevel, execute_chat_command,
 };
-use peepochat_twitch::helix::HelixClient;
+use peepochat_twitch::helix::{HelixClient, TwitchEmote};
 use peepochat_twitch::moderation::permissions::AccountContext;
 use peepochat_twitch::rcw::{
     ResolvedMemberBadge, build_member_badge_catalog, build_member_badge_index,
@@ -77,7 +77,8 @@ pub enum SendOutcome {
 struct RoomAssets {
     third_party: Option<Arc<RoomEmotes>>,
     channel_badges: Option<BadgeCatalog>,
-    twitch_emotes: Vec<CatalogEmote>,
+    twitch_channel_emotes: Vec<TwitchEmote>,
+    twitch_user_emotes: Vec<TwitchEmote>,
     loading_room_id: Option<String>,
 }
 
@@ -91,12 +92,17 @@ pub struct Session {
     read: IrcHandle,
     send: Option<IrcHandle>,
     send_generation: u64,
+    auth_generation: u64,
     helix: Option<HelixClient>,
     auth: AuthState,
     emote_service: ThirdPartyEmoteService,
     global_emotes: Option<Arc<GlobalEmotes>>,
     global_badges: BadgeCatalog,
-    user_emotes: Vec<CatalogEmote>,
+    user_emotes: Vec<TwitchEmote>,
+    global_twitch_emotes: Vec<TwitchEmote>,
+    broadcaster_profiles: HashMap<String, TwitchUser>,
+    resolved_profile_ids: HashSet<String>,
+    inflight_profile_ids: HashSet<String>,
     member_badges: Arc<HashMap<String, ResolvedMemberBadge>>,
     rate_limiter: ChatRateLimiter,
     read_connected: bool,
@@ -178,12 +184,17 @@ impl Session {
             read,
             send: None,
             send_generation: 0,
+            auth_generation: 0,
             helix: None,
             auth: AuthState::LoggedOut,
             emote_service: ThirdPartyEmoteService::with_client(runtime::http()),
             global_emotes: None,
             global_badges: BadgeCatalog::default(),
             user_emotes: Vec::new(),
+            global_twitch_emotes: Vec::new(),
+            broadcaster_profiles: HashMap::new(),
+            resolved_profile_ids: HashSet::new(),
+            inflight_profile_ids: HashSet::new(),
             member_badges: Arc::new(HashMap::new()),
             rate_limiter: ChatRateLimiter::new(),
             read_connected: false,
@@ -272,6 +283,9 @@ impl Session {
             self.logout(cx);
         }
         self.user_cache.clear();
+        self.broadcaster_profiles.clear();
+        self.resolved_profile_ids.clear();
+        self.inflight_profile_ids.clear();
         self.replace_config(AppConfig::default(), cx);
     }
 
@@ -289,6 +303,27 @@ impl Session {
                 .map(|channel| &channel.login));
         if channels_changed {
             self.sync_rooms(cx);
+        }
+        let profile_changed_logins: Vec<String> = self
+            .config
+            .twitch
+            .channels
+            .iter()
+            .filter(|channel| {
+                previous
+                    .twitch
+                    .channels
+                    .iter()
+                    .find(|prev| prev.login == channel.login)
+                    .is_some_and(|prev| {
+                        prev.display_name != channel.display_name
+                            || prev.profile_image_url != channel.profile_image_url
+                    })
+            })
+            .map(|channel| channel.login.clone())
+            .collect();
+        for login in profile_changed_logins {
+            self.rebuild_room_picker(&login, cx);
         }
         if previous.chat.max_live_messages_per_channel
             != self.config.chat.max_live_messages_per_channel
@@ -405,6 +440,7 @@ impl Session {
             send.probe_send_status(added.clone());
         }
         for login in added {
+            self.rebuild_room_catalog(&login, cx);
             self.request_recent_messages(&login, cx);
         }
     }
@@ -777,6 +813,7 @@ impl Session {
         let options = self.third_party_options();
         let helix = self.helix.clone();
         let user_id = self.account().map(|account| account.id.clone());
+        let generation = self.auth_generation;
         let login = login.to_owned();
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let room_login = login.clone();
@@ -789,12 +826,17 @@ impl Session {
             let helix_assets = helix.map(|helix| {
                 let room_id = room_id.clone();
                 runtime::spawn(async move {
-                    let badges = fetch_channel_badge_catalog(&helix, &room_id).await;
-                    let emotes = match user_id {
-                        Some(user_id) => helix.get_user_catalog_emotes(&user_id, Some(&room_id)).await,
-                        None => Ok(Vec::new()),
+                    let badges_fut = fetch_channel_badge_catalog(&helix, &room_id);
+                    let channel_emotes_fut = helix.get_channel_chat_emotes(&room_id);
+                    let user_emotes_fut = async {
+                        match user_id {
+                            Some(user_id) => {
+                                helix.get_user_chat_emotes(&user_id, Some(&room_id)).await
+                            }
+                            None => Ok(Vec::new()),
+                        }
                     };
-                    (badges, emotes)
+                    tokio::join!(badges_fut, channel_emotes_fut, user_emotes_fut)
                 })
             });
             if let Ok(room_emotes) = third_party.await {
@@ -806,25 +848,224 @@ impl Session {
                 });
             }
             if let Some(task) = helix_assets
-                && let Ok((badges, emotes)) = task.await
+                && let Ok((badges, channel_emotes, user_emotes)) = task.await
             {
                 let _ = this.update(cx, |session, cx| {
+                    if session.auth_generation != generation {
+                        return;
+                    }
+                    let mut missing_owner_ids = Vec::new();
                     if let Some(assets) = session.room_assets.get_mut(&login) {
                         match badges {
                             Ok(badges) => assets.channel_badges = Some(badges),
                             Err(error) => tracing::warn!(%error, channel = %login, "failed to load channel badges"),
                         }
-                        match emotes {
-                            Ok(emotes) => assets.twitch_emotes = emotes,
+                        match channel_emotes {
+                            Ok(emotes) => assets.twitch_channel_emotes = emotes,
+                            Err(error) => tracing::warn!(%error, channel = %login, "failed to load channel twitch emotes"),
+                        }
+                        match user_emotes {
+                            Ok(emotes) => assets.twitch_user_emotes = emotes,
                             Err(error) => tracing::warn!(%error, channel = %login, "failed to load twitch emotes"),
                         }
+                        missing_owner_ids = picker::collect_missing_owner_ids(
+                            assets
+                                .twitch_channel_emotes
+                                .iter()
+                                .chain(assets.twitch_user_emotes.iter()),
+                            [room_id.as_str()],
+                            &session.broadcaster_profiles,
+                            &session.resolved_profile_ids,
+                            &session.inflight_profile_ids,
+                        );
                     }
+                    session.fetch_owner_profiles(missing_owner_ids, cx);
                     session.rebuild_room_badges(&login, cx);
                     session.rebuild_room_catalog(&login, cx);
                 });
             }
         })
         .detach();
+    }
+
+    fn fetch_owner_profiles(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(helix) = self.helix.clone() else {
+            return;
+        };
+        let mut to_fetch = Vec::new();
+        for id in ids {
+            let trimmed = id.trim();
+            if !picker::is_valid_twitch_user_id(trimmed)
+                || self.broadcaster_profiles.contains_key(trimmed)
+                || self.resolved_profile_ids.contains(trimmed)
+                || !self.inflight_profile_ids.insert(trimmed.to_string())
+            {
+                continue;
+            }
+            to_fetch.push(trimmed.to_string());
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        let generation = self.auth_generation;
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let requested_ids = to_fetch.clone();
+            let result = runtime::spawn(async move {
+                let mut succeeded_ids = Vec::new();
+                let mut users = Vec::new();
+                for chunk in to_fetch.chunks(100) {
+                    let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                    match helix.get_users_by_id(&refs).await {
+                        Ok(found) => {
+                            succeeded_ids.extend(chunk.iter().cloned());
+                            users.extend(found);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                count = refs.len(),
+                                "failed to load twitch owner profiles"
+                            );
+                        }
+                    }
+                }
+                (succeeded_ids, users)
+            })
+            .await;
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
+                }
+                for id in requested_ids {
+                    session.inflight_profile_ids.remove(&id);
+                }
+                let Ok((succeeded_ids, users)) = result else {
+                    tracing::warn!("twitch owner profile task failed");
+                    return;
+                };
+                for id in succeeded_ids {
+                    session.resolved_profile_ids.insert(id);
+                }
+                let mut updated_ids = HashSet::new();
+                let mut updated_logins = HashSet::new();
+                for user in users {
+                    let changed = session
+                        .broadcaster_profiles
+                        .get(&user.id)
+                        .is_none_or(|existing| existing != &user);
+                    if changed {
+                        updated_ids.insert(user.id.clone());
+                        updated_logins.insert(normalize_login(&user.login));
+                        session.broadcaster_profiles.insert(user.id.clone(), user);
+                    }
+                }
+                if !updated_ids.is_empty() {
+                    session.rebuild_affected_room_pickers(&updated_ids, &updated_logins, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn build_room_picker(
+        &self,
+        login: &str,
+        room_id: Option<&str>,
+        global: &GlobalEmotes,
+        room_emotes: &RoomEmotes,
+        options: &ThirdPartyEmoteFetchOptions,
+    ) -> Vec<EmotePickerPlatform> {
+        let assets = self.room_assets.get(login);
+        let channel_emotes = assets
+            .map(|assets| assets.twitch_channel_emotes.as_slice())
+            .unwrap_or(&[]);
+        let room_user_emotes = assets
+            .map(|assets| assets.twitch_user_emotes.as_slice())
+            .unwrap_or(&[]);
+        let twitch = picker::build_twitch_picker_sources(
+            room_id,
+            channel_emotes,
+            room_user_emotes,
+            &self.user_emotes,
+            &self.global_twitch_emotes,
+        );
+        let third_party =
+            ThirdPartyEmoteSets::from_global_and_room(global, room_emotes).filtered(options);
+        let current_channel_profile = picker::resolve_current_channel_profile(
+            room_id,
+            login,
+            &self.broadcaster_profiles,
+            &self.user_cache,
+            &self.config.twitch.channels,
+        );
+        let input = PickerBuildInput {
+            room_id: room_id.unwrap_or(""),
+            channel_login: login,
+            twitch: &twitch,
+            third_party: &third_party,
+            profiles: &self.broadcaster_profiles,
+            current_channel_profile: current_channel_profile.as_ref(),
+        };
+        build_picker_platforms(&input)
+    }
+
+    fn rebuild_room_picker(&mut self, login: &str, cx: &mut Context<Self>) {
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let empty_global = GlobalEmotes::default();
+        let empty_room = RoomEmotes::default();
+        let global = self.global_emotes.as_deref().unwrap_or(&empty_global);
+        let room_emotes = self
+            .room_assets
+            .get(login)
+            .and_then(|assets| assets.third_party.as_deref())
+            .unwrap_or(&empty_room);
+        let options = self.third_party_options();
+        let room_id = room.read(cx).room_id.clone();
+        let platforms =
+            self.build_room_picker(login, room_id.as_deref(), global, room_emotes, &options);
+        room.update(cx, |room, cx| {
+            if *room.picker != platforms {
+                room.picker = Arc::new(platforms);
+                cx.notify();
+            }
+        });
+    }
+
+    fn rebuild_affected_room_pickers(
+        &mut self,
+        updated_ids: &HashSet<String>,
+        updated_logins: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let affected: Vec<String> = self
+            .rooms
+            .iter()
+            .filter_map(|(login, room)| {
+                let room_id = room.read(cx).room_id.clone();
+                let assets = self.room_assets.get(login);
+                let channel_emotes = assets
+                    .map(|assets| assets.twitch_channel_emotes.as_slice())
+                    .unwrap_or(&[]);
+                let room_user_emotes = assets
+                    .map(|assets| assets.twitch_user_emotes.as_slice())
+                    .unwrap_or(&[]);
+                picker::room_affected_by_profiles(
+                    room_id.as_deref(),
+                    login,
+                    channel_emotes,
+                    room_user_emotes,
+                    &self.user_emotes,
+                    updated_ids,
+                    updated_logins,
+                )
+                .then(|| login.clone())
+            })
+            .collect();
+        for login in affected {
+            self.rebuild_room_picker(&login, cx);
+        }
     }
 
     fn rebuild_room_catalog(&mut self, login: &str, cx: &mut Context<Self>) {
@@ -838,27 +1079,29 @@ impl Session {
         let room_emotes = assets
             .and_then(|assets| assets.third_party.as_deref())
             .unwrap_or(&empty_room);
-        let mut twitch_emotes: Vec<CatalogEmote> = self.user_emotes.clone();
-        if let Some(assets) = assets {
-            let known: HashSet<String> =
-                twitch_emotes.iter().map(|emote| emote.id.clone()).collect();
-            twitch_emotes.extend(
-                assets
-                    .twitch_emotes
-                    .iter()
-                    .filter(|emote| !known.contains(&emote.id))
-                    .cloned(),
-            );
-        }
-        let catalog = EmoteCatalog::build(
-            global,
-            room_emotes,
-            &twitch_emotes,
-            &self.third_party_options(),
+        let options = self.third_party_options();
+        let twitch_emotes = picker::build_twitch_catalog_emotes(
+            &self.user_emotes,
+            assets
+                .map(|assets| assets.twitch_user_emotes.as_slice())
+                .unwrap_or(&[]),
+            &self.global_twitch_emotes,
         );
+        let catalog = EmoteCatalog::build(global, room_emotes, &twitch_emotes, &options);
+        let room_id = room.read(cx).room_id.clone();
+        let platforms =
+            self.build_room_picker(login, room_id.as_deref(), global, room_emotes, &options);
         room.update(cx, |room, cx| {
+            let mut changed = false;
             if *room.catalog != catalog {
                 room.catalog = Arc::new(catalog);
+                changed = true;
+            }
+            if *room.picker != platforms {
+                room.picker = Arc::new(platforms);
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -900,6 +1143,15 @@ impl Session {
             account.client_id.clone(),
             Some(account.access_token.clone()),
         );
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
+        self.user_emotes.clear();
+        self.global_twitch_emotes.clear();
+        self.inflight_profile_ids.clear();
+        for assets in self.room_assets.values_mut() {
+            assets.twitch_channel_emotes.clear();
+            assets.twitch_user_emotes.clear();
+        }
         self.helix = Some(helix.clone());
         self.auth = AuthState::Active;
         self.start_send_connection(cx);
@@ -912,15 +1164,20 @@ impl Session {
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let fetch = helix.clone();
             let result = runtime::spawn(async move {
-                let badges = fetch_global_badge_catalog(&fetch).await;
-                let emotes = fetch.get_user_catalog_emotes(&user_id, None).await;
-                (badges, emotes)
+                tokio::join!(
+                    fetch_global_badge_catalog(&fetch),
+                    fetch.get_user_chat_emotes(&user_id, None),
+                    fetch.get_global_chat_emotes(),
+                )
             })
             .await;
-            let Ok((badges, emotes)) = result else {
+            let Ok((badges, emotes, global_emotes)) = result else {
                 return;
             };
             let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
+                }
                 match badges {
                     Ok(badges) => session.global_badges = badges,
                     Err(error) => tracing::warn!(%error, "failed to load global badges"),
@@ -929,6 +1186,23 @@ impl Session {
                     Ok(emotes) => session.user_emotes = emotes,
                     Err(error) => tracing::warn!(%error, "failed to load user emotes"),
                 }
+                match global_emotes {
+                    Ok(emotes) => session.global_twitch_emotes = emotes,
+                    Err(error) => tracing::warn!(%error, "failed to load global twitch emotes"),
+                }
+                let known_room_ids: Vec<String> = session
+                    .rooms
+                    .values()
+                    .filter_map(|room| room.read(cx).room_id.clone())
+                    .collect();
+                let missing_owner_ids = picker::collect_missing_owner_ids(
+                    &session.user_emotes,
+                    known_room_ids.iter().map(String::as_str),
+                    &session.broadcaster_profiles,
+                    &session.resolved_profile_ids,
+                    &session.inflight_profile_ids,
+                );
+                session.fetch_owner_profiles(missing_owner_ids, cx);
                 let logins: Vec<String> = session.rooms.keys().cloned().collect();
                 for login in logins {
                     if let Some(assets) = session.room_assets.get_mut(&login) {
@@ -987,6 +1261,21 @@ impl Session {
             }
         }
         if let Some(users) = poll.users {
+            let mut updated_ids = HashSet::new();
+            let mut updated_logins = HashSet::new();
+            for user in &users {
+                self.resolved_profile_ids.insert(user.id.clone());
+                let changed = self
+                    .broadcaster_profiles
+                    .get(&user.id)
+                    .is_none_or(|existing| existing != user);
+                if changed {
+                    updated_ids.insert(user.id.clone());
+                    updated_logins.insert(normalize_login(&user.login));
+                    self.broadcaster_profiles
+                        .insert(user.id.clone(), user.clone());
+                }
+            }
             self.update_config(cx, |config| {
                 let mut next = config.clone();
                 for channel in &mut next.twitch.channels {
@@ -1004,6 +1293,9 @@ impl Session {
                 }
                 next
             });
+            if !updated_ids.is_empty() {
+                self.rebuild_affected_room_pickers(&updated_ids, &updated_logins, cx);
+            }
         }
     }
 
@@ -1250,6 +1542,10 @@ impl Session {
                 Err(_) => return None,
             };
             let _ = this.update(cx, |session, _| {
+                session.resolved_profile_ids.insert(user.id.clone());
+                session
+                    .broadcaster_profiles
+                    .insert(user.id.clone(), (*user).clone());
                 session.user_cache.insert(login, user.clone());
             });
             Some(user)

@@ -261,8 +261,18 @@ impl Session {
         self.helix = None;
         self.credentials.clear();
         self.auth = AuthState::LoggedOut;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.global_badges = Default::default();
         self.user_emotes.clear();
+        self.global_twitch_emotes.clear();
+        self.broadcaster_profiles.clear();
+        self.resolved_profile_ids.clear();
+        self.inflight_profile_ids.clear();
+        for assets in self.room_assets.values_mut() {
+            assets.channel_badges = None;
+            assets.twitch_channel_emotes.clear();
+            assets.twitch_user_emotes.clear();
+        }
         self.update_config(cx, |config| {
             let mut next = config.clone();
             next.twitch.account = None;

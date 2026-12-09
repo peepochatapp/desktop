@@ -51,6 +51,42 @@ impl ThirdPartyEmoteSets {
             EmoteProvider::Twitch => None,
         }
     }
+
+    pub fn filtered(&self, options: &ThirdPartyEmoteFetchOptions) -> Self {
+        let bttv = if options.bttv_enabled {
+            self.bttv.clone()
+        } else {
+            ThirdPartyProviderEmotes::default()
+        };
+        let ffz = if options.ffz_enabled {
+            self.ffz.clone()
+        } else {
+            ThirdPartyProviderEmotes::default()
+        };
+        let seventv = if !options.seventv_enabled {
+            ThirdPartyProviderEmotes::default()
+        } else if options.show_unlisted_emotes {
+            self.seventv.clone()
+        } else {
+            ThirdPartyProviderEmotes {
+                channel: self
+                    .seventv
+                    .channel
+                    .iter()
+                    .filter(|emote| emote.listed)
+                    .cloned()
+                    .collect(),
+                global: self
+                    .seventv
+                    .global
+                    .iter()
+                    .filter(|emote| emote.listed)
+                    .cloned()
+                    .collect(),
+            }
+        };
+        Self { bttv, ffz, seventv }
+    }
 }
 
 #[derive(Debug)]
@@ -367,5 +403,67 @@ mod tests {
         let second = EmoteCatalog::empty();
         assert!(second.version() > first.version());
         assert_eq!(first.clone().version(), first.version());
+    }
+
+    #[test]
+    fn filters_third_party_sets_by_options() {
+        let mut unlisted_channel =
+            (*catalog_emote("7uc", "UnlistedChan", EmoteProvider::SevenTv)).clone();
+        unlisted_channel.listed = false;
+        let mut unlisted_global =
+            (*catalog_emote("7ug", "UnlistedGlob", EmoteProvider::SevenTv)).clone();
+        unlisted_global.listed = false;
+
+        let sets = ThirdPartyEmoteSets {
+            seventv: ThirdPartyProviderEmotes {
+                channel: vec![
+                    Arc::new(unlisted_channel),
+                    catalog_emote("7lc", "ListedChan", EmoteProvider::SevenTv),
+                ],
+                global: vec![
+                    Arc::new(unlisted_global),
+                    catalog_emote("7lg", "ListedGlob", EmoteProvider::SevenTv),
+                ],
+            },
+            bttv: ThirdPartyProviderEmotes {
+                channel: vec![catalog_emote("bc", "BttvChan", EmoteProvider::Bttv)],
+                global: vec![catalog_emote("bg", "BttvGlob", EmoteProvider::Bttv)],
+            },
+            ffz: ThirdPartyProviderEmotes {
+                channel: vec![catalog_emote("fc", "FfzChan", EmoteProvider::Ffz)],
+                global: vec![catalog_emote("fg", "FfzGlob", EmoteProvider::Ffz)],
+            },
+        };
+
+        let hide_unlisted_and_bttv = sets.filtered(&ThirdPartyEmoteFetchOptions {
+            bttv_enabled: false,
+            ffz_enabled: true,
+            seventv_enabled: true,
+            show_unlisted_emotes: false,
+        });
+        assert!(hide_unlisted_and_bttv.bttv.channel.is_empty());
+        assert!(hide_unlisted_and_bttv.bttv.global.is_empty());
+        assert_eq!(hide_unlisted_and_bttv.ffz.channel.len(), 1);
+        assert_eq!(hide_unlisted_and_bttv.ffz.global.len(), 1);
+        assert_eq!(hide_unlisted_and_bttv.seventv.channel.len(), 1);
+        assert_eq!(hide_unlisted_and_bttv.seventv.channel[0].id, "7lc");
+        assert_eq!(hide_unlisted_and_bttv.seventv.global.len(), 1);
+        assert_eq!(hide_unlisted_and_bttv.seventv.global[0].id, "7lg");
+
+        let disable_seventv = sets.filtered(&ThirdPartyEmoteFetchOptions {
+            bttv_enabled: true,
+            ffz_enabled: false,
+            seventv_enabled: false,
+            show_unlisted_emotes: true,
+        });
+        assert!(disable_seventv.seventv.channel.is_empty());
+        assert!(disable_seventv.seventv.global.is_empty());
+        assert!(disable_seventv.ffz.channel.is_empty());
+        assert!(disable_seventv.ffz.global.is_empty());
+        assert_eq!(disable_seventv.bttv.channel.len(), 1);
+        assert_eq!(disable_seventv.bttv.global.len(), 1);
+
+        let all_enabled = sets.filtered(&ThirdPartyEmoteFetchOptions::default());
+        assert_eq!(all_enabled, sets);
     }
 }
