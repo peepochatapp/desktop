@@ -22,6 +22,7 @@ use peepochat_twitch::commands::completion::{
 };
 
 use super::row::lucide;
+use super::sent_history::SentHistory;
 use crate::images::remote_image;
 use crate::session::{AuthState, NoticeLevel, Room, SendOutcome, Session};
 use crate::theme::ActivePalette;
@@ -78,6 +79,7 @@ pub struct Composer {
     colon: ColonState,
     command: CommandCompleterState,
     suggestion_scroll: ScrollHandle,
+    history: SentHistory,
     tab: Option<EmoteTabCompleterState>,
     suppress_change: bool,
     sending: bool,
@@ -139,6 +141,7 @@ impl Composer {
             colon: ColonState::default(),
             command: CommandCompleterState::default(),
             suggestion_scroll: ScrollHandle::new(),
+            history: SentHistory::default(),
             tab: None,
             suppress_change: false,
             sending: false,
@@ -434,6 +437,37 @@ impl Composer {
                 self.suggestion_scroll.scroll_to_item(self.colon.current);
                 cx.notify();
             }
+            "up" if !modifiers.modified() => {
+                let value = self.input.read(cx).value().to_string();
+                let cursor = self.input.read(cx).cursor().min(value.len());
+                if value
+                    .get(..cursor)
+                    .is_none_or(|before| before.contains('\n'))
+                {
+                    return;
+                }
+                let Some(recalled) = self.history.previous(&value).map(str::to_owned) else {
+                    return;
+                };
+                cx.stop_propagation();
+                self.tab = None;
+                let caret = recalled.len();
+                self.set_text(recalled, caret, window, cx);
+            }
+            "down" if self.history.is_browsing() && !modifiers.modified() => {
+                let value = self.input.read(cx).value().to_string();
+                let cursor = self.input.read(cx).cursor().min(value.len());
+                if value.get(cursor..).is_none_or(|after| after.contains('\n')) {
+                    return;
+                }
+                let Some(recalled) = self.history.next() else {
+                    return;
+                };
+                cx.stop_propagation();
+                self.tab = None;
+                let caret = recalled.len();
+                self.set_text(recalled, caret, window, cx);
+            }
             "escape" if !modifiers.modified() => {
                 if colon_open {
                     cx.stop_propagation();
@@ -468,8 +502,8 @@ impl Composer {
         if self.sending {
             return;
         }
-        let text = self.input.read(cx).value().to_string();
-        let text = text.replace(['\r', '\n'], " ");
+        let composed = self.input.read(cx).value().trim().to_string();
+        let text = composed.replace(['\r', '\n'], " ");
         if text.trim().is_empty() {
             return;
         }
@@ -493,12 +527,14 @@ impl Composer {
                 this.sending = false;
                 match outcome {
                     SendOutcome::Sent => {
+                        this.history.push(composed);
                         this.reply = None;
                         this.tab = None;
                         this.set_text(String::new(), 0, window, cx);
                     }
                     SendOutcome::Feedback { level, message } => {
                         if level != NoticeLevel::Error {
+                            this.history.push(composed);
                             this.reply = None;
                             this.set_text(String::new(), 0, window, cx);
                         }
