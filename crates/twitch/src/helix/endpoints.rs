@@ -1626,11 +1626,8 @@ impl HelixClient {
         Ok(blocked)
     }
 
-    pub async fn block_user(&self, broadcaster_id: &str, user_id: &str) -> Result<(), HelixError> {
-        let query = vec![
-            ("broadcaster_id".to_string(), broadcaster_id.to_string()),
-            ("user_id".to_string(), user_id.to_string()),
-        ];
+    pub async fn block_user(&self, target_user_id: &str) -> Result<(), HelixError> {
+        let query = vec![("target_user_id".to_string(), target_user_id.to_string())];
         self.send_json_request(
             Method::PUT,
             "/users/blocks",
@@ -1642,15 +1639,8 @@ impl HelixClient {
         Ok(())
     }
 
-    pub async fn unblock_user(
-        &self,
-        broadcaster_id: &str,
-        user_id: &str,
-    ) -> Result<(), HelixError> {
-        let query = vec![
-            ("broadcaster_id".to_string(), broadcaster_id.to_string()),
-            ("user_id".to_string(), user_id.to_string()),
-        ];
+    pub async fn unblock_user(&self, target_user_id: &str) -> Result<(), HelixError> {
+        let query = vec![("target_user_id".to_string(), target_user_id.to_string())];
         self.send_json_request(
             Method::DELETE,
             "/users/blocks",

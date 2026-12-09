@@ -303,6 +303,9 @@ impl SettingsDialog {
     }
 
     fn load_import_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.data_busy {
+            return;
+        }
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())

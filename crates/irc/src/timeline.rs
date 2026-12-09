@@ -196,7 +196,7 @@ fn find_disconnect_insert_boundary(
         }
     }
 
-    timeline.len()
+    0
 }
 
 #[derive(Debug, Clone)]
@@ -303,13 +303,13 @@ impl Timeline {
                 .retain(|entry| !(entry.is_historical && promoted_set.contains(entry.id())));
         }
 
-        let prev_len = self.items.len();
-        let next =
-            append_timeline_within_limit(std::mem::take(&mut self.items), to_add, self.limit);
-        self.items = next;
-
-        if added_count >= self.limit || prev_len + added_count > self.items.len() {
-            self.rebuild_index();
+        self.items.extend(to_add);
+        if self.items.len() > self.limit {
+            let excess = self.items.len() - self.limit;
+            for dropped in self.items.drain(..excess) {
+                self.ids.remove(dropped.id());
+                self.historical_ids.remove(dropped.id());
+            }
         }
         self.revision = self.revision.saturating_add(1);
 
@@ -1010,6 +1010,26 @@ mod tests {
 
         timeline.push_live(chat("h1", "a", None, false, BASE_TS + 6));
         assert_eq!(ids(timeline.items()), vec!["l2", "h2", "l3", "h1"]);
+    }
+
+    #[test]
+    fn merge_reconnect_gap_orders_backfill_before_newer_live_when_anchor_was_evicted() {
+        let mut timeline = Timeline::new(3);
+        timeline.push_live(chat("l1", "a", None, false, BASE_TS + 1_000));
+        let anchor = timeline.capture_disconnect_anchor(ts(BASE_TS + 1_500));
+        timeline.append_live(vec![
+            chat("l2", "b", None, false, BASE_TS + 5_000),
+            chat("l3", "b", None, false, BASE_TS + 6_000),
+            chat("l4", "b", None, false, BASE_TS + 7_000),
+        ]);
+        assert_eq!(ids(timeline.items()), vec!["l2", "l3", "l4"]);
+
+        timeline.merge_reconnect_gap(
+            vec![chat("g1", "c", None, true, BASE_TS + 3_000)],
+            &anchor,
+            None::<fn() -> TimelineItem>,
+        );
+        assert_eq!(ids(timeline.items()), vec!["l2", "l3", "l4"]);
     }
 
     #[test]

@@ -1521,12 +1521,8 @@ impl ThirdPartyEmoteService {
             if state.get_room_seventv_emotes(room_id).is_none() {
                 return Ok(None);
             }
-            let next_seq = state
-                .room_seventv_set_request_seq
-                .get(room_id)
-                .copied()
-                .unwrap_or(0)
-                + 1;
+            state.next_request_id += 1;
+            let next_seq = state.next_request_id;
             state
                 .room_seventv_set_request_seq
                 .insert(room_id.to_string(), next_seq);

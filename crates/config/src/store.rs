@@ -69,7 +69,9 @@ impl ConfigStore {
         fs::create_dir_all(&self.dir)?;
 
         let primary_path = self.primary_path();
-        let previous_raw = fs::read(&primary_path).ok();
+        let previous_raw = fs::read_to_string(&primary_path)
+            .ok()
+            .filter(|raw| parse_stored_config(raw).is_some());
 
         let mut next = config.clone();
         next.updated_at = now_iso_string();
@@ -77,8 +79,8 @@ impl ConfigStore {
 
         write_atomic(&self.dir, &primary_path, serialized.as_bytes())?;
 
-        if let Some(previous_bytes) = previous_raw {
-            let _ = write_atomic(&self.dir, &self.backup_path(), &previous_bytes);
+        if let Some(previous) = previous_raw {
+            let _ = write_atomic(&self.dir, &self.backup_path(), previous.as_bytes());
         }
 
         Ok(())
@@ -241,6 +243,22 @@ mod tests {
                 .collect();
             assert_eq!(logins, vec!["alpha", "beta", "gamma"]);
         }
+    }
+
+    #[test]
+    fn saving_over_a_corrupt_primary_keeps_the_existing_backup() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let config = custom_config();
+        store.save(&config).unwrap();
+        store.save(&config).unwrap();
+
+        fs::write(store.primary_path(), "{not json").unwrap();
+        let recovered = store.load();
+        store.save(&recovered).unwrap();
+
+        let backup = fs::read_to_string(store.backup_path()).unwrap();
+        assert!(crate::parse_stored_config(&backup).is_some());
     }
 
     #[test]

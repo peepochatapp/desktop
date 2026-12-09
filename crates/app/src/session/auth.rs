@@ -37,6 +37,8 @@ impl Session {
             return;
         };
         self.auth = AuthState::Validating;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
         let refresh = self
             .credentials
             .load()
@@ -66,19 +68,24 @@ impl Session {
             })
             .await
             .unwrap_or(RestoreOutcome::Offline);
-            let _ = this.update(cx, |session, cx| match outcome {
-                RestoreOutcome::Valid(validated) => {
-                    session.apply_validated(&validated, None, cx);
-                    session.on_authenticated(cx);
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
                 }
-                RestoreOutcome::Refreshed(tokens, validated) => {
-                    session.apply_validated(&validated, Some(&tokens), cx);
-                    session.on_authenticated(cx);
+                match outcome {
+                    RestoreOutcome::Valid(validated) => {
+                        session.apply_validated(&validated, None, cx);
+                        session.on_authenticated(cx);
+                    }
+                    RestoreOutcome::Refreshed(tokens, validated) => {
+                        session.apply_validated(&validated, Some(&tokens), cx);
+                        session.on_authenticated(cx);
+                    }
+                    RestoreOutcome::Offline => {
+                        session.on_authenticated(cx);
+                    }
+                    RestoreOutcome::Expired => session.mark_expired(cx),
                 }
-                RestoreOutcome::Offline => {
-                    session.on_authenticated(cx);
-                }
-                RestoreOutcome::Expired => session.mark_expired(cx),
             });
         })
         .detach();

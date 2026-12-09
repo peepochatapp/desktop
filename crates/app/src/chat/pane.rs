@@ -694,7 +694,7 @@ impl ChatPane {
                     Some(Rc::new(build_chat_body(message, &room.catalog, zero_width)))
                 }
                 TimelineEntry::System(message) => {
-                    build_system_details(message, &room.catalog).map(Rc::new)
+                    build_system_details(message, &room.catalog, zero_width).map(Rc::new)
                 }
             });
         }
@@ -1253,8 +1253,8 @@ impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_env(window, cx);
         self.sync_entries(cx);
-        self.selection.begin_frame();
         self.step_selection_scroll(window, cx);
+        self.selection.begin_frame();
         self.step_resume_scroll(window);
         self.refresh_bodies(cx);
         let live = self.room.read(cx).stream.is_some();

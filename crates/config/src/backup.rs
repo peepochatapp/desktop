@@ -215,6 +215,13 @@ pub fn parse_backup_payload(payload: &str) -> Result<ParsedBackup, ConfigError> 
         });
     }
 
+    if parsed
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("app"))
+    {
+        return Err(ConfigError::InvalidConfig);
+    }
+
     let config = parse_config_value(&parsed)?;
     Ok(ParsedBackup {
         config,

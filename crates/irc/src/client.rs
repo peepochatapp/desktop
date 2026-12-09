@@ -137,13 +137,20 @@ pub struct WsSink {
     >,
 }
 
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl IrcSink for WsSink {
     fn send_line(&mut self, line: String) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.inner
-                .send(WsMessage::Text(line.into()))
-                .await
-                .map_err(|err| err.to_string())
+            match tokio::time::timeout(
+                WS_WRITE_TIMEOUT,
+                self.inner.send(WsMessage::Text(line.into())),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Err("IRC write timed out".to_owned()),
+            }
         })
     }
 
@@ -153,8 +160,11 @@ impl IrcSink for WsSink {
                 code: CloseCode::Library(4000),
                 reason: text.into(),
             });
-            let _ = self.inner.send(WsMessage::Close(frame)).await;
-            let _ = self.inner.close().await;
+            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+                let _ = self.inner.send(WsMessage::Close(frame)).await;
+                let _ = self.inner.close().await;
+            })
+            .await;
         })
     }
 }
@@ -703,6 +713,10 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
     }
 
     async fn send_wire_line(&mut self, line: String) -> bool {
+        if !is_single_wire_line(&line) {
+            tracing::warn!("refusing to send IRC line containing a line break or NUL");
+            return false;
+        }
         let Some(conn) = self.conn.as_mut() else {
             return false;
         };
@@ -1477,6 +1491,12 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
     }
 }
 
+fn is_single_wire_line(line: &str) -> bool {
+    !line
+        .bytes()
+        .any(|byte| matches!(byte, b'\r' | b'\n' | b'\0'))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -2050,6 +2070,39 @@ mod tests {
             Err(SendError::NotConnected)
         );
         send_handle.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn never_writes_lines_containing_line_breaks() {
+        let transport = MockTransport::new();
+        let (handle, _rx) = IrcClient::spawn_with_transport(
+            IrcClientOptions {
+                role: ConnectionRole::Send,
+                credentials: Some(Credentials {
+                    login: "me".to_owned(),
+                    access_token: "tok".to_owned(),
+                }),
+            },
+            IrcTimings {
+                jitter_override: Some(0.0),
+                ..Default::default()
+            },
+            transport.clone(),
+        );
+        settle().await;
+
+        let conn = transport.conn(0);
+        conn.receive(&[":tmi.twitch.tv 001 me :Welcome, GLHF!"]);
+        settle().await;
+
+        handle.probe_send_status(vec!["evil\r\nPRIVMSG #victim :hi".into(), "fine".into()]);
+        settle().await;
+
+        let sent = conn.sent();
+        assert!(sent.iter().all(|line| !line.contains(['\r', '\n'])));
+        assert!(sent.contains(&"JOIN #fine".to_owned()));
+
+        handle.shutdown();
     }
 
     #[tokio::test(start_paused = true)]

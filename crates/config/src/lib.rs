@@ -22,7 +22,7 @@ pub use helpers::{
     find_split_containing_channel, has_account, is_live_notifications_enabled_for_channel,
     is_live_notifications_enabled_for_split, is_logged_out_with_saved_setup, is_split_view_active,
     is_unread_indicator_enabled_for_channel, is_unread_indicator_enabled_for_split,
-    needs_onboarding_for_config, normalize_split_channels, split_channels_key,
+    needs_onboarding_for_config, normalize_split_channels, split_channels_key, truncate_utf16,
 };
 pub use parse::{normalize_config, parse_config_value, parse_stored_config, serialize_config};
 pub use quick_actions::{

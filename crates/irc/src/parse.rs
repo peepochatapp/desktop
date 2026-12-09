@@ -601,7 +601,17 @@ pub fn parse_usernotice(message: &IrcMessage, now: Timestamp) -> Option<SystemMe
     let details = (!trimmed_details.is_empty()).then(|| trimmed_details.to_owned());
     let details_emotes = match (&details, message.tag("emotes")) {
         (Some(details_text), Some(raw_emotes)) if !raw_emotes.trim().is_empty() => {
-            parse_emotes_tag(raw_emotes, details_text)
+            let leading = trailing_text.len() - trailing_text.trim_start().len();
+            parse_emotes_tag(raw_emotes, &trailing_text)
+                .into_iter()
+                .filter(|emote| {
+                    emote.range.start >= leading && emote.range.end - leading <= details_text.len()
+                })
+                .map(|mut emote| {
+                    emote.range = emote.range.start - leading..emote.range.end - leading;
+                    emote
+                })
+                .collect()
         }
         _ => Vec::new(),
     };
@@ -1560,6 +1570,15 @@ mod tests {
         assert_eq!(backslash.details.as_deref(), Some(r"C:\server x Kappa"));
         assert_eq!(backslash.text, r"Foo subscribed! C:\server x Kappa");
         assert_eq!(backslash.details_emotes[0].range, 12..17);
+
+        let padded_raw = format!(
+            r"@display-name=Foo;emotes=25:1-5;id=sub-3;login=foo;msg-id=resub;room-id=123;system-msg=Foo\ssubscribed!;tmi-sent-ts={TMI_TS};user-id=42 :tmi.twitch.tv USERNOTICE #chan : Kappa"
+        );
+        let padded = parse_usernotice(&parse_line(&padded_raw).unwrap(), ts(TMI_TS)).unwrap();
+        assert_eq!(padded.details.as_deref(), Some("Kappa"));
+        assert_eq!(padded.details_emotes.len(), 1);
+        assert_eq!(padded.details_emotes[0].code, "Kappa");
+        assert_eq!(padded.details_emotes[0].range, 0..5);
 
         let raid_raw = format!(
             r"@display-name=Raider;id=raid-1;login=raider;msg-id=raid;msg-param-viewerCount=1234;room-id=1;system-msg=1234\sraiders\sfrom\sRaider\shave\sjoined!;tmi-sent-ts={TMI_TS};user-id=5 :tmi.twitch.tv USERNOTICE #chan"

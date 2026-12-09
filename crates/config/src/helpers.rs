@@ -8,6 +8,17 @@ use uuid::Uuid;
 use crate::split_layout::{SplitLayoutDirection, create_default_split_layout};
 use crate::{AppConfig, ChatLayoutConfig, ChatSplit, TwitchAccount, TwitchChannel};
 
+pub fn truncate_utf16(value: &str, max_units: usize) -> &str {
+    let mut units = 0;
+    for (index, ch) in value.char_indices() {
+        units += ch.len_utf16();
+        if units > max_units {
+            return &value[..index];
+        }
+    }
+    value
+}
+
 pub fn is_unread_indicator_enabled_for_channel(config: &AppConfig, login: &str) -> bool {
     if let Some(channel) = config.twitch.channels.iter().find(|c| c.login == login)
         && let Some(enabled) = channel.unread_indicator_enabled
@@ -203,4 +214,16 @@ pub fn find_message_urls(text: &str) -> Vec<MessageUrlMatch> {
             end: mat.end(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_utf16;
+
+    #[test]
+    fn truncate_utf16_counts_surrogate_pairs() {
+        assert_eq!(truncate_utf16("ab😀c", 3), "ab");
+        assert_eq!(truncate_utf16("ab😀c", 4), "ab😀");
+        assert_eq!(truncate_utf16("abc", 10), "abc");
+    }
 }

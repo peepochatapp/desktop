@@ -4,7 +4,7 @@ use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use peepochat_config::{HIGHLIGHT_PING_PATTERN_MAX_LENGTH, HighlightPingRule};
+use peepochat_config::{HIGHLIGHT_PING_PATTERN_MAX_LENGTH, HighlightPingRule, truncate_utf16};
 
 use super::widgets::{SwitchRow, group, row_text, section, tab};
 use super::{PingInput, SettingsDialog, patch_config, toggle};
@@ -18,10 +18,7 @@ fn create_ping_rule_id() -> String {
 }
 
 fn clamp_pattern(pattern: &str) -> String {
-    pattern
-        .chars()
-        .take(HIGHLIGHT_PING_PATTERN_MAX_LENGTH)
-        .collect()
+    truncate_utf16(pattern, HIGHLIGHT_PING_PATTERN_MAX_LENGTH).to_owned()
 }
 
 impl SettingsDialog {

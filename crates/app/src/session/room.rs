@@ -282,6 +282,9 @@ pub fn message_mentions(message: &ChatMessage, login: &str) -> bool {
 pub fn contains_login_word(text: &str, login: &str) -> bool {
     let lower = text.to_lowercase();
     let needle = login.to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut search_from = 0;
     while let Some(found) = lower[search_from..].find(&needle) {
@@ -295,7 +298,7 @@ pub fn contains_login_word(text: &str, login: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        search_from = start + needle.len().max(1);
+        search_from = end;
         if search_from >= lower.len() {
             break;
         }

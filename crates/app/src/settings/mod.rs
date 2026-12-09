@@ -373,7 +373,11 @@ impl SettingsDialog {
     }
 
     fn commit_font_family(&mut self, cx: &mut Context<Self>) {
-        let value = self.font_family.read(cx).value().trim().to_owned();
+        let value = peepochat_config::truncate_utf16(
+            self.font_family.read(cx).value().trim(),
+            peepochat_config::CHAT_FONT_FAMILY_MAX_LENGTH,
+        )
+        .to_owned();
         if value == self.config(cx).chat.font_family {
             return;
         }

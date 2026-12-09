@@ -109,7 +109,7 @@ pub struct ChatSelection(Rc<RefCell<SelectionState>>);
 type OrderKey = (usize, u32, usize);
 
 fn word_range(text: &str, offset: usize) -> Range<usize> {
-    let offset = offset.min(text.len());
+    let offset = floor_boundary(text, offset);
     let is_word = |ch: char| !ch.is_whitespace();
     let mut start = offset;
     for (index, ch) in text[..offset].char_indices().rev() {
@@ -500,5 +500,10 @@ mod tests {
         selection.extend(point_at("b", 0, 1));
         selection.set_order(rows(&["b"]));
         assert!(!selection.has_selection());
+    }
+
+    #[test]
+    fn word_range_snaps_offsets_inside_multibyte_chars() {
+        assert_eq!(super::word_range("héllo world", 2), 0..6);
     }
 }

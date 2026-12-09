@@ -1089,6 +1089,20 @@ fn backup_works_without_account_and_accepts_bare_config() {
 }
 
 #[test]
+fn backup_rejects_malformed_peepochat_envelopes() {
+    for envelope in [
+        json!({ "app": "peepochat", "appVersion": "", "exportedAt": "x", "schemaVersion": 1, "data": {} }),
+        json!({ "app": "peepochat", "appVersion": "1", "exportedAt": "x", "schemaVersion": 0, "data": {} }),
+        json!({ "app": "peepochat", "appVersion": "1", "exportedAt": "x", "schemaVersion": 1, "data": {}, "embeddedSounds": null }),
+    ] {
+        assert!(
+            parse_backup_payload(&envelope.to_string()).is_err(),
+            "{envelope}"
+        );
+    }
+}
+
+#[test]
 fn backup_filters_malformed_embedded_sounds_and_ignores_malformed_tts() {
     let parsed = parse_backup_payload(
         &serde_json::to_string(&json!({
@@ -1597,4 +1611,23 @@ fn split_layout_nodes_and_nested_config_keys_match_web_schema() {
             "pings",
         ]
     );
+}
+
+#[test]
+fn normalize_config_drops_empty_and_duplicate_channels() {
+    let mut config = create_default_config();
+    for login in ["Alpha", " # ", "#alpha", "beta"] {
+        config
+            .twitch
+            .channels
+            .push(create_twitch_channel(login, None, None));
+    }
+    let normalized = peepochat_config::normalize_config(config);
+    let logins: Vec<&str> = normalized
+        .twitch
+        .channels
+        .iter()
+        .map(|channel| channel.login.as_str())
+        .collect();
+    assert_eq!(logins, vec!["alpha", "beta"]);
 }

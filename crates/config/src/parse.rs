@@ -779,9 +779,11 @@ pub fn parse_stored_config(raw: &str) -> Option<AppConfig> {
 
 pub fn normalize_config(mut config: AppConfig) -> AppConfig {
     config.twitch.active_channel_login = normalize_login(&config.twitch.active_channel_login);
-    for channel in &mut config.twitch.channels {
+    let mut seen_channel_logins = HashSet::new();
+    config.twitch.channels.retain_mut(|channel| {
         channel.login = normalize_login(&channel.login);
-    }
+        !channel.login.is_empty() && seen_channel_logins.insert(channel.login.clone())
+    });
     if let Some(account) = &mut config.twitch.account {
         account.access_token_expires_at = account
             .access_token_expires_at
@@ -812,7 +814,7 @@ pub fn normalize_config(mut config: AppConfig) -> AppConfig {
             if id.is_empty() || channels.len() < 2 {
                 return None;
             }
-            let layout = normalize_split_layout(split.layout.as_ref(), &split.channels);
+            let layout = normalize_split_layout(split.layout.as_ref(), &channels);
             Some(ChatSplit {
                 id,
                 channels,

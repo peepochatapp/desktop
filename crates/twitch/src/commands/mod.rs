@@ -797,7 +797,7 @@ pub async fn execute_planned_command(
             if user.id == account_id {
                 return ChatCommandResult::error("You cannot block yourself.");
             }
-            match helix.block_user(&account_id, &user.id).await {
+            match helix.block_user(&user.id).await {
                 Ok(()) => ChatCommandResult::BlockedUserChanged {
                     user_id: user.id,
                     message: format!("Blocked {}.", user.login),
@@ -815,7 +815,7 @@ pub async fn execute_planned_command(
             if user.id == account_id {
                 return ChatCommandResult::error("You cannot block yourself.");
             }
-            match helix.unblock_user(&account_id, &user.id).await {
+            match helix.unblock_user(&user.id).await {
                 Ok(()) => ChatCommandResult::BlockedUserChanged {
                     user_id: user.id,
                     message: format!("Unblocked {}.", user.login),

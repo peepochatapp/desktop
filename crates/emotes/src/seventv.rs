@@ -490,7 +490,7 @@ impl Default for EventClientOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventApiAction {
     Connect { generation: u64 },
-    Close { code: u16 },
+    Close { code: u16, generation: u64 },
     Send(String),
     Emit(SevenTvEvent),
     ScheduleReconnect { delay: Duration },
@@ -650,6 +650,7 @@ impl EventApiState {
         self.should_reconnect = false;
         self.reconnect_attempt = 0;
         self.last_immediate_reconnect_at_ms = None;
+        let closing_generation = self.connect_generation;
         self.connect_generation += 1;
         self.session_ready = false;
         self.session_id.clear();
@@ -663,7 +664,10 @@ impl EventApiState {
 
         if self.socket_state != SocketState::Disconnected {
             self.socket_state = SocketState::Disconnected;
-            actions.push(EventApiAction::Close { code: 1000 });
+            actions.push(EventApiAction::Close {
+                code: 1000,
+                generation: closing_generation,
+            });
         }
 
         actions
@@ -739,7 +743,10 @@ impl EventApiState {
                 }
             }
             ServerMessage::Reconnect => {
-                vec![EventApiAction::Close { code: 1000 }]
+                vec![EventApiAction::Close {
+                    code: 1000,
+                    generation: self.connect_generation,
+                }]
             }
         }
     }
@@ -795,7 +802,10 @@ impl EventApiState {
         {
             return Vec::new();
         }
-        vec![EventApiAction::Close { code: 1000 }]
+        vec![EventApiAction::Close {
+            code: 1000,
+            generation,
+        }]
     }
 
     pub fn on_stable_connection(&mut self, generation: u64) {
@@ -808,11 +818,14 @@ impl EventApiState {
         if self.socket_state != SocketState::Open || !self.session_ready {
             return Vec::new();
         }
-        let timeout_ms = ((self.heartbeat_interval_ms as f64) * HEARTBEAT_TIMEOUT_MULTIPLIER)
-            .round() as u64
-            + HEARTBEAT_TIMEOUT_GRACE_MS;
+        let timeout_ms =
+            ((self.heartbeat_interval_ms as f64) * HEARTBEAT_TIMEOUT_MULTIPLIER).round() as u64;
+        let timeout_ms = timeout_ms.saturating_add(HEARTBEAT_TIMEOUT_GRACE_MS);
         if now_ms.saturating_sub(self.last_heartbeat_at_ms) > timeout_ms {
-            return vec![EventApiAction::Close { code: 1000 }];
+            return vec![EventApiAction::Close {
+                code: 1000,
+                generation: self.connect_generation,
+            }];
         }
         Vec::new()
     }
@@ -893,7 +906,10 @@ impl EventApiState {
         self.awaiting_resume_ack = false;
 
         if self.socket_state != SocketState::Disconnected {
-            actions.push(EventApiAction::Close { code: 1000 });
+            actions.push(EventApiAction::Close {
+                code: 1000,
+                generation: self.connect_generation,
+            });
         }
 
         for sub in self.desired.values_mut() {
@@ -1147,6 +1163,7 @@ async fn run_event_client(
     let mut stable_timer: Option<(u64, Pin<Box<Sleep>>)> = None;
     let mut reconnect_timer: Option<Pin<Box<Sleep>>> = None;
     let mut heartbeat_interval: Option<tokio::time::Interval> = None;
+    let mut connect_task: Option<tokio::task::JoinHandle<()>> = None;
 
     let (connect_tx, mut connect_rx) = mpsc::unbounded_channel::<(u64, Result<WsStream, String>)>();
 
@@ -1159,15 +1176,21 @@ async fn run_event_client(
                 EventApiAction::Connect { generation } => {
                     let target_url = url.clone();
                     let tx = connect_tx.clone();
-                    tokio::spawn(async move {
+                    if let Some(previous) = connect_task.take() {
+                        previous.abort();
+                    }
+                    connect_task = Some(tokio::spawn(async move {
                         let result = tokio_tungstenite::connect_async(&target_url)
                             .await
                             .map(|(ws, _)| ws)
                             .map_err(|err| err.to_string());
                         let _ = tx.send((generation, result));
-                    });
+                    }));
                 }
-                EventApiAction::Close { code } => {
+                EventApiAction::Close { code, generation } => {
+                    if let Some(task) = connect_task.take() {
+                        task.abort();
+                    }
                     if let Some(mut conn) = connection.take() {
                         let _ = conn
                             .stream
@@ -1178,6 +1201,8 @@ async fn run_event_client(
                             .await;
                         let _ = conn.stream.close(None).await;
                     }
+                    let r: f64 = rand::rng().random();
+                    pending_actions.extend(state.on_socket_closed(generation, None, r));
                 }
                 EventApiAction::Send(text) => {
                     if let Some(conn) = connection.as_mut()
@@ -1256,6 +1281,9 @@ async fn run_event_client(
                         pending_actions.extend(state.disconnect());
                     }
                     Some(ClientCommand::Shutdown) | None => {
+                        if let Some(task) = connect_task.take() {
+                            task.abort();
+                        }
                         if let Some(mut conn) = connection.take() {
                             let _ = conn.stream.close(None).await;
                         }
@@ -1912,7 +1940,10 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, EventApiAction::Send(s) if s.contains(r#""op":36"#)))
         );
-        assert!(second_unsub.contains(&EventApiAction::Close { code: 1000 }));
+        assert!(second_unsub.contains(&EventApiAction::Close {
+            code: 1000,
+            generation: 1
+        }));
         assert_eq!(state.desired_count(), 0);
     }
 
@@ -1935,7 +1966,10 @@ mod tests {
         assert!(state.on_heartbeat_tick(35_150).is_empty());
         assert_eq!(
             state.on_heartbeat_tick(35_200),
-            vec![EventApiAction::Close { code: 1000 }]
+            vec![EventApiAction::Close {
+                code: 1000,
+                generation: 1
+            }]
         );
 
         let closed = state.on_socket_closed(1, Some(1006), 0.0);
@@ -2019,7 +2053,10 @@ mod tests {
 
         assert_eq!(
             state.on_hello_timeout(1),
-            vec![EventApiAction::Close { code: 1000 }]
+            vec![EventApiAction::Close {
+                code: 1000,
+                generation: 1
+            }]
         );
 
         state.on_text_message(
@@ -2035,7 +2072,10 @@ mod tests {
 
         assert_eq!(
             state.on_text_message(1, r#"{"op":4}"#, 100),
-            vec![EventApiAction::Close { code: 1000 }]
+            vec![EventApiAction::Close {
+                code: 1000,
+                generation: 1
+            }]
         );
         state.on_socket_closed(1, Some(1000), 0.0);
 

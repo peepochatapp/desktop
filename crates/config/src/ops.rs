@@ -114,24 +114,22 @@ pub fn remove_channel(config: &AppConfig, login: &str) -> AppConfig {
         .channels
         .retain(|channel| channel.login != normalized);
 
-    let splits: Vec<ChatSplit> = config
-        .layout
-        .splits
-        .iter()
-        .filter_map(|split| {
-            let channels: Vec<String> = split
-                .channels
-                .iter()
-                .filter(|channel| **channel != normalized)
-                .cloned()
-                .collect();
-            let channels = normalize_split_channels(&channels);
-            (channels.len() >= 2).then(|| ChatSplit {
-                channels,
+    let splits = prune_splits(
+        config
+            .layout
+            .splits
+            .iter()
+            .map(|split| ChatSplit {
+                channels: split
+                    .channels
+                    .iter()
+                    .filter(|channel| normalize_login(channel) != normalized)
+                    .cloned()
+                    .collect(),
                 ..split.clone()
             })
-        })
-        .collect();
+            .collect(),
+    );
     let active_split_id = config
         .layout
         .active_split_id
@@ -306,7 +304,7 @@ pub fn remove_split_channel(config: &AppConfig, login: &str) -> AppConfig {
     let remaining: Vec<String> = active_split
         .channels
         .iter()
-        .filter(|channel| **channel != normalized)
+        .filter(|channel| normalize_login(channel) != normalized)
         .cloned()
         .collect();
     let next_channels = normalize_split_channels(&remaining);
@@ -328,21 +326,23 @@ pub fn remove_split_channel(config: &AppConfig, login: &str) -> AppConfig {
         if active_channel_login(config) == normalized {
             next.twitch.active_channel_login = next_channels[0].clone();
         }
-        let splits = config
-            .layout
-            .splits
-            .iter()
-            .map(|split| {
-                if split.id == active_id {
-                    ChatSplit {
-                        channels: next_channels.clone(),
-                        ..split.clone()
+        let splits = prune_splits(
+            config
+                .layout
+                .splits
+                .iter()
+                .map(|split| {
+                    if split.id == active_id {
+                        ChatSplit {
+                            channels: next_channels.clone(),
+                            ..split.clone()
+                        }
+                    } else {
+                        split.clone()
                     }
-                } else {
-                    split.clone()
-                }
-            })
-            .collect();
+                })
+                .collect(),
+        );
         return commit_layout(next, Some(active_id), splits, Some(order));
     }
 

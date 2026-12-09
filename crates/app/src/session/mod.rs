@@ -10,8 +10,11 @@ use std::time::Duration;
 use chrono::Utc;
 use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Task, WeakEntity};
 use indexmap::IndexMap;
-use peepochat_config::is_unread_indicator_enabled_for_channel;
 use peepochat_config::{AppConfig, ConfigStore, TwitchAccount};
+use peepochat_config::{
+    find_split_containing_channel, is_unread_indicator_enabled_for_channel,
+    is_unread_indicator_enabled_for_split,
+};
 use peepochat_emotes::catalog::{EmoteCatalog, ThirdPartyEmoteSets};
 use peepochat_emotes::picker::{EmotePickerPlatform, PickerBuildInput, build_picker_platforms};
 use peepochat_emotes::providers::{
@@ -82,11 +85,40 @@ struct RoomAssets {
     loading_room_id: Option<String>,
 }
 
+struct ConfigWriter {
+    store: ConfigStore,
+    pending: parking_lot::Mutex<Option<AppConfig>>,
+    write_lock: parking_lot::Mutex<()>,
+}
+
+impl ConfigWriter {
+    fn new(store: ConfigStore) -> Self {
+        Self {
+            store,
+            pending: parking_lot::Mutex::new(None),
+            write_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    fn stage(&self, config: AppConfig) {
+        *self.pending.lock() = Some(config);
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        let _guard = self.write_lock.lock();
+        let Some(config) = self.pending.lock().take() else {
+            return Ok(());
+        };
+        self.store.save(&config)
+    }
+}
+
 pub struct Session {
-    store: Arc<ConfigStore>,
+    writer: Arc<ConfigWriter>,
     pub(crate) credentials: Arc<CredentialStore>,
     config: AppConfig,
     save_task: Option<Task<()>>,
+    save_generation: u64,
     rooms: IndexMap<String, Entity<Room>>,
     room_assets: HashMap<String, RoomAssets>,
     read: IrcHandle,
@@ -122,18 +154,19 @@ impl Session {
     }
 
     pub fn init_in(dir: std::path::PathBuf, cx: &mut App) -> Entity<Session> {
-        let store = Arc::new(ConfigStore::new(dir.clone()));
+        let store = ConfigStore::new(dir.clone());
         let credentials = Arc::new(CredentialStore::new(dir));
         let config = store.load();
-        let session = cx.new(|cx| Session::new(store, credentials, config, cx));
+        let writer = Arc::new(ConfigWriter::new(store));
+        let session = cx.new(|cx| Session::new(writer, credentials, config, cx));
         session.update(cx, |session, cx| session.start(cx));
         cx.on_app_quit({
             let session = session.downgrade();
             move |cx| {
                 let flush = session.update(cx, |session, _| session.prepare_flush());
                 async move {
-                    if let Ok(Some((store, config))) = flush
-                        && let Err(error) = store.save(&config)
+                    if let Ok(Some(writer)) = flush
+                        && let Err(error) = writer.flush()
                     {
                         tracing::error!(%error, "failed to save config on quit");
                     }
@@ -145,7 +178,7 @@ impl Session {
     }
 
     fn new(
-        store: Arc<ConfigStore>,
+        writer: Arc<ConfigWriter>,
         credentials: Arc<CredentialStore>,
         config: AppConfig,
         cx: &mut Context<Self>,
@@ -175,10 +208,11 @@ impl Session {
             }
         });
         Self {
-            store,
+            writer,
             credentials,
             config,
             save_task: None,
+            save_generation: 0,
             rooms: IndexMap::new(),
             room_assets: HashMap::new(),
             read,
@@ -368,28 +402,40 @@ impl Session {
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save_generation = self.save_generation.wrapping_add(1);
+        let generation = self.save_generation;
         self.save_task = Some(cx.spawn(
             async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
                 cx.background_executor().timer(SAVE_DEBOUNCE).await;
-                let Ok(Some((store, config))) =
-                    this.update(cx, |session, _| session.prepare_flush())
-                else {
+                let Ok(writer) = this.update(cx, |session, _| session.stage_save()) else {
                     return;
                 };
                 let result = cx
                     .background_executor()
-                    .spawn(async move { store.save(&config) })
+                    .spawn(async move { writer.flush() })
                     .await;
-                if let Err(error) = result {
-                    tracing::error!(%error, "failed to save config");
+                match result {
+                    Ok(()) => {
+                        let _ = this.update(cx, |session, _| {
+                            if session.save_generation == generation {
+                                session.save_task = None;
+                            }
+                        });
+                    }
+                    Err(error) => tracing::error!(%error, "failed to save config"),
                 }
             },
         ));
     }
 
-    fn prepare_flush(&mut self) -> Option<(Arc<ConfigStore>, AppConfig)> {
+    fn stage_save(&self) -> Arc<ConfigWriter> {
+        self.writer.stage(self.config.clone());
+        self.writer.clone()
+    }
+
+    fn prepare_flush(&mut self) -> Option<Arc<ConfigWriter>> {
         drop(self.save_task.take()?);
-        Some((self.store.clone(), self.config.clone()))
+        Some(self.stage_save())
     }
 
     pub fn notice(&self, level: NoticeLevel, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -458,7 +504,11 @@ impl Session {
                 if self.visible_rooms.contains(login) {
                     return;
                 }
-                let unread = is_unread_indicator_enabled_for_channel(&self.config, login);
+                let unread = is_unread_indicator_enabled_for_channel(&self.config, login)
+                    || find_split_containing_channel(&self.config.layout.splits, login)
+                        .is_some_and(|split| {
+                            is_unread_indicator_enabled_for_split(&self.config, &split.id)
+                        });
                 let mention = *mentions_self;
                 room.update(cx, |room, cx| room.mark_unread(unread, mention, cx));
             }
@@ -1678,4 +1728,30 @@ async fn poll_channels(helix: &HelixClient, logins: &[String]) -> ChannelPoll {
         }
     }
     ChannelPoll { streams, users }
+}
+
+#[cfg(test)]
+mod tests {
+    use peepochat_config::{ConfigStore, create_default_config};
+
+    use super::ConfigWriter;
+
+    #[test]
+    fn config_writer_flushes_only_the_latest_staged_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let writer = ConfigWriter::new(ConfigStore::new(dir.path().to_path_buf()));
+
+        let mut first = create_default_config();
+        first.twitch.active_channel_login = "first".into();
+        let mut second = create_default_config();
+        second.twitch.active_channel_login = "second".into();
+
+        writer.stage(first);
+        writer.stage(second);
+        writer.flush().expect("flush");
+        writer.flush().expect("second flush is a no-op");
+
+        let loaded = ConfigStore::new(dir.path().to_path_buf()).load();
+        assert_eq!(loaded.twitch.active_channel_login, "second");
+    }
 }

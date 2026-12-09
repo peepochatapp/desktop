@@ -194,9 +194,17 @@ pub fn build_chat_body(
     }
 }
 
-pub fn build_system_details(message: &SystemMessage, catalog: &EmoteCatalog) -> Option<BodyModel> {
+pub fn build_system_details(
+    message: &SystemMessage,
+    catalog: &EmoteCatalog,
+    zero_width: bool,
+) -> Option<BodyModel> {
     let mut hydrated = message.clone();
-    hydrate_system_message_details(&mut hydrated, catalog, &HydrateOptions::default());
+    let options = HydrateOptions {
+        zero_width_enabled: zero_width,
+        ..HydrateOptions::default()
+    };
+    hydrate_system_message_details(&mut hydrated, catalog, &options);
     let details = hydrated
         .details
         .as_deref()
