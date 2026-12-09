@@ -138,6 +138,15 @@ pub struct RowState {
     pub ping_range: Option<Option<Range<usize>>>,
 }
 
+pub struct ThreadLine<'a> {
+    pub login: &'a str,
+    pub display_name: &'a str,
+    pub color: Option<&'a str>,
+    pub message: Option<&'a ChatMessage>,
+    pub body: Option<&'a BodyModel>,
+    pub text: &'a str,
+}
+
 pub struct BodyModel {
     pub offset: usize,
     pub text: SharedString,
@@ -574,6 +583,56 @@ impl RowEnv {
             color: self.palette.primary.opacity(0.35),
         })
         .into_any_element()
+    }
+
+    pub fn thread_line(&self, id: SharedString, line: ThreadLine<'_>) -> AnyElement {
+        let palette = &self.palette;
+        let name_color = self
+            .name_color(line.login, line.color)
+            .unwrap_or(palette.chat_message_foreground);
+        let action = line.message.is_some_and(|message| message.flags.is_action);
+        let mut items = Vec::new();
+        if let Some(message) = line.message {
+            self.badge_items(message, &mut items);
+        }
+        items.push(
+            TextSpan::new(
+                self.display_name(line.login, line.display_name).to_owned(),
+                name_color,
+            )
+            .weight(FontWeight::SEMIBOLD)
+            .into(),
+        );
+        if action {
+            items.push(TextSpan::new(" ", palette.chat_colon).into());
+        } else {
+            items.push(TextSpan::new(": ", palette.muted_foreground).into());
+        }
+        let body_color = if action {
+            name_color
+        } else {
+            palette.chat_message_foreground
+        };
+        match line.body {
+            Some(body) => self.body_items(body, body_color, action, false, None, &mut items),
+            None => items.push(TextSpan::new(collapse_whitespace(line.text), body_color).into()),
+        }
+        inline_flow(
+            id,
+            self.font_family.clone(),
+            self.metrics.font_size,
+            self.metrics.line_height,
+        )
+        .items(items)
+        .into_any_element()
+    }
+
+    pub fn username(&self, login: &str, display_name: &str, color: Option<&str>) -> (String, Hsla) {
+        (
+            self.display_name(login, display_name).to_owned(),
+            self.name_color(login, color)
+                .unwrap_or(self.palette.chat_message_foreground),
+        )
     }
 
     fn row_shell(

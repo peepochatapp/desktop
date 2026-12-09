@@ -4,6 +4,7 @@ pub mod highlights;
 pub mod inline_flow;
 pub mod pane;
 pub mod presentation;
+pub mod reply_tray;
 pub mod row;
 pub mod selection;
 pub mod sent_history;

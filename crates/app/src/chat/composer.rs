@@ -14,7 +14,7 @@ use peepochat_emotes::completion::{
     insert_emote_at_end, is_tab_state_current, next_suggestion_index, prev_suggestion_index,
     tab_complete,
 };
-use peepochat_model::{CatalogEmote, ChatMessage};
+use peepochat_model::{CatalogEmote, ChatReply};
 use peepochat_twitch::commands::completion::{
     CommandCompleterState, SuggestionDirection, apply_command_suggestion, find_command_suggestions,
     get_command_suggestion_index, should_complete_command_on_submit,
@@ -35,23 +35,6 @@ const NOTICE_DURATION: Duration = Duration::from_secs(6);
 const TAB_MATCH_LIMIT: usize = 50;
 const SUGGESTIONS_MAX_HEIGHT: f32 = 224.;
 
-#[derive(Clone)]
-pub struct ReplyTarget {
-    pub message_id: String,
-    pub display_name: String,
-    pub body: String,
-}
-
-impl ReplyTarget {
-    pub fn from_message(message: &ChatMessage) -> Self {
-        Self {
-            message_id: message.id.clone(),
-            display_name: message.display_name.clone(),
-            body: message.text.clone(),
-        }
-    }
-}
-
 struct Notice {
     level: NoticeLevel,
     message: String,
@@ -66,6 +49,7 @@ struct ColonState {
 
 pub enum ComposerEvent {
     OpenEmotePicker,
+    ReplyChanged,
 }
 
 pub struct Composer {
@@ -73,7 +57,7 @@ pub struct Composer {
     room: Entity<Room>,
     session: Entity<Session>,
     input: Entity<TextareaState>,
-    reply: Option<ReplyTarget>,
+    reply: Option<ChatReply>,
     notice: Option<Notice>,
     notice_task: Option<Task<()>>,
     colon: ColonState,
@@ -178,15 +162,33 @@ impl Composer {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
+    pub fn reply(&self) -> Option<&ChatReply> {
+        self.reply.as_ref()
+    }
+
     pub fn set_reply(
         &mut self,
-        reply: Option<ReplyTarget>,
+        reply: Option<ChatReply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reply = reply;
+        self.replace_reply(reply, cx);
         self.focus(window, cx);
+    }
+
+    pub fn replace_reply(&mut self, reply: Option<ChatReply>, cx: &mut Context<Self>) {
+        if self.reply == reply {
+            return;
+        }
+        self.reply = reply;
+        cx.emit(ComposerEvent::ReplyChanged);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_text(text.to_owned(), text.len(), window, cx);
+        self.focus(window, cx);
     }
 
     pub fn insert_emote(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -479,7 +481,7 @@ impl Composer {
                     cx.notify();
                 } else if self.reply.is_some() {
                     cx.stop_propagation();
-                    self.reply = None;
+                    self.replace_reply(None, cx);
                     cx.notify();
                 }
             }
@@ -515,7 +517,10 @@ impl Composer {
             );
             return;
         }
-        let reply_id = self.reply.as_ref().map(|reply| reply.message_id.clone());
+        let reply_id = self
+            .reply
+            .as_ref()
+            .map(|reply| reply.parent_message_id.clone());
         let login = self.login.clone();
         let task = self.session.update(cx, |session, cx| {
             session.send_message(&login, &text, reply_id, cx)
@@ -528,14 +533,14 @@ impl Composer {
                 match outcome {
                     SendOutcome::Sent => {
                         this.history.push(composed);
-                        this.reply = None;
+                        this.replace_reply(None, cx);
                         this.tab = None;
                         this.set_text(String::new(), 0, window, cx);
                     }
                     SendOutcome::Feedback { level, message } => {
                         if level != NoticeLevel::Error {
                             this.history.push(composed);
-                            this.reply = None;
+                            this.replace_reply(None, cx);
                             this.set_text(String::new(), 0, window, cx);
                         }
                         this.show_notice(level, message, cx);
@@ -647,7 +652,6 @@ impl Composer {
                     index == current,
                     &palette,
                 )
-                .items_start()
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.apply_command(index, window, cx)),
                 )
@@ -753,65 +757,6 @@ impl Render for Composer {
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let suggestions = self.render_suggestions(cx);
 
-        let reply_banner = self.reply.as_ref().map(|reply| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .border_t_1()
-                .border_color(palette.border)
-                .tw_text_xs()
-                .child(
-                    lucide("corner-up-left")
-                        .size(px(14.))
-                        .text_color(palette.muted_foreground),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .text_color(palette.muted_foreground)
-                                .child("Replying to")
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.foreground)
-                                        .child(format!("@{}", reply.display_name)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(palette.muted_foreground)
-                                .child(reply.body.clone()),
-                        ),
-                )
-                .child(
-                    surface("cancel-reply")
-                        .colors(gpui_kit::transparent_black(), palette.accent)
-                        .size(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tw_rounded_md()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reply = None;
-                            cx.notify();
-                        }))
-                        .child(lucide("x").size(px(14.))),
-                )
-        });
-
         let notice = self.notice.as_ref().map(|notice| {
             let color = match notice.level {
                 NoticeLevel::Error => palette.destructive,
@@ -835,92 +780,82 @@ impl Render for Composer {
                 .child(notice.message.clone())
         });
 
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .children(reply_banner)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_end()
-                    .gap_1()
-                    .p_2()
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .children(notice)
-                            .children(suggestions)
-                            .child(
-                                div()
-                                    .relative()
-                                    .tw_rounded_lg()
-                                    .border_1()
-                                    .border_color(palette.border.opacity(0.5))
-                                    .bg(palette.input.opacity(0.3))
-                                    .child(
-                                        Textarea::new(&self.input)
-                                            .appearance(false)
-                                            .disabled(!can_send)
-                                            .tw_text_sm()
-                                            .pr(px(30.)),
-                                    )
-                                    .child(
-                                        div().absolute().right_1().bottom_1().child(
-                                            surface("emote-picker-button")
-                                                .colors(
-                                                    gpui_kit::transparent_black(),
-                                                    palette.accent,
-                                                )
-                                                .foreground(
-                                                    palette.muted_foreground,
-                                                    palette.foreground,
-                                                )
-                                                .size(px(28.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tw_rounded_md()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(ComposerEvent::OpenEmotePicker)
-                                                }))
-                                                .child(
-                                                    lucide("face-slightly-smiling").size(px(16.)),
-                                                ),
-                                        ),
+        div().flex_shrink_0().flex().flex_col().child(
+            div()
+                .relative()
+                .flex()
+                .items_end()
+                .gap_1()
+                .p_2()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .children(notice)
+                        .children(suggestions)
+                        .child(
+                            div()
+                                .relative()
+                                .tw_rounded_lg()
+                                .border_1()
+                                .border_color(palette.border.opacity(0.5))
+                                .bg(palette.input.opacity(0.3))
+                                .child(
+                                    Textarea::new(&self.input)
+                                        .appearance(false)
+                                        .disabled(!can_send)
+                                        .tw_text_sm()
+                                        .pr(px(30.)),
+                                )
+                                .child(
+                                    div().absolute().right_1().bottom_1().child(
+                                        surface("emote-picker-button")
+                                            .colors(gpui_kit::transparent_black(), palette.accent)
+                                            .foreground(
+                                                palette.muted_foreground,
+                                                palette.foreground,
+                                            )
+                                            .size(px(28.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tw_rounded_md()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ComposerEvent::OpenEmotePicker)
+                                            }))
+                                            .child(lucide("face-slightly-smiling").size(px(16.))),
                                     ),
-                            ),
-                    )
-                    .child({
-                        let enabled = can_send && has_text;
-                        let hover = motion::hover("send-button", motion::colors(), window, cx);
-                        let brightness = if enabled {
-                            1. + 0.1 * hover.progress
-                        } else {
-                            1.
-                        };
-                        div()
-                            .id("send-button")
-                            .relative()
-                            .size(px(38.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(palette.shine_foreground)
-                            .on_hover(hover.listener())
-                            .when(!enabled, |this| this.opacity(0.5))
-                            .when(enabled, |this| {
-                                this.cursor_pointer().active(|style| style.top(px(1.)))
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                            .child(shine_surface(px(10.), px(2.), brightness, &palette))
-                            .child(lucide("send-horizontal").size(px(16.)).relative())
-                    }),
-            )
+                                ),
+                        ),
+                )
+                .child({
+                    let enabled = can_send && has_text;
+                    let hover = motion::hover("send-button", motion::colors(), window, cx);
+                    let brightness = if enabled {
+                        1. + 0.1 * hover.progress
+                    } else {
+                        1.
+                    };
+                    div()
+                        .id("send-button")
+                        .relative()
+                        .size(px(38.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette.shine_foreground)
+                        .on_hover(hover.listener())
+                        .when(!enabled, |this| this.opacity(0.5))
+                        .when(enabled, |this| {
+                            this.cursor_pointer().active(|style| style.top(px(1.)))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                        .child(shine_surface(px(10.), px(2.), brightness, &palette))
+                        .child(lucide("send-horizontal").size(px(16.)).relative())
+                }),
+        )
     }
 }

@@ -41,6 +41,7 @@ fn fixture_lines(channel: &str) -> Vec<String> {
             "#FF4500",
             "moderator/1",
             "hello everyone, how's the stream going today?",
+            "",
         ),
         (
             "bob_the_builder",
@@ -48,6 +49,7 @@ fn fixture_lines(channel: &str) -> Vec<String> {
             "#1E90FF",
             "subscriber/12",
             "LUL that was amazing",
+            "",
         ),
         (
             "carol",
@@ -55,13 +57,15 @@ fn fixture_lines(channel: &str) -> Vec<String> {
             "#9ACD32",
             "",
             "can someone link the schedule? I missed the announcement earlier",
+            "",
         ),
         (
             "dave",
             "Dave",
             "#DAA520",
             "vip/1",
-            "@alice it's going great so far",
+            "@Alice it's going great so far",
+            "reply-parent-display-name=Alice;reply-parent-msg-body=hello\\severyone,\\show's\\sthe\\sstream\\sgoing\\stoday?;reply-parent-msg-id=fixture-{channel}-0;reply-parent-user-id=100;reply-parent-user-login=alice;reply-thread-parent-msg-id=fixture-{channel}-0;reply-thread-parent-user-login=alice;",
         ),
         (
             "eve",
@@ -69,6 +73,7 @@ fn fixture_lines(channel: &str) -> Vec<String> {
             "#8A2BE2",
             "subscriber/3",
             "this chat is moving fast today",
+            "",
         ),
         (
             "frank",
@@ -76,14 +81,16 @@ fn fixture_lines(channel: &str) -> Vec<String> {
             "#2E8B57",
             "",
             "first time catching this live, hi chat",
+            "",
         ),
     ];
     chatters
         .iter()
         .enumerate()
-        .map(|(index, (login, display, color, badges, text))| {
+        .map(|(index, (login, display, color, badges, text, reply))| {
+            let reply = reply.replace("{channel}", channel);
             format!(
-                "@badge-info=;badges={badges};color={color};display-name={display};emotes=;id=fixture-{channel}-{index};room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
+                "@badge-info=;badges={badges};color={color};display-name={display};emotes=;id=fixture-{channel}-{index};{reply}room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
                 ts = now - (chatters.len() - index) as i64 * 4000,
                 uid = 100 + index,
             )
@@ -174,6 +181,48 @@ fn render_screenshots() {
         })
     });
     capture(&mut cx, window, &output, "workspace-dark");
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("lirik") {
+            let composer = pane.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| {
+                composer.set_reply(
+                    Some(peepochat_model::ChatReply {
+                        parent_message_id: "fixture-lirik-3".to_owned(),
+                        thread_root_message_id: "fixture-lirik-0".to_owned(),
+                        parent_display_name: "Dave".to_owned(),
+                        parent_user_name: "dave".to_owned(),
+                        parent_body: "@Alice it's going great so far".to_owned(),
+                        parent_color: Some("#DAA520".to_owned()),
+                    }),
+                    window,
+                    cx,
+                )
+            });
+        }
+        if let Some(pane) = workspace.read(cx).pane_for("xqc") {
+            let composer = pane.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| composer.set_draft("/ba", window, cx));
+        }
+        if let Some(pane) = workspace.read(cx).pane_for("forsen") {
+            let composer = pane.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| {
+                composer.set_draft("/timeout someone", window, cx)
+            });
+        }
+    });
+    capture(&mut cx, window, &output, "composer-dark");
+    let _ = cx.update_window(window, |_, window, cx| {
+        for login in ["lirik", "xqc", "forsen"] {
+            if let Some(pane) = workspace.read(cx).pane_for(login) {
+                let composer = pane.read(cx).composer().clone();
+                composer.update(cx, |composer, cx| {
+                    composer.replace_reply(None, cx);
+                    composer.set_draft("", window, cx);
+                });
+            }
+        }
+    });
 
     let _ = cx.update_window(window, |_, window, cx| {
         if let Some(pane) = workspace.read(cx).pane_for("lirik") {

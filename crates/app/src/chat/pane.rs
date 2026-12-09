@@ -14,13 +14,15 @@ use gpui_kit::{
     point, prelude::FluentBuilder, px,
 };
 use peepochat_config::AppConfig;
+use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{ChatMessage, TimelineEntry, TimelineItem};
 use peepochat_twitch::moderation::permissions::AccountContext;
 
-use super::composer::{Composer, ComposerEvent, ReplyTarget};
+use super::composer::{Composer, ComposerEvent};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
 use super::highlights::PingMatcher;
 use super::presentation::{ChatMetrics, chat_font_family};
+use super::reply_tray::ReplyTray;
 use super::row::{
     BodyModel, ModerationContext, RowCallbacks, RowEnv, RowState, UserTarget, build_chat_body,
     build_system_details, lucide,
@@ -144,6 +146,7 @@ pub struct ChatPane {
     menu: Option<PaneMenu>,
     user_card: Option<(Entity<UserCard>, Point<Pixels>)>,
     emote_picker: Option<Entity<EmotePicker>>,
+    reply_tray: Option<ReplyTray>,
     following: bool,
     resume: Option<ResumeScroll>,
     focus_handle: FocusHandle,
@@ -190,6 +193,7 @@ impl ChatPane {
                     ComposerEvent::OpenEmotePicker => {
                         pane.toggle_emote_picker(window, cx);
                     }
+                    ComposerEvent::ReplyChanged => cx.notify(),
                 },
             ),
             cx.subscribe(&session, |_, _, event: &SessionEvent, cx| match event {
@@ -228,6 +232,7 @@ impl ChatPane {
             menu: None,
             user_card: None,
             emote_picker: None,
+            reply_tray: None,
             following: true,
             resume: None,
             focus_handle: cx.focus_handle(),
@@ -242,6 +247,11 @@ impl ChatPane {
 
     pub fn login(&self) -> &str {
         &self.login
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer(&self) -> &Entity<Composer> {
+        &self.composer
     }
 
     pub fn set_removable(&mut self, removable: bool, cx: &mut Context<Self>) {
@@ -313,7 +323,7 @@ impl ChatPane {
             move |message: Arc<ChatMessage>, window: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |pane, cx| {
                     pane.composer.update(cx, |composer, cx| {
-                        composer.set_reply(Some(ReplyTarget::from_message(&message)), window, cx);
+                        composer.set_reply(Some(reply_for_message(&message)), window, cx);
                     });
                 });
             }
@@ -648,6 +658,28 @@ impl ChatPane {
         .detach();
         self.user_card = Some((card, position));
         cx.notify();
+    }
+
+    fn render_reply_tray(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cached = self.reply_tray.take();
+        let reply = self.composer.read(cx).reply()?.clone();
+        let room = self.room.read(cx);
+        let tray = ReplyTray::sync(
+            cached,
+            room.timeline.items(),
+            room.timeline.revision(),
+            &reply,
+            &room.catalog,
+            self.body_key,
+        );
+        if tray.selected_deleted() {
+            self.composer
+                .update(cx, |composer, cx| composer.replace_reply(None, cx));
+            return None;
+        }
+        let element = tray.render(&self.env, &self.composer);
+        self.reply_tray = Some(tray);
+        Some(element)
     }
 
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1300,6 +1332,7 @@ impl Render for ChatPane {
                         )
                     }),
             )
+            .children(self.render_reply_tray(cx))
             .child(self.composer.clone())
             .children(self.emote_picker.clone().map(|picker| {
                 let entrance = motion::Entrance::new(
