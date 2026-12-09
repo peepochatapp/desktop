@@ -4,9 +4,9 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::FluentBuilder,
-    px,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder, px,
 };
 use peepochat_emotes::completion::{
     ColonCompletionOptions, EmoteCompletionSearchMode, EmoteTabCompleterState,
@@ -15,6 +15,11 @@ use peepochat_emotes::completion::{
     tab_complete,
 };
 use peepochat_model::{CatalogEmote, ChatMessage};
+use peepochat_twitch::commands::completion::{
+    CommandCompleterState, SuggestionDirection, apply_command_suggestion, find_command_suggestions,
+    get_command_suggestion_index, should_complete_command_on_submit,
+    should_suppress_emote_completion,
+};
 
 use super::row::lucide;
 use crate::images::remote_image;
@@ -27,6 +32,7 @@ use crate::ui::text::{ShadcnRadius, TailwindText};
 const MESSAGE_LIMIT: usize = 500;
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
 const TAB_MATCH_LIMIT: usize = 50;
+const SUGGESTIONS_MAX_HEIGHT: f32 = 224.;
 
 #[derive(Clone)]
 pub struct ReplyTarget {
@@ -70,6 +76,8 @@ pub struct Composer {
     notice: Option<Notice>,
     notice_task: Option<Task<()>>,
     colon: ColonState,
+    command: CommandCompleterState,
+    suggestion_scroll: ScrollHandle,
     tab: Option<EmoteTabCompleterState>,
     suppress_change: bool,
     sending: bool,
@@ -129,6 +137,8 @@ impl Composer {
             notice: None,
             notice_task: None,
             colon: ColonState::default(),
+            command: CommandCompleterState::default(),
+            suggestion_scroll: ScrollHandle::new(),
             tab: None,
             suppress_change: false,
             sending: false,
@@ -197,7 +207,7 @@ impl Composer {
             input.set_selected_range(caret..caret, cx);
         });
         self.suppress_change = false;
-        self.refresh_colon(cx);
+        self.refresh_completers(cx);
     }
 
     fn on_change(&mut self, cx: &mut Context<Self>) {
@@ -209,16 +219,83 @@ impl Composer {
         if !is_tab_state_current(self.tab.as_ref(), &value, cursor) {
             self.tab = None;
         }
-        self.refresh_colon(cx);
+        self.refresh_completers(cx);
     }
 
     fn candidates(&self, cx: &App) -> Vec<Arc<CatalogEmote>> {
         self.room.read(cx).catalog.completion_candidates().to_vec()
     }
 
+    fn refresh_completers(&mut self, cx: &mut Context<Self>) {
+        self.refresh_command(cx);
+        self.refresh_colon(cx);
+    }
+
+    fn refresh_command(&mut self, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value();
+        let cursor = self.input.read(cx).cursor();
+        let mut next = find_command_suggestions(&value, cursor);
+        let same_list = next.suggestions.len() == self.command.suggestions.len()
+            && next
+                .suggestions
+                .iter()
+                .zip(&self.command.suggestions)
+                .all(|(left, right)| left.name == right.name);
+        if same_list {
+            next.current = self
+                .command
+                .current
+                .min(next.suggestions.len().saturating_sub(1));
+        } else {
+            self.suggestion_scroll.scroll_to_item(0);
+        }
+        self.command = next;
+        cx.notify();
+    }
+
+    fn command_open(&self) -> bool {
+        self.command.active
+            && (!self.command.suggestions.is_empty()
+                || self.command.usage_hint.is_some()
+                || self.command.usage_hint_detail.is_some())
+    }
+
+    fn command_list_open(&self) -> bool {
+        self.command.active && !self.command.suggestions.is_empty()
+    }
+
+    fn apply_command(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(suggestion) = self.command.suggestions.get(index).cloned() else {
+            return;
+        };
+        let Some(range) = self.command.replace_range.clone() else {
+            return;
+        };
+        let value = self.input.read(cx).value().to_string();
+        let applied = apply_command_suggestion(&value, range, &suggestion);
+        self.command = CommandCompleterState::default();
+        self.set_text(applied.value, applied.caret, window, cx);
+        self.focus(window, cx);
+    }
+
+    fn move_command(&mut self, direction: SuggestionDirection, cx: &mut Context<Self>) {
+        self.command.current = get_command_suggestion_index(
+            self.command.current,
+            self.command.suggestions.len(),
+            direction,
+        );
+        self.suggestion_scroll.scroll_to_item(self.command.current);
+        cx.notify();
+    }
+
     fn refresh_colon(&mut self, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value();
         let cursor = self.input.read(cx).cursor();
+        if should_suppress_emote_completion(&value) {
+            self.colon = ColonState::default();
+            cx.notify();
+            return;
+        }
         let candidates = self.candidates(cx);
         let result = find_colon_emote_suggestions(
             &value,
@@ -232,6 +309,7 @@ impl Composer {
                 .current
                 .min(result.suggestions.len().saturating_sub(1))
         } else {
+            self.suggestion_scroll.scroll_to_item(0);
             0
         };
         self.colon = ColonState {
@@ -252,6 +330,7 @@ impl Composer {
         self.colon = ColonState::default();
         self.set_text(applied.value, applied.caret, window, cx);
         self.colon = ColonState::default();
+        self.focus(window, cx);
         cx.notify();
     }
 
@@ -318,32 +397,51 @@ impl Composer {
             return;
         }
         let colon_open = !self.colon.suggestions.is_empty();
+        let command_list_open = self.command_list_open();
         match key {
             "tab" if !modifiers.control && !modifiers.alt => {
                 cx.stop_propagation();
-                if colon_open {
+                let value = self.input.read(cx).value();
+                if should_complete_command_on_submit(&value, &self.command) {
+                    let index = self.command.current;
+                    self.apply_command(index, window, cx);
+                } else if colon_open {
                     let index = self.colon.current;
                     self.apply_colon(index, window, cx);
                 } else {
                     self.tab_complete(modifiers.shift, window, cx);
                 }
             }
+            "up" if command_list_open && !modifiers.modified() => {
+                cx.stop_propagation();
+                self.move_command(SuggestionDirection::Prev, cx);
+            }
+            "down" if command_list_open && !modifiers.modified() => {
+                cx.stop_propagation();
+                self.move_command(SuggestionDirection::Next, cx);
+            }
             "up" if colon_open && !modifiers.modified() => {
                 cx.stop_propagation();
                 self.colon.current =
                     prev_suggestion_index(self.colon.current, self.colon.suggestions.len());
+                self.suggestion_scroll.scroll_to_item(self.colon.current);
                 cx.notify();
             }
             "down" if colon_open && !modifiers.modified() => {
                 cx.stop_propagation();
                 self.colon.current =
                     next_suggestion_index(self.colon.current, self.colon.suggestions.len());
+                self.suggestion_scroll.scroll_to_item(self.colon.current);
                 cx.notify();
             }
             "escape" if !modifiers.modified() => {
                 if colon_open {
                     cx.stop_propagation();
                     self.colon = ColonState::default();
+                    cx.notify();
+                } else if self.command_open() {
+                    cx.stop_propagation();
+                    self.command = CommandCompleterState::default();
                     cx.notify();
                 } else if self.reply.is_some() {
                     cx.stop_propagation();
@@ -359,6 +457,12 @@ impl Composer {
         if !self.colon.suggestions.is_empty() {
             let index = self.colon.current;
             self.apply_colon(index, window, cx);
+            return;
+        }
+        let value = self.input.read(cx).value();
+        if should_complete_command_on_submit(&value, &self.command) {
+            let index = self.command.current;
+            self.apply_command(index, window, cx);
             return;
         }
         if self.sending {
@@ -420,9 +524,16 @@ impl Composer {
     }
 
     fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.colon.suggestions.is_empty() {
-            return None;
+        if !self.colon.suggestions.is_empty() {
+            return Some(self.render_emote_suggestions(cx));
         }
+        if self.command_open() {
+            return Some(self.render_command_suggestions(cx));
+        }
+        None
+    }
+
+    fn render_emote_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let current = self.colon.current;
         let rows = self
@@ -431,64 +542,170 @@ impl Composer {
             .iter()
             .enumerate()
             .map(|(index, emote)| {
-                let selected = index == current;
                 let url = emote.image.best_for_scale(2.0).to_owned();
-                div()
-                    .id(SharedString::from(format!("colon-{index}")))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .tw_rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(palette.accent))
-                    .hover(|style| style.bg(palette.accent))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.apply_colon(index, window, cx)),
-                    )
-                    .child(
-                        div()
-                            .size(px(24.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(remote_image(url).size(px(24.))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .tw_text_sm()
-                            .child(emote.code.clone()),
-                    )
-                    .child(
-                        div()
-                            .tw_text_xs()
-                            .text_color(palette.muted_foreground)
-                            .child(emote.provider.label()),
-                    )
+                suggestion_row(
+                    SharedString::from(format!("emote-suggestion-{index}")),
+                    index == current,
+                    &palette,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.apply_colon(index, window, cx)),
+                )
+                .child(
+                    div()
+                        .size(px(28.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(remote_image(url).size(px(28.))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(emote.code.clone()),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .tw_text_xs()
+                        .text_color(palette.muted_foreground)
+                        .child(emote.provider.label()),
+                )
             });
-        Some(
-            div()
-                .id("colon-suggestions")
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .mb_1p5()
-                .w_full()
-                .max_h(px(260.))
-                .overflow_y_scroll()
-                .p_1()
-                .tw_rounded_lg()
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.popover)
-                .shadow_md()
-                .children(rows)
-                .into_any_element(),
-        )
+        suggestion_popup("emote-suggestions", &palette)
+            .child(suggestion_list("emote-suggestion-list", &self.suggestion_scroll).children(rows))
+            .into_any_element()
     }
+
+    fn render_command_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let current = self.command.current;
+        let hint = (self.command.usage_hint.is_some() || self.command.usage_hint_detail.is_some())
+            .then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2p5()
+                    .py_2()
+                    .when(!self.command.suggestions.is_empty(), |this| {
+                        this.border_b_1().border_color(palette.border.opacity(0.6))
+                    })
+                    .tw_text_xs()
+                    .text_color(palette.muted_foreground)
+                    .children(self.command.usage_hint.clone())
+                    .children(self.command.usage_hint_detail.clone())
+            });
+        let rows = self
+            .command
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                suggestion_row(
+                    SharedString::from(format!("command-suggestion-{index}")),
+                    index == current,
+                    &palette,
+                )
+                .items_start()
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.apply_command(index, window, cx)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(suggestion.display.clone()),
+                )
+                .when(!suggestion.usage.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(palette.muted_foreground)
+                            .child(suggestion.usage),
+                    )
+                })
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .tw_text_xs()
+                        .text_color(palette.muted_foreground)
+                        .child(suggestion.description),
+                )
+            })
+            .collect::<Vec<_>>();
+        suggestion_popup("command-suggestions", &palette)
+            .children(hint)
+            .when(!rows.is_empty(), |this| {
+                this.child(
+                    suggestion_list("command-suggestion-list", &self.suggestion_scroll)
+                        .children(rows),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+fn suggestion_popup(id: &'static str, palette: &crate::theme::Palette) -> Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .bottom_full()
+        .left_0()
+        .mb_1p5()
+        .w_full()
+        .max_h(px(SUGGESTIONS_MAX_HEIGHT))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .tw_rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.popover)
+        .shadow_md()
+}
+
+fn suggestion_list(id: &'static str, scroll: &ScrollHandle) -> Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .py_1()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+}
+
+fn suggestion_row(
+    id: SharedString,
+    selected: bool,
+    palette: &crate::theme::Palette,
+) -> Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .tw_text_sm()
+        .cursor_pointer()
+        .when(selected, |this| {
+            this.bg(palette.accent)
+                .text_color(palette.accent_foreground)
+        })
+        .when(!selected, |this| {
+            this.hover(|style| style.bg(palette.muted))
+        })
 }
 
 impl Render for Composer {
