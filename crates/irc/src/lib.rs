@@ -8,4 +8,5 @@ pub mod positions;
 pub mod recent;
 pub mod send;
 pub mod shared_chat;
+pub mod threads;
 pub mod timeline;
