@@ -1,3 +1,4 @@
+pub mod hotkeys;
 mod sidebar;
 mod split;
 mod title_bar;
@@ -8,10 +9,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowBounds, deferred, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    WindowBounds, deferred, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
@@ -23,11 +24,15 @@ use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
 use crate::settings::{SettingsDialog, SettingsEvent};
 use crate::theme::{ActivePalette, UI_FONT_FAMILY, apply_theme};
-use crate::ui::layers;
+use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::{layers, motion};
 use crate::ui_state::{UiPrefs, WindowGeometry};
 
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const MAX_TOASTS: usize = 4;
+const TOAST_ENTER: Duration = Duration::from_millis(400);
+const TOAST_EXIT: Duration = Duration::from_millis(200);
+const TOAST_SLIDE: f32 = 48.;
 const BOUNDS_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 pub enum WorkspaceMenu {
@@ -44,6 +49,7 @@ pub enum WorkspaceMenu {
     },
 }
 
+#[derive(Clone)]
 enum Dialog {
     AddChannel(Entity<AddChannelDialog>),
     Login(Entity<LoginDialog>),
@@ -79,6 +85,7 @@ struct Toast {
     id: u64,
     level: NoticeLevel,
     message: String,
+    leaving: bool,
 }
 
 pub struct Workspace {
@@ -87,13 +94,17 @@ pub struct Workspace {
     sidebar_visible: bool,
     menu: Option<WorkspaceMenu>,
     dialog: Option<Dialog>,
+    closing_dialog: Option<Dialog>,
+    focus: FocusHandle,
+    focus_return: Option<FocusHandle>,
+    last_focused_pane: Option<String>,
+    pending_composer_focus: Option<String>,
     resize: Option<ResizeDrag>,
     pane_drag: Option<PaneDrag>,
     geometry: Rc<RefCell<Geometry>>,
     toasts: Vec<Toast>,
     next_toast_id: u64,
     toast_tasks: HashMap<u64, Task<()>>,
-    hovered_sidebar: Option<String>,
     bounds_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -137,13 +148,17 @@ impl Workspace {
             sidebar_visible,
             menu: None,
             dialog: None,
+            closing_dialog: None,
+            focus: cx.focus_handle(),
+            focus_return: None,
+            last_focused_pane: None,
+            pending_composer_focus: None,
             resize: None,
             pane_drag: None,
             geometry: Rc::default(),
             toasts: Vec::new(),
             next_toast_id: 0,
             toast_tasks: HashMap::new(),
-            hovered_sidebar: None,
             bounds_task: None,
             _subscriptions: subscriptions,
         }
@@ -303,7 +318,12 @@ impl Workspace {
     fn push_toast(&mut self, level: NoticeLevel, message: String, cx: &mut Context<Self>) {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        self.toasts.push(Toast { id, level, message });
+        self.toasts.push(Toast {
+            id,
+            level,
+            message,
+            leaving: false,
+        });
         while self.toasts.len() > MAX_TOASTS {
             let removed = self.toasts.remove(0);
             self.toast_tasks.remove(&removed.id);
@@ -317,6 +337,23 @@ impl Workspace {
     }
 
     fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(toast) = self
+            .toasts
+            .iter_mut()
+            .find(|toast| toast.id == id && !toast.leaving)
+        else {
+            return;
+        };
+        toast.leaving = true;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_EXIT).await;
+            let _ = this.update(cx, |workspace, cx| workspace.remove_toast(id, cx));
+        });
+        self.toast_tasks.insert(id, task);
+        cx.notify();
+    }
+
+    fn remove_toast(&mut self, id: u64, cx: &mut Context<Self>) {
         self.toasts.retain(|toast| toast.id != id);
         self.toast_tasks.remove(&id);
         cx.notify();
@@ -334,8 +371,7 @@ impl Workspace {
             },
         )
         .detach();
-        self.dialog = Some(Dialog::AddChannel(dialog));
-        cx.notify();
+        self.show_dialog(Dialog::AddChannel(dialog), window, cx);
     }
 
     pub fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,8 +386,7 @@ impl Workspace {
             },
         )
         .detach();
-        self.dialog = Some(Dialog::Login(dialog));
-        cx.notify();
+        self.show_dialog(Dialog::Login(dialog), window, cx);
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,8 +401,7 @@ impl Workspace {
             },
         )
         .detach();
-        self.dialog = Some(Dialog::Settings(dialog));
-        cx.notify();
+        self.show_dialog(Dialog::Settings(dialog), window, cx);
     }
 
     #[cfg(test)]
@@ -383,9 +417,20 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
-        self.dialog = None;
+    fn show_dialog(&mut self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) {
+        if self.dialog.is_none() {
+            self.focus_return = window.focused(cx);
+        }
+        self.closing_dialog = None;
+        self.dialog = Some(dialog);
         cx.notify();
+    }
+
+    pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.take() {
+            self.closing_dialog = Some(dialog);
+            cx.notify();
+        }
     }
 
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -400,7 +445,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .tw_text_sm()
                 .text_color(palette.muted_foreground)
                 .child("Add a channel from the sidebar to start chatting.")
                 .into_any_element();
@@ -431,7 +476,7 @@ impl Workspace {
         }
     }
 
-    fn render_toasts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_toasts(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.toasts.is_empty() {
             return None;
         }
@@ -450,25 +495,42 @@ impl Workspace {
                 NoticeLevel::Error => ("circle-alert", palette.destructive),
             };
             let id = toast.id;
+            let leaving = toast.leaving;
+            let sample = motion::presence(
+                gpui_kit::SharedString::from(format!("toast-{id}")),
+                !leaving,
+                motion::animate(if leaving { TOAST_EXIT } else { TOAST_ENTER }),
+                window,
+                cx,
+            );
+            let entrance = motion::Entrance::new(
+                motion::presence_progress(sample),
+                Some(motion::SlideFrom::Bottom),
+                px(TOAST_SLIDE),
+            );
             stack = stack.child(
                 div()
                     .id(("toast", id as usize))
+                    .relative()
+                    .top(entrance.offset_y)
+                    .opacity(entrance.opacity)
                     .occlude()
                     .flex()
                     .items_center()
                     .gap_2()
                     .p_4()
-                    .rounded_lg()
+                    .tw_rounded_lg()
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.popover)
                     .shadow_lg()
-                    .text_sm()
+                    .tw_text_sm()
                     .text_color(palette.popover_foreground)
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |workspace, _, _, cx| workspace.dismiss_toast(id, cx)),
-                    )
+                    .when(!leaving, |this| {
+                        this.cursor_pointer().on_click(
+                            cx.listener(move |workspace, _, _, cx| workspace.dismiss_toast(id, cx)),
+                        )
+                    })
                     .child(lucide(icon).size(px(16.)).flex_shrink_0().text_color(color))
                     .child(div().flex_1().min_w_0().child(toast.message.clone())),
             );
@@ -476,8 +538,21 @@ impl Workspace {
         Some(stack.into_any_element())
     }
 
-    fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dialog = self.dialog.as_ref()?;
+    fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sample = motion::presence(
+            "workspace-dialog",
+            self.dialog.is_some(),
+            motion::animate(motion::DIALOG_DURATION),
+            window,
+            cx,
+        );
+        if !sample.should_render() {
+            self.closing_dialog = None;
+            return None;
+        }
+        let closing = self.dialog.is_none();
+        let dialog = self.dialog.as_ref().or(self.closing_dialog.as_ref())?;
+        let progress = motion::presence_progress(sample);
         let content: AnyElement = match dialog {
             Dialog::AddChannel(dialog) => dialog.clone().into_any_element(),
             Dialog::Login(dialog) => dialog.clone().into_any_element(),
@@ -493,13 +568,16 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .p_4()
-                .bg(gpui_kit::black().opacity(0.35))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|workspace, _, _, cx| workspace.close_dialog(cx)),
-                )
+                .bg(gpui_kit::black().opacity(0.35 * progress))
+                .when(!closing, |this| {
+                    this.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|workspace, _, _, cx| workspace.close_dialog(cx)),
+                    )
+                })
                 .child(
                     div()
+                        .opacity(progress)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(content),
                 )
@@ -534,7 +612,7 @@ impl Workspace {
                 .bg(palette.popover.opacity(0.95))
                 .px_2p5()
                 .py_1p5()
-                .text_xs()
+                .tw_text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.popover_foreground)
                 .shadow_lg()
@@ -556,13 +634,15 @@ impl Render for Workspace {
         self.geometry.borrow_mut().panes.clear();
         self.geometry.borrow_mut().containers.clear();
         let main = self.render_main(window, cx);
+        self.apply_pending_focus(window, cx);
+        self.track_focused_pane(window, cx);
         let sidebar = self
             .sidebar_visible
             .then(|| self.render_sidebar(window, cx));
         let title_bar = self.render_title_bar(window, cx);
         let menu = self.render_menu(cx);
-        let dialog = self.render_dialog(cx);
-        let toasts = self.render_toasts(cx);
+        let dialog = self.render_dialog(window, cx);
+        let toasts = self.render_toasts(window, cx);
         let chip = self.render_drag_chip(cx);
         let cursor = if let Some(resize) = &self.resize {
             Some(if resize.row {
@@ -577,15 +657,15 @@ impl Render for Workspace {
                 .map(|_| gpui_kit::CursorStyle::ClosedHand)
         };
 
-        div()
-            .id("workspace")
-            .relative()
+        let root = self.register_actions(div().id("workspace"), cx);
+        root.relative()
             .size_full()
             .flex()
             .flex_row()
             .bg(palette.background)
             .text_color(palette.foreground)
             .font_family(UI_FONT_FAMILY)
+            .line_height(gpui_kit::relative(1.5))
             .when_some(cursor, |this, cursor| this.cursor(cursor))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

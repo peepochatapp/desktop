@@ -126,6 +126,7 @@ fn render_screenshots() {
     let state_path = state_dir.path().to_path_buf();
     let session: Entity<Session> = cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.text_system()
             .add_fonts(AppAssets::fonts())
             .expect("fonts");

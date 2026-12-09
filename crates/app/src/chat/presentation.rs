@@ -14,6 +14,8 @@ const DEFAULT_EMOTE_SCALE: f32 = 13.0;
 const ROW_PADDING_OVERFLOW_FACTOR: f32 = 0.4;
 const ROW_PADDING_BASE: f32 = 4.0;
 const BADGE_SIZE_RATIO: f32 = 18.0 / 13.0;
+const TIMESTAMP_FONT_SIZE: f32 = 12.0;
+const TIMESTAMP_LINE_HEIGHT: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatMetrics {
@@ -25,6 +27,7 @@ pub struct ChatMetrics {
     pub row_padding_y: Pixels,
     pub badge_size: Pixels,
     pub timestamp_size: Pixels,
+    pub timestamp_line_height: Pixels,
 }
 
 impl ChatMetrics {
@@ -64,7 +67,8 @@ fn compute_metrics(font_size: f32, emote_scale: f32) -> ChatMetrics {
         emote_margin: px(emote_margin),
         row_padding_y: px(ROW_PADDING_BASE + extra_padding),
         badge_size: px(font_size * BADGE_SIZE_RATIO),
-        timestamp_size: px(12.0 * font_size / DEFAULT_FONT_SIZE),
+        timestamp_size: px(TIMESTAMP_FONT_SIZE),
+        timestamp_line_height: px(TIMESTAMP_LINE_HEIGHT),
     }
 }
 

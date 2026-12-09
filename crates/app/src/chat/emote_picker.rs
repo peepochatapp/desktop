@@ -16,6 +16,7 @@ use crate::chat::row::lucide;
 use crate::images::remote_image;
 use crate::session::Room;
 use crate::theme::ActivePalette;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const PICKER_WIDTH: f32 = 352.;
 const PICKER_HEIGHT: f32 = 400.;
@@ -211,7 +212,7 @@ impl EmotePicker {
                 .px_1()
                 .pt_2()
                 .pb_1()
-                .text_xs()
+                .tw_text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
                 .child(
@@ -241,7 +242,7 @@ impl EmotePicker {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_md()
+                            .tw_rounded_md()
                             .cursor_pointer()
                             .hover(move |style| style.bg(palette.accent))
                             .tooltip({
@@ -292,7 +293,7 @@ impl Render for EmotePicker {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_md()
+                        .tw_rounded_md()
                         .cursor_pointer()
                         .map(|this| {
                             if selected {
@@ -324,7 +325,7 @@ impl Render for EmotePicker {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .text_sm()
+                .tw_text_sm()
                 .text_color(palette.muted_foreground)
                 .child(lucide("face-slightly-smiling").size(px(20.)))
                 .child(if self.query.trim().is_empty() {
@@ -355,7 +356,7 @@ impl Render for EmotePicker {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.foreground.opacity(0.1))
             .bg(palette.popover)

@@ -1,13 +1,15 @@
-use gpui_kit::component::Disableable;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::chat::row::lucide;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, mono_font};
+use crate::ui::button::{Button, surface};
+use crate::ui::switch::Switch;
+use crate::ui::text::{ShadcnRadius, TailwindText};
+
+pub const SWITCH_LINE_BOX: f32 = 22.4;
 
 pub fn tab(children: Vec<AnyElement>) -> AnyElement {
     div()
@@ -34,7 +36,7 @@ pub fn section(
             div()
                 .child(
                     div()
-                        .text_sm()
+                        .tw_text_sm()
                         .line_height(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.foreground)
@@ -44,7 +46,7 @@ pub fn section(
                     this.child(
                         div()
                             .mt_1()
-                            .text_xs()
+                            .tw_text_xs()
                             .line_height(px(19.5))
                             .text_color(palette.muted_foreground)
                             .child(description.to_owned()),
@@ -62,7 +64,7 @@ pub fn group(rows: Vec<AnyElement>, cx: &App) -> Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded_lg()
+        .tw_rounded_lg()
         .border_1()
         .border_color(palette.border)
         .bg(palette.background);
@@ -85,7 +87,7 @@ pub fn row_text(title: &str, description: Option<&str>, cx: &App) -> Div {
         .flex_1()
         .child(
             div()
-                .text_sm()
+                .tw_text_sm()
                 .line_height(px(17.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.foreground)
@@ -95,7 +97,7 @@ pub fn row_text(title: &str, description: Option<&str>, cx: &App) -> Div {
             this.child(
                 div()
                     .mt(px(2.))
-                    .text_xs()
+                    .tw_text_xs()
                     .line_height(px(16.5))
                     .text_color(palette.muted_foreground)
                     .child(description.to_owned()),
@@ -180,10 +182,11 @@ impl<'a> SwitchRow<'a> {
                     .child(row_text(title, description, cx)),
             )
             .child(
-                Switch::new(id)
-                    .checked(checked)
-                    .disabled(disabled)
-                    .on_click(move |checked, window, cx| on_change(*checked, window, cx)),
+                div().flex_shrink_0().h(px(SWITCH_LINE_BOX)).child(
+                    Switch::new(id, checked)
+                        .disabled(disabled)
+                        .on_change(on_change),
+                ),
             )
             .into_any_element()
     }
@@ -204,32 +207,30 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         let selected = option == value;
         let on_change = on_change.clone();
         container = container.child(
-            div()
-                .id(SharedString::from(format!("{id}-{index}")))
+            surface(SharedString::from(format!("{id}-{index}")))
+                .map(|this| {
+                    if selected {
+                        let fill = palette.primary.opacity(0.1);
+                        this.colors(fill, fill)
+                            .border_colors(palette.primary, palette.primary)
+                            .foreground(palette.foreground, palette.foreground)
+                    } else {
+                        this.colors(gpui_kit::transparent_black(), palette.muted)
+                            .border_colors(palette.border, palette.border)
+                            .foreground(palette.muted_foreground, palette.foreground)
+                    }
+                })
                 .flex()
                 .items_center()
                 .border_1()
-                .rounded_md()
+                .tw_rounded_md()
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .map(|this| {
                     if large {
-                        this.gap_2().px_3().py_1p5().text_sm()
+                        this.gap_2().px_3().py_1p5().tw_text_sm()
                     } else {
-                        this.gap_1p5().px_2p5().py_1().text_xs()
-                    }
-                })
-                .map(|this| {
-                    if selected {
-                        this.border_color(palette.primary)
-                            .bg(palette.primary.opacity(0.1))
-                            .text_color(palette.foreground)
-                    } else {
-                        this.border_color(palette.border)
-                            .text_color(palette.muted_foreground)
-                            .hover(move |style| {
-                                style.bg(palette.muted).text_color(palette.foreground)
-                            })
+                        this.gap_1p5().px_2p5().py_1().tw_text_xs()
                     }
                 })
                 .on_click(move |_, window, cx| on_change(option, window, cx))
@@ -242,7 +243,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 })
                 .child(
                     div()
-                        .when(mono, |this| this.font_family("monospace"))
+                        .when(mono, |this| this.font_family(mono_font(cx)))
                         .child(label),
                 ),
         );
@@ -267,11 +268,31 @@ pub fn slider_row(
                 .items_start()
                 .justify_between()
                 .gap_2()
-                .child(row_text(title, description, cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .tw_text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.foreground)
+                                .child(title.to_owned()),
+                        )
+                        .when_some(description, |this, description| {
+                            this.child(
+                                div()
+                                    .mt(px(2.))
+                                    .tw_text_xs()
+                                    .line_height(px(16.5))
+                                    .text_color(palette.muted_foreground)
+                                    .child(description.to_owned()),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_xs()
+                        .tw_text_xs()
                         .text_color(palette.muted_foreground)
                         .child(value_label),
                 ),
@@ -280,26 +301,32 @@ pub fn slider_row(
         .into_any_element()
 }
 
-pub fn select_trigger(id: impl Into<ElementId>, label: String, cx: &App) -> Stateful<Div> {
+pub fn select_trigger(id: impl Into<ElementId>, label: String, cx: &App) -> Button {
     let palette = *cx.palette();
-    div()
-        .id(id)
+    surface(id)
+        .map(|this| {
+            if palette.is_dark {
+                this.colors(palette.input.opacity(0.3), palette.input.opacity(0.5))
+            } else {
+                let fill = palette.muted.opacity(0.3);
+                this.colors(fill, fill)
+            }
+        })
         .mt_2()
         .w_full()
-        .h(px(32.))
-        .px_2p5()
+        .h(px(28.))
+        .pl_2p5()
+        .pr_2()
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
-        .rounded_lg()
+        .gap_1p5()
+        .tw_rounded_md()
         .border_1()
         .border_color(palette.input)
-        .bg(palette.muted.opacity(0.3))
-        .text_sm()
+        .tw_text_sm()
         .text_color(palette.foreground)
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.muted.opacity(0.5)))
         .child(div().truncate().child(label))
         .child(
             lucide("chevron-down")
@@ -308,12 +335,7 @@ pub fn select_trigger(id: impl Into<ElementId>, label: String, cx: &App) -> Stat
         )
 }
 
-pub fn select_row(
-    title: &str,
-    description: Option<&str>,
-    trigger: Stateful<Div>,
-    cx: &App,
-) -> AnyElement {
+pub fn select_row(title: &str, description: Option<&str>, trigger: Button, cx: &App) -> AnyElement {
     div()
         .px_3()
         .py_2p5()
@@ -339,7 +361,7 @@ pub fn field_row(
             div()
                 .child(
                     div()
-                        .text_sm()
+                        .tw_text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.foreground)
                         .child(label.to_owned()),
@@ -348,7 +370,7 @@ pub fn field_row(
                     this.child(
                         div()
                             .mt(px(2.))
-                            .text_xs()
+                            .tw_text_xs()
                             .text_color(palette.muted_foreground)
                             .child(description.to_owned()),
                     )
@@ -371,7 +393,7 @@ pub fn icon_tile(icon: &str, destructive: bool, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded_lg()
+        .tw_rounded_lg()
         .bg(color.opacity(0.1))
         .text_color(color)
         .child(lucide(icon).size(px(16.)))

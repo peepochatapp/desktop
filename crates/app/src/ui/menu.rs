@@ -1,13 +1,16 @@
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::{
     Anchor, AnyElement, App, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
     prelude::FluentBuilder, px,
 };
 
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
+use crate::ui::motion::{self, SlideFrom};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -109,7 +112,7 @@ impl Menu {
             .flex()
             .flex_col()
             .p_1()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.foreground.opacity(0.1))
             .bg(palette.popover)
@@ -124,7 +127,7 @@ impl Menu {
                     div()
                         .px_1p5()
                         .py_1()
-                        .text_xs()
+                        .tw_text_xs()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.muted_foreground)
                         .child(label),
@@ -164,8 +167,8 @@ fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App)
         .gap_1p5()
         .px_1p5()
         .py_1()
-        .rounded_md()
-        .text_sm()
+        .tw_rounded_md()
+        .tw_text_sm()
         .text_color(color)
         .when(item.disabled, |this| this.opacity(0.5))
         .when(!item.disabled, |this| {
@@ -225,8 +228,8 @@ fn render_checkbox(
         .gap_1p5()
         .px_1p5()
         .py_1()
-        .rounded_md()
-        .text_sm()
+        .tw_rounded_md()
+        .tw_text_sm()
         .text_color(palette.popover_foreground)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, window, cx| {
@@ -239,13 +242,64 @@ fn render_checkbox(
 }
 
 pub fn popup_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
+    popup(position, anchor, motion::MENU_DURATION, content)
+}
+
+pub fn popover_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
+    popup(position, anchor, motion::POPOVER_DURATION, content)
+}
+
+fn popup(
+    position: Point<Pixels>,
+    anchor: Anchor,
+    duration: Duration,
+    content: AnyElement,
+) -> AnyElement {
+    let slide = match anchor {
+        Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => SlideFrom::Bottom,
+        _ => SlideFrom::Top,
+    };
     deferred(
         anchored()
             .position(position)
             .anchor(anchor)
             .snap_to_window_with_margin(px(8.))
-            .child(div().py_1().child(content)),
+            .child(Entrance {
+                id: SharedString::from(format!(
+                    "popup-{}-{}",
+                    f32::from(position.x),
+                    f32::from(position.y)
+                )),
+                slide,
+                duration,
+                content,
+            }),
     )
     .with_priority(crate::ui::layers::POPUP)
     .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct Entrance {
+    id: SharedString,
+    slide: SlideFrom,
+    duration: Duration,
+    content: AnyElement,
+}
+
+impl RenderOnce for Entrance {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let sample = motion::presence(self.id, true, motion::animate(self.duration), window, cx);
+        let entrance = motion::Entrance::new(
+            motion::presence_progress(sample),
+            Some(self.slide),
+            motion::SLIDE_DISTANCE,
+        );
+        div()
+            .py_1()
+            .relative()
+            .top(entrance.offset_y)
+            .opacity(entrance.opacity)
+            .child(self.content)
+    }
 }

@@ -2,12 +2,25 @@ mod color;
 mod palette;
 
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, Global, Hsla, Window, WindowAppearance, px};
+use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px};
 
 pub use color::parse_hex_color;
 pub use palette::{ColorScheme, Palette, ThemeMode};
 
 pub const UI_FONT_FAMILY: &str = "Outfit";
+pub const GENERIC_MONOSPACE: &str = "monospace";
+
+const MONO_FONT_CANDIDATES: [&str; 9] = [
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "Consolas",
+    "Liberation Mono",
+    "Courier New",
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+];
 
 #[derive(Debug, Clone, Copy)]
 pub struct AppTheme {
@@ -15,6 +28,44 @@ pub struct AppTheme {
 }
 
 impl Global for AppTheme {}
+
+struct FontFamilies {
+    mono: SharedString,
+}
+
+impl Global for FontFamilies {}
+
+pub fn mono_font(cx: &App) -> SharedString {
+    cx.try_global::<FontFamilies>()
+        .map(|fonts| fonts.mono.clone())
+        .unwrap_or_else(|| SharedString::new_static(GENERIC_MONOSPACE))
+}
+
+pub fn resolve_font_family(family: &SharedString, cx: &App) -> SharedString {
+    if family.eq_ignore_ascii_case(GENERIC_MONOSPACE) {
+        mono_font(cx)
+    } else {
+        family.clone()
+    }
+}
+
+fn pick_mono_font(available: &[String]) -> SharedString {
+    MONO_FONT_CANDIDATES
+        .iter()
+        .find(|candidate| available.iter().any(|name| name == *candidate))
+        .map(|name| SharedString::new_static(name))
+        .unwrap_or_else(|| SharedString::new_static(GENERIC_MONOSPACE))
+}
+
+fn ensure_font_families(cx: &mut App) {
+    if cx.has_global::<FontFamilies>() {
+        return;
+    }
+    let available = cx.text_system().all_font_names();
+    cx.set_global(FontFamilies {
+        mono: pick_mono_font(&available),
+    });
+}
 
 pub trait ActivePalette {
     fn palette(&self) -> &Palette;
@@ -48,6 +99,7 @@ pub fn apply_theme(
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
+    ensure_font_families(cx);
     let is_dark = resolve_is_dark(mode, appearance);
     let palette = Palette::build(scheme, is_dark);
     cx.set_global(AppTheme { palette });
@@ -62,7 +114,7 @@ pub fn apply_theme(
     }
     Theme::update(cx, |theme| {
         theme.font_family = UI_FONT_FAMILY.into();
-        theme.font_size = px(14.);
+        theme.font_size = px(16.);
         theme.radius = px(8.);
         theme.radius_lg = px(10.);
         theme.shadow = true;
@@ -133,4 +185,20 @@ pub fn apply_theme(
         colors.drop_target = p.primary.opacity(0.18);
         colors.drag_border = p.primary;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mono_font_follows_the_tailwind_stack() {
+        let available = vec![
+            "DejaVu Sans Mono".to_owned(),
+            "Liberation Mono".to_owned(),
+            "Outfit".to_owned(),
+        ];
+        assert_eq!(pick_mono_font(&available).as_ref(), "Liberation Mono");
+        assert_eq!(pick_mono_font(&[]).as_ref(), GENERIC_MONOSPACE);
+    }
 }

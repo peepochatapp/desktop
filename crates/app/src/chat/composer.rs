@@ -20,6 +20,9 @@ use super::row::lucide;
 use crate::images::remote_image;
 use crate::session::{AuthState, NoticeLevel, Room, SendOutcome, Session};
 use crate::theme::ActivePalette;
+use crate::ui::button::{shine_surface, surface};
+use crate::ui::motion;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const MESSAGE_LIMIT: usize = 500;
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
@@ -460,7 +463,7 @@ impl Composer {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded_md()
+                    .tw_rounded_md()
                     .cursor_pointer()
                     .when(selected, |this| this.bg(palette.accent))
                     .hover(|style| style.bg(palette.accent))
@@ -479,12 +482,12 @@ impl Composer {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_sm()
+                            .tw_text_sm()
                             .child(emote.code.clone()),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .tw_text_xs()
                             .text_color(palette.muted_foreground)
                             .child(emote.provider.label()),
                     )
@@ -500,7 +503,7 @@ impl Composer {
                 .max_h(px(260.))
                 .overflow_y_scroll()
                 .p_1()
-                .rounded_lg()
+                .tw_rounded_lg()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.popover)
@@ -529,7 +532,7 @@ impl Render for Composer {
                 .py_1p5()
                 .border_t_1()
                 .border_color(palette.border)
-                .text_xs()
+                .tw_text_xs()
                 .child(
                     lucide("corner-up-left")
                         .size(px(14.))
@@ -563,15 +566,14 @@ impl Render for Composer {
                         ),
                 )
                 .child(
-                    div()
-                        .id("cancel-reply")
+                    surface("cancel-reply")
+                        .colors(gpui_kit::transparent_black(), palette.accent)
                         .size(px(20.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_md()
+                        .tw_rounded_md()
                         .cursor_pointer()
-                        .hover(|style| style.bg(palette.accent))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.reply = None;
                             cx.notify();
@@ -593,12 +595,12 @@ impl Render for Composer {
                 .w_full()
                 .px_2p5()
                 .py_2()
-                .rounded_lg()
+                .tw_rounded_lg()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.popover)
                 .shadow_md()
-                .text_xs()
+                .tw_text_xs()
                 .text_color(color)
                 .child(notice.message.clone())
         });
@@ -625,7 +627,7 @@ impl Render for Composer {
                             .child(
                                 div()
                                     .relative()
-                                    .rounded_lg()
+                                    .tw_rounded_lg()
                                     .border_1()
                                     .border_color(palette.border.opacity(0.5))
                                     .bg(palette.input.opacity(0.3))
@@ -634,28 +636,26 @@ impl Render for Composer {
                                         Textarea::new(&self.input)
                                             .appearance(false)
                                             .disabled(!can_send)
-                                            .text_sm()
-                                            .min_h(px(36.))
-                                            .pl(px(10.))
-                                            .pr(px(36.))
-                                            .py_2(),
+                                            .tw_text_sm()
+                                            .pr(px(30.)),
                                     )
                                     .child(
                                         div().absolute().right_1().bottom_1().child(
-                                            div()
-                                                .id("emote-picker-button")
+                                            surface("emote-picker-button")
+                                                .colors(
+                                                    gpui_kit::transparent_black(),
+                                                    palette.accent,
+                                                )
+                                                .foreground(
+                                                    palette.muted_foreground,
+                                                    palette.foreground,
+                                                )
                                                 .size(px(28.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .rounded_md()
+                                                .tw_rounded_md()
                                                 .cursor_pointer()
-                                                .text_color(palette.muted_foreground)
-                                                .hover(|style| {
-                                                    style
-                                                        .text_color(palette.foreground)
-                                                        .bg(palette.accent)
-                                                })
                                                 .on_click(cx.listener(|_, _, _, cx| {
                                                     cx.emit(ComposerEvent::OpenEmotePicker)
                                                 }))
@@ -666,26 +666,32 @@ impl Render for Composer {
                                     ),
                             ),
                     )
-                    .child(
+                    .child({
+                        let enabled = can_send && has_text;
+                        let hover = motion::hover("send-button", motion::colors(), window, cx);
+                        let brightness = if enabled {
+                            1. + 0.1 * hover.progress
+                        } else {
+                            1.
+                        };
                         div()
                             .id("send-button")
+                            .relative()
                             .size(px(38.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(10.))
-                            .border_2()
-                            .border_color(palette.border)
-                            .text_color(palette.foreground)
-                            .when(!(can_send && has_text), |this| this.opacity(0.5))
-                            .when(can_send && has_text, |this| {
-                                this.cursor_pointer()
-                                    .hover(|style| style.bg(palette.accent))
+                            .text_color(palette.shine_foreground)
+                            .on_hover(hover.listener())
+                            .when(!enabled, |this| this.opacity(0.5))
+                            .when(enabled, |this| {
+                                this.cursor_pointer().active(|style| style.top(px(1.)))
                             })
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                            .child(lucide("send-horizontal").size(px(16.))),
-                    ),
+                            .child(shine_surface(px(10.), px(2.), brightness, &palette))
+                            .child(lucide("send-horizontal").size(px(16.)).relative())
+                    }),
             )
     }
 }

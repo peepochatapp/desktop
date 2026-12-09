@@ -9,9 +9,10 @@ use super::{Workspace, WorkspaceMenu};
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
 use crate::session::AuthState;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
-use crate::ui::menu::popup_at;
+use crate::ui::menu::popover_at;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 impl Workspace {
     pub(super) fn render_title_bar(
@@ -38,7 +39,7 @@ impl Workspace {
             Some(account) => button("account-button", ButtonVariant::Outline, ButtonSize::Sm, cx)
                 .px_1p5()
                 .gap_1p5()
-                .text_sm()
+                .tw_text_sm()
                 .when(busy, |this| this.opacity(0.5))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|workspace, event: &ClickEvent, _, cx| {
@@ -118,7 +119,7 @@ impl Workspace {
             .occlude()
             .w(px(320.))
             .overflow_hidden()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.border)
             .bg(palette.popover)
@@ -170,7 +171,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_base()
+                                            .tw_text_base()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(palette.foreground)
                                             .child(account.display_name.clone()),
@@ -178,8 +179,8 @@ impl Workspace {
                                     .child(
                                         div()
                                             .truncate()
-                                            .font_family("monospace")
-                                            .text_xs()
+                                            .font_family(mono_font(cx))
+                                            .tw_text_xs()
                                             .text_color(palette.muted_foreground)
                                             .child(account.login.clone()),
                                     ),
@@ -206,6 +207,10 @@ impl Workspace {
                             })),
                     ),
             );
-        Some(popup_at(position, Anchor::TopLeft, card.into_any_element()))
+        Some(popover_at(
+            position,
+            Anchor::TopLeft,
+            card.into_any_element(),
+        ))
     }
 }

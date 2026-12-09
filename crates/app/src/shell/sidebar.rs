@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext, Context, FontWeight, Hsla, InteractiveElement,
+    Anchor, AnyElement, App, AppContext, Context, ElementId, FontWeight, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
@@ -15,12 +17,17 @@ use super::{Workspace, WorkspaceMenu};
 use crate::chat::row::lucide;
 use crate::images::remote_image;
 use crate::theme::{ActivePalette, Palette};
+use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
+use crate::ui::motion;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const SIDEBAR_WIDTH: Pixels = px(70.);
 const TILE: Pixels = px(44.);
+const TILE_DURATION: Duration = Duration::from_millis(200);
+const INDICATOR_DURATION: Duration = Duration::from_millis(200);
 
-enum SidebarEntry {
+pub(super) enum SidebarEntry {
     Channel(TwitchChannel),
     Split(ChatSplit, Vec<TwitchChannel>),
 }
@@ -48,7 +55,7 @@ impl Render for SidebarDragPreview {
     }
 }
 
-fn sidebar_entries(config: &AppConfig) -> Vec<(String, SidebarEntry)> {
+pub(super) fn sidebar_entries(config: &AppConfig) -> Vec<(String, SidebarEntry)> {
     let find_channel = |login: &str| {
         config
             .twitch
@@ -113,7 +120,7 @@ fn avatar_fill(
             .justify_center()
             .rounded(radius)
             .bg(palette.primary.opacity(0.15))
-            .text_xs()
+            .tw_text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.primary)
             .child(login.chars().take(2).collect::<String>().to_uppercase())
@@ -192,12 +199,12 @@ fn live_badge(palette: &Palette) -> AnyElement {
         .justify_center()
         .child(
             div()
-                .rounded(px(5.))
+                .rounded(px(8.))
                 .border_2()
                 .border_color(palette.sidebar)
                 .child(
                     div()
-                        .rounded_sm()
+                        .tw_rounded_sm()
                         .bg(palette.live)
                         .px_1()
                         .py(px(1.))
@@ -211,39 +218,98 @@ fn live_badge(palette: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-fn indicator(active: bool, unread: bool, hovered: bool, palette: &Palette) -> AnyElement {
-    let color: Hsla = palette.sidebar_foreground;
-    let bar = div().bg(color).shadow(vec![gpui_kit::BoxShadow {
-        color: gpui_kit::black().opacity(0.35),
-        offset: gpui_kit::point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(1.),
-        inset: false,
-    }]);
-    let bar = if active {
-        bar.w(px(3.)).h(px(32.)).rounded_r_full()
-    } else if hovered {
-        bar.w(px(3.)).h(px(20.)).rounded_r_full()
-    } else if unread {
-        bar.size(px(8.)).rounded_full().ml(px(-4.))
-    } else {
-        return div().into_any_element();
-    };
-    div()
-        .absolute()
-        .left_0()
-        .top_0()
-        .bottom_0()
-        .flex()
-        .items_center()
-        .child(bar)
-        .into_any_element()
+#[derive(Clone, Copy, PartialEq)]
+struct IndicatorShape {
+    width: f32,
+    height: f32,
+    left_radius: f32,
+    offset: f32,
+    opacity: f32,
+}
+
+impl IndicatorShape {
+    fn target(active: bool, unread: bool, hovered: bool) -> Self {
+        let bar = |height: f32, opacity: f32| Self {
+            width: 3.,
+            height,
+            left_radius: 0.,
+            offset: 0.,
+            opacity,
+        };
+        if active {
+            bar(32., 1.)
+        } else if hovered {
+            bar(20., 1.)
+        } else if unread {
+            Self {
+                width: 8.,
+                height: 8.,
+                left_radius: 4.,
+                offset: -4.,
+                opacity: 1.,
+            }
+        } else {
+            bar(0., 0.)
+        }
+    }
+
+    fn animate(self, key: &str, window: &mut Window, cx: &mut App) -> Self {
+        let policy = || motion::cubic_bezier(INDICATOR_DURATION, 0.34, 1.56, 0.64, 1.);
+        let mut channel = |name: &str, target: f32| {
+            motion::value(
+                SharedString::from(format!("sidebar-indicator-{name}-{key}")),
+                target,
+                policy(),
+                window,
+                cx,
+            )
+        };
+        Self {
+            width: channel("width", self.width).max(0.),
+            height: channel("height", self.height).max(0.),
+            left_radius: channel("radius", self.left_radius).max(0.),
+            offset: channel("offset", self.offset),
+            opacity: channel("opacity", self.opacity).clamp(0., 1.),
+        }
+    }
+
+    fn render(self, palette: &Palette) -> AnyElement {
+        let right_radius = px(self.width.min(self.height) / 2.);
+        let left_radius = px(self.left_radius.min(self.width.min(self.height) / 2.));
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .ml(px(self.offset))
+                    .w(px(self.width))
+                    .h(px(self.height))
+                    .rounded_tl(left_radius)
+                    .rounded_bl(left_radius)
+                    .rounded_tr(right_radius)
+                    .rounded_br(right_radius)
+                    .opacity(self.opacity)
+                    .bg(palette.sidebar_foreground)
+                    .shadow(vec![gpui_kit::BoxShadow {
+                        color: gpui_kit::black().opacity(0.35),
+                        offset: gpui_kit::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(1.),
+                        inset: false,
+                    }]),
+            )
+            .into_any_element()
+    }
 }
 
 impl Workspace {
     pub(super) fn render_sidebar(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
@@ -251,23 +317,47 @@ impl Workspace {
         let split_active = is_split_view_active(&config);
         let active_login = active_channel_login(&config);
         let active_split_id = config.layout.active_split_id.clone();
-        let session = self.session.read(cx);
-
         let live_indicators = config.highlights.live_indicators_enabled;
-        let room_flags = |login: &str| {
-            session.room(login).map_or((false, false, false), |room| {
-                let room = room.read(cx);
-                (
-                    room.has_unread,
-                    room.has_mention,
-                    live_indicators && room.stream.is_some(),
-                )
-            })
+        let entries = sidebar_entries(&config);
+        let flags: std::collections::HashMap<String, (bool, bool, bool)> = {
+            let session = self.session.read(cx);
+            entries
+                .iter()
+                .flat_map(|(_, entry)| match entry {
+                    SidebarEntry::Channel(channel) => std::slice::from_ref(channel),
+                    SidebarEntry::Split(_, channels) => channels.as_slice(),
+                })
+                .filter_map(|channel| {
+                    let room = session.room(&channel.login)?.read(cx);
+                    Some((
+                        channel.login.clone(),
+                        (
+                            room.has_unread,
+                            room.has_mention,
+                            live_indicators && room.stream.is_some(),
+                        ),
+                    ))
+                })
+                .collect()
         };
+        let room_flags = |login: &str| flags.get(login).copied().unwrap_or_default();
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (key, entry) in sidebar_entries(&config) {
-            let hovered = self.hovered_sidebar.as_deref() == Some(key.as_str());
+        for (key, entry) in entries {
+            let row_hover = motion::hover(
+                ElementId::Name(format!("sidebar-row-{key}").into()),
+                motion::colors(),
+                window,
+                cx,
+            );
+            let tile_hover = motion::hover(
+                ElementId::Name(format!("sidebar-tile-hover-{key}").into()),
+                motion::colors(),
+                window,
+                cx,
+            );
+            let row_hovered = row_hover.hovered(cx);
+            let tile_hovered = tile_hover.hovered(cx);
             let (active, unread, ping, live, avatars, label, is_split) = match &entry {
                 SidebarEntry::Channel(channel) => {
                     let (unread, ping, live) = room_flags(&channel.login);
@@ -315,30 +405,46 @@ impl Workspace {
                     )
                 }
             };
-            let radius = if active {
-                px(15.2)
-            } else if hovered {
-                px(18.4)
-            } else {
-                px(22.)
-            };
+            let tile_policy = || motion::cubic_bezier(TILE_DURATION, 0.3, 0.7, 0.4, 1.);
+            let radius = px(motion::value(
+                SharedString::from(format!("sidebar-radius-{key}")),
+                if active {
+                    15.2
+                } else if tile_hovered {
+                    18.4
+                } else {
+                    22.
+                },
+                tile_policy(),
+                window,
+                cx,
+            ));
+            let tile_bg = motion::color(
+                SharedString::from(format!("sidebar-bg-{key}")),
+                if is_split && active {
+                    palette.sidebar_foreground.opacity(0.15)
+                } else {
+                    palette.secondary
+                },
+                tile_policy(),
+                window,
+                cx,
+            );
+            let indicator = IndicatorShape::target(active, unread && !active, row_hovered)
+                .animate(&key, window, cx)
+                .render(&palette);
             let tile = div()
                 .relative()
                 .size(TILE)
                 .flex_shrink_0()
                 .rounded(radius)
-                .bg(if is_split && active {
-                    palette.sidebar_foreground.opacity(0.15)
-                } else {
-                    palette.secondary
-                })
+                .bg(tile_bg)
                 .child(tile_content(&avatars, radius, &palette))
                 .when(ping, |this| this.child(ping_badge(&palette)))
                 .when(live, |this| this.child(live_badge(&palette)));
 
             let select_key = key.clone();
             let menu_key = key.clone();
-            let hover_key = key.clone();
             let drop_key = key.clone();
             let drag = SidebarDrag {
                 key: key.clone(),
@@ -354,27 +460,13 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(indicator(
-                        active,
-                        unread && !active,
-                        hovered && !active,
-                        &palette,
-                    ))
+                    .on_hover(row_hover.listener())
+                    .child(indicator)
                     .child(
                         div()
                             .id(SharedString::from(format!("sidebar-tile-{key}")))
                             .cursor_pointer()
-                            .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
-                                let next = hovered.then(|| hover_key.clone());
-                                if workspace.hovered_sidebar != next
-                                    && (*hovered
-                                        || workspace.hovered_sidebar.as_deref()
-                                            == Some(hover_key.as_str()))
-                                {
-                                    workspace.hovered_sidebar = next;
-                                    cx.notify();
-                                }
-                            }))
+                            .on_hover(tile_hover.listener())
                             .tooltip(move |window, cx| {
                                 gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
                                     .build(window, cx)
@@ -410,8 +502,16 @@ impl Workspace {
             );
         }
 
-        let add_button = div()
-            .id("add-channel")
+        let add_button = surface("add-channel")
+            .map(|this| {
+                if palette.is_dark {
+                    this.colors(palette.input.opacity(0.3), palette.input.opacity(0.5))
+                        .border_colors(palette.input, palette.input)
+                } else {
+                    this.colors(palette.background, palette.muted)
+                        .border_colors(palette.border, palette.border)
+                }
+            })
             .size(TILE)
             .flex()
             .items_center()
@@ -419,17 +519,6 @@ impl Workspace {
             .rounded_full()
             .border_1()
             .cursor_pointer()
-            .map(|this| {
-                if palette.is_dark {
-                    this.border_color(palette.input)
-                        .bg(palette.input.opacity(0.3))
-                        .hover(move |style| style.bg(palette.input.opacity(0.5)))
-                } else {
-                    this.border_color(palette.border)
-                        .bg(palette.background)
-                        .hover(move |style| style.bg(palette.muted))
-                }
-            })
             .tooltip(|window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new("Add channel").build(window, cx)
             })
@@ -471,7 +560,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn select_sidebar_entry(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn select_sidebar_entry(&mut self, key: &str, cx: &mut Context<Self>) {
         if let Some(split_id) = key.strip_prefix(SPLIT_ORDER_PREFIX) {
             let split_id = split_id.to_owned();
             self.update_config(cx, |config| ops::select_split(config, &split_id));

@@ -13,8 +13,9 @@ use super::{dialog_frame, dialog_title};
 use crate::chat::row::lucide;
 use crate::runtime;
 use crate::session::{Session, fetch_login_user};
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 
@@ -194,7 +195,7 @@ impl Render for LoginDialog {
 
         let muted = |text: &str| {
             div()
-                .text_sm()
+                .tw_text_sm()
                 .text_color(palette.muted_foreground)
                 .child(text.to_owned())
         };
@@ -227,7 +228,7 @@ impl Render for LoginDialog {
                 .gap_3()
                 .child(
                     div()
-                        .text_sm()
+                        .tw_text_sm()
                         .text_color(palette.destructive)
                         .child(message.clone()),
                 )
@@ -258,12 +259,12 @@ impl Render for LoginDialog {
                             .items_center()
                             .justify_center()
                             .gap_2()
-                            .rounded_lg()
+                            .tw_rounded_lg()
                             .bg(palette.muted.opacity(0.6))
                             .py_4()
                             .child(
                                 div()
-                                    .font_family("monospace")
+                                    .font_family(mono_font(cx))
                                     .text_size(px(28.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.foreground)
@@ -298,7 +299,7 @@ impl Render for LoginDialog {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_xs()
+                            .tw_text_xs()
                             .text_color(palette.muted_foreground)
                             .child(lucide("loader-circle").size(px(12.)))
                             .child("Waiting for confirmation…"),

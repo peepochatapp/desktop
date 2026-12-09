@@ -9,8 +9,9 @@ use peepochat_config::{HIGHLIGHT_PING_PATTERN_MAX_LENGTH, HighlightPingRule};
 use super::widgets::{SwitchRow, group, row_text, section, tab};
 use super::{PingInput, SettingsDialog, patch_config, toggle};
 use crate::session::NoticeLevel;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, icon_button};
+use crate::ui::text::TailwindText;
 
 fn create_ping_rule_id() -> String {
     format!("ping-{}", uuid::Uuid::new_v4())
@@ -231,8 +232,8 @@ impl SettingsDialog {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("monospace")
-                                .text_xs()
+                                .font_family(mono_font(cx))
+                                .tw_text_xs()
                                 .child(Input::new(&self.new_ping).h(px(32.))),
                         )
                         .child(
@@ -260,7 +261,7 @@ impl SettingsDialog {
                 div()
                     .px_3()
                     .py_3()
-                    .text_xs()
+                    .tw_text_xs()
                     .text_color(palette.muted_foreground)
                     .child("No custom ping rules yet.")
                     .into_any_element(),
@@ -273,7 +274,7 @@ impl SettingsDialog {
                     .gap_3()
                     .px_3()
                     .py_2()
-                    .text_xs()
+                    .tw_text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.muted_foreground)
                     .child(div().w(px(24.)).child("On"))
@@ -323,8 +324,8 @@ impl SettingsDialog {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("monospace")
-                                .text_xs()
+                                .font_family(mono_font(cx))
+                                .tw_text_xs()
                                 .child(Input::new(&input).h(px(32.))),
                         )
                         .child(

@@ -19,6 +19,7 @@ use crate::chat::row::lucide;
 use crate::session::Session;
 use crate::theme::ActivePalette;
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub enum AddChannelEvent {
     Dismiss,
@@ -263,7 +264,7 @@ impl AddChannelDialog {
                 .gap_3()
                 .px_4()
                 .py_1p5()
-                .text_sm()
+                .tw_text_sm()
                 .cursor_pointer()
                 .when(active, |this| {
                     this.bg(palette.accent)
@@ -285,7 +286,7 @@ impl AddChannelDialog {
                 .flex_shrink_0()
                 .items_center()
                 .gap_1p5()
-                .rounded_md()
+                .tw_rounded_md()
                 .bg(palette.background.opacity(0.8))
                 .py(px(2.))
                 .pl_1()
@@ -306,7 +307,7 @@ impl AddChannelDialog {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .tw_text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.foreground)
                         .child(if is_added { "Switch" } else { "Add" }),
@@ -321,7 +322,7 @@ impl AddChannelDialog {
                 .px_4()
                 .pt_3()
                 .pb_1()
-                .text_xs()
+                .tw_text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
                 .when(id.as_str() == "live", |this| {
@@ -378,7 +379,7 @@ impl AddChannelDialog {
                         .min_w_0()
                         .items_baseline()
                         .gap_2()
-                        .text_xs()
+                        .tw_text_xs()
                         .text_color(palette.muted_foreground)
                         .when(!game.is_empty(), |this| {
                             this.child(
@@ -493,7 +494,7 @@ impl Render for AddChannelDialog {
                         .h(px(40.))
                         .pl(px(36.))
                         .pr(px(36.))
-                        .text_sm()
+                        .tw_text_sm()
                         .disabled(self.submitting),
                 )
                 .child(
@@ -553,7 +554,7 @@ impl Render for AddChannelDialog {
                     .border_color(palette.border)
                     .px_4()
                     .py_2p5()
-                    .text_xs()
+                    .tw_text_xs()
                     .text_color(palette.muted_foreground)
                     .child(message.clone()),
             ),
@@ -582,7 +583,7 @@ impl Render for AddChannelDialog {
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .tw_text_sm()
                         .text_color(palette.muted_foreground)
                         .child("Loading follows..."),
                 )
@@ -617,7 +618,7 @@ impl Render for AddChannelDialog {
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .tw_text_sm()
                         .text_color(palette.muted_foreground)
                         .child(message),
                 )

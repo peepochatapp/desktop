@@ -12,7 +12,8 @@ use super::pane::{TIMEOUT_PRESETS, channel_avatar, copy_text};
 use super::presentation::format_timestamp;
 use super::row::{RowEnv, UserTarget, lucide};
 use crate::session::{Room, Session};
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, mono_font};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const RECENT_LIMIT: usize = 30;
 
@@ -122,10 +123,10 @@ impl UserCard {
     fn render_stat(&self, icon: &'static str, label: &str, value: String, cx: &App) -> AnyElement {
         let palette = *cx.palette();
         div()
-            .rounded_lg()
+            .tw_rounded_lg()
             .bg(palette.muted.opacity(0.6))
             .p_2()
-            .text_xs()
+            .tw_text_xs()
             .child(
                 div()
                     .mb_1()
@@ -176,11 +177,11 @@ impl UserCard {
                 .items_center()
                 .justify_center()
                 .gap_1()
-                .rounded_md()
+                .tw_rounded_md()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.background.opacity(0.4))
-                .text_xs()
+                .tw_text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .hover(move |style| style.bg(color.opacity(0.1)))
@@ -304,7 +305,7 @@ impl Render for UserCard {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .tw_rounded_md()
             .bg(palette.popover.opacity(0.85))
             .shadow_sm()
             .hover(|style| style.bg(palette.accent))
@@ -350,7 +351,7 @@ impl Render for UserCard {
                                 div()
                                     .id("card-name")
                                     .truncate()
-                                    .text_lg()
+                                    .tw_text_lg()
                                     .line_height(px(22.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.popover_foreground)
@@ -362,7 +363,7 @@ impl Render for UserCard {
                                 this.child(
                                     div()
                                         .truncate()
-                                        .font_family("monospace")
+                                        .font_family(mono_font(cx))
                                         .text_size(px(11.))
                                         .text_color(palette.muted_foreground)
                                         .child(login.clone()),
@@ -385,7 +386,7 @@ impl Render for UserCard {
                 (Some(created), _) => self.render_stat("calendar-days", "Created", created, cx),
                 (None, true) => div()
                     .h(px(56.))
-                    .rounded_lg()
+                    .tw_rounded_lg()
                     .bg(palette.muted.opacity(0.6))
                     .into_any_element(),
                 (None, false) => self.render_stat("calendar-days", "Created", "Unknown".into(), cx),
@@ -397,7 +398,7 @@ impl Render for UserCard {
             if recent.is_empty() {
                 list = list.child(
                     div()
-                        .text_xs()
+                        .tw_text_xs()
                         .text_color(palette.muted_foreground)
                         .child("No recent messages in this channel."),
                 );
@@ -406,11 +407,11 @@ impl Render for UserCard {
                 let stamp = format_timestamp(message.received_at, timestamp_format);
                 list = list.child(
                     div()
-                        .rounded_lg()
+                        .tw_rounded_lg()
                         .bg(palette.muted.opacity(0.5))
                         .px_2p5()
                         .py_2()
-                        .text_xs()
+                        .tw_text_xs()
                         .line_height(px(16.))
                         .text_color(palette.popover_foreground)
                         .when(message.deleted_at.is_some(), |this| {
@@ -426,7 +427,7 @@ impl Render for UserCard {
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
+                            .tw_text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.muted_foreground)
                             .child("RECENT MESSAGES"),
@@ -443,7 +444,7 @@ impl Render for UserCard {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.border)
             .bg(palette.popover)

@@ -1,5 +1,4 @@
 use gpui_kit::component::input::Input;
-use gpui_kit::component::slider::Slider;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -10,6 +9,9 @@ use super::widgets::{SwitchRow, field_row, group, section, segmented, slider_row
 use super::{SettingsDialog, toggle};
 use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, ColorScheme, ThemeMode, apply_theme};
+use crate::ui::button::surface;
+use crate::ui::slider::Slider;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::UiPrefs;
 
 fn set_theme(mode: ThemeMode, scheme: ColorScheme, window: &mut Window, cx: &mut App) {
@@ -55,48 +57,46 @@ impl SettingsDialog {
         for scheme in ColorScheme::ALL {
             let selected = prefs.color_scheme == scheme;
             schemes = schemes.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "settings-scheme-{}",
-                        scheme.label()
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .map(|this| {
-                        if selected {
-                            this.border_color(palette.primary)
-                                .bg(palette.primary.opacity(0.1))
-                                .text_color(palette.foreground)
-                        } else {
-                            this.border_color(palette.border)
-                                .text_color(palette.muted_foreground)
-                                .hover(move |style| {
-                                    style.bg(palette.muted).text_color(palette.foreground)
-                                })
-                        }
-                    })
-                    .on_click(move |_, window, cx| {
-                        let mode = UiPrefs::state(cx).theme_mode;
-                        set_theme(mode, scheme, window, cx);
-                    })
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(gpui_kit::black().opacity(0.1))
-                            .bg(scheme.swatch()),
-                    )
-                    .child(scheme.label()),
+                surface(SharedString::from(format!(
+                    "settings-scheme-{}",
+                    scheme.label()
+                )))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .tw_rounded_md()
+                .border_1()
+                .tw_text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .map(|this| {
+                    if selected {
+                        let fill = palette.primary.opacity(0.1);
+                        this.colors(fill, fill)
+                            .border_colors(palette.primary, palette.primary)
+                            .foreground(palette.foreground, palette.foreground)
+                    } else {
+                        this.colors(gpui_kit::transparent_black(), palette.muted)
+                            .border_colors(palette.border, palette.border)
+                            .foreground(palette.muted_foreground, palette.foreground)
+                    }
+                })
+                .on_click(move |_, window, cx| {
+                    let mode = UiPrefs::state(cx).theme_mode;
+                    set_theme(mode, scheme, window, cx);
+                })
+                .child(
+                    div()
+                        .size(px(20.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(gpui_kit::black().opacity(0.1))
+                        .bg(scheme.swatch()),
+                )
+                .child(scheme.label()),
             );
         }
 

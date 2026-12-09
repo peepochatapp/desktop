@@ -30,6 +30,7 @@ fn main() -> anyhow::Result<()> {
     runtime::init()?;
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
+        shell::hotkeys::bind_keys(cx);
         if let Err(error) = cx.text_system().add_fonts(AppAssets::fonts()) {
             tracing::error!(%error, "failed to load bundled fonts");
         }

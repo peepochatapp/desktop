@@ -149,6 +149,9 @@ pub struct Palette {
     pub ping_highlight_alt_hover: Hsla,
     pub live: Hsla,
     pub overlay: Hsla,
+    pub shine_base: Hsla,
+    pub shine: Hsla,
+    pub shine_foreground: Hsla,
 }
 
 struct Scheme {
@@ -198,6 +201,23 @@ impl Palette {
                 _ => {}
             }
             let chat_colon = s.color(0.67, 0.038, 323.02);
+            let (shine_base, shine, shine_foreground) = match scheme_kind {
+                ColorScheme::Gray => (
+                    Oklch::new(0.68, 0.0, 0.0),
+                    Oklch::new(0.99, 0.0, 0.0),
+                    Oklch::new(0.145, 0.0, 0.0),
+                ),
+                ColorScheme::Yellow => (
+                    Oklch::new(0.74, 0.16, 90.915),
+                    Oklch::new(0.84, 0.16, 94.972),
+                    Oklch::new(0.24, 0.06, 90.915),
+                ),
+                _ => (
+                    s.color(0.438, 0.218, 303.915),
+                    s.color(0.54, 0.194, 307.972),
+                    white,
+                ),
+            };
             Tokens {
                 background: s.color(0.145, 0.022, 326.0),
                 foreground: Oklch::new(0.985, 0.0, 0.0),
@@ -231,6 +251,9 @@ impl Palette {
                 chat_notice_sub_border: hex("#bf94ff"),
                 chat_notice_raid_border: hex("#ff6b6b"),
                 chat_first_message_border: hex("#00db84"),
+                shine_base,
+                shine,
+                shine_foreground,
             }
         } else {
             let muted = s.color(0.945, 0.028, 325.6);
@@ -247,6 +270,23 @@ impl Palette {
                 chat_link_hover = Oklch::new(0.47, 0.12, 90.0);
             }
             let border = s.color(0.922, 0.02, 325.62);
+            let (shine_base, shine, shine_foreground) = match scheme_kind {
+                ColorScheme::Gray => (
+                    Oklch::new(0.06, 0.0, 0.0),
+                    Oklch::new(0.36, 0.0, 0.0),
+                    Oklch::new(0.985, 0.0, 0.0),
+                ),
+                ColorScheme::Yellow => (
+                    Oklch::new(0.8, 0.16, 90.915),
+                    Oklch::new(0.875, 0.155, 94.972),
+                    Oklch::new(0.24, 0.06, 90.915),
+                ),
+                _ => (
+                    s.color(0.438, 0.218, 303.915),
+                    s.color(0.54, 0.194, 307.972),
+                    white,
+                ),
+            };
             Tokens {
                 background: s.color(0.982, 0.012, 325.6),
                 foreground: s.color(0.145, 0.008, 326.0),
@@ -280,6 +320,9 @@ impl Palette {
                 chat_notice_sub_border: hex("#9146ff"),
                 chat_notice_raid_border: hex("#eb0400"),
                 chat_first_message_border: hex("#00a865"),
+                shine_base,
+                shine,
+                shine_foreground,
             }
         };
 
@@ -333,6 +376,9 @@ impl Palette {
             ping_highlight_alt_hover: tokens.chat_row_alt.mix(tokens.primary, 0.20).to_hsla(),
             live: hex("#ef4444").to_hsla(),
             overlay: Oklch::new(0.0, 0.0, 0.0).with_alpha(0.5).to_hsla(),
+            shine_base: tokens.shine_base.to_hsla(),
+            shine: tokens.shine.to_hsla(),
+            shine_foreground: tokens.shine_foreground.to_hsla(),
         }
     }
 }
@@ -370,4 +416,7 @@ struct Tokens {
     chat_notice_sub_border: Oklch,
     chat_notice_raid_border: Oklch,
     chat_first_message_border: Oklch,
+    shine_base: Oklch,
+    shine: Oklch,
+    shine_foreground: Oklch,
 }

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui_kit::{
@@ -26,8 +26,11 @@ use super::row::{
 use super::user_card::{UserCard, UserCardEvent};
 use crate::images::{ImageStore, remote_image};
 use crate::session::{Room, RoomStatus, Session, SessionEvent};
-use crate::theme::ActivePalette;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
+use crate::theme::{ActivePalette, resolve_font_family};
+use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, popover_at, popup_at};
+use crate::ui::motion;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
     ("30s", 30),
@@ -135,6 +138,7 @@ pub struct ChatPane {
     user_card: Option<(Entity<UserCard>, Point<Pixels>)>,
     emote_picker: Option<Entity<EmotePicker>>,
     following: bool,
+    resume: Option<ResumeScroll>,
     focus_handle: FocusHandle,
     uptime_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -161,15 +165,10 @@ impl ChatPane {
             cx.new(|cx| Composer::new(login.clone(), room.clone(), session.clone(), window, cx));
         let list = ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW));
         list.set_follow_mode(FollowMode::Tail);
-        let weak = cx.weak_entity();
-        list.set_scroll_handler(move |_, _, cx| {
-            let _ = weak.update(cx, |pane, cx| {
-                let following = pane.list.is_following_tail();
-                if following != pane.following {
-                    pane.following = following;
-                    cx.notify();
-                }
-            });
+        track_follow_state(&list, cx.weak_entity(), |pane: &mut Self, following| {
+            let changed = pane.following != following;
+            pane.following = following;
+            changed
         });
         let subscriptions = vec![
             cx.observe(&room, |_, _, cx| cx.notify()),
@@ -177,7 +176,9 @@ impl ChatPane {
                 &composer,
                 window,
                 |pane, _, event: &ComposerEvent, window, cx| match event {
-                    ComposerEvent::OpenEmotePicker => pane.toggle_emote_picker(window, cx),
+                    ComposerEvent::OpenEmotePicker => {
+                        pane.toggle_emote_picker(window, cx);
+                    }
                 },
             ),
             cx.subscribe(&session, |_, _, event: &SessionEvent, cx| match event {
@@ -210,6 +211,7 @@ impl ChatPane {
             user_card: None,
             emote_picker: None,
             following: true,
+            resume: None,
             focus_handle: cx.focus_handle(),
             uptime_task: None,
             _subscriptions: subscriptions,
@@ -227,10 +229,23 @@ impl ChatPane {
         }
     }
 
-    pub(crate) fn toggle_emote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    pub(crate) fn composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer.focus_handle(cx).contains_focused(window, cx)
+    }
+
+    pub(crate) fn toggle_emote_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.emote_picker.take().is_some() {
             cx.notify();
-            return;
+            return false;
         }
         let room = self.room.clone();
         let picker = cx.new(|cx| EmotePicker::new(room, window, cx));
@@ -254,6 +269,7 @@ impl ChatPane {
         .detach();
         self.emote_picker = Some(picker);
         cx.notify();
+        true
     }
 
     fn callbacks(
@@ -346,7 +362,7 @@ impl ChatPane {
         RowEnv {
             palette: *cx.palette(),
             metrics: ChatMetrics::from_config(&config.chat),
-            font_family: chat_font_family(&config.chat),
+            font_family: resolve_font_family(&chat_font_family(&config.chat), cx),
             timestamp_format: config.chat.message_timestamp_format,
             deleted_behavior: config.chat.deleted_messages_behavior,
             gif_appearance: config.chat.gif_message_appearance,
@@ -624,9 +640,40 @@ impl ChatPane {
     }
 
     fn resume_scroll(&mut self, cx: &mut Context<Self>) {
-        self.list.set_follow_mode(FollowMode::Tail);
         self.following = true;
+        self.resume = Some(ResumeScroll {
+            started_at: Instant::now(),
+            from: self.scroll_top(),
+        });
         cx.notify();
+    }
+
+    fn scroll_top(&self) -> Pixels {
+        -self.list.scroll_px_offset_for_scrollbar().y
+    }
+
+    fn step_resume_scroll(&mut self, window: &mut Window) {
+        let Some(resume) = self.resume else {
+            return;
+        };
+        if !self.following || self.list.is_following_tail() {
+            self.resume = None;
+            return;
+        }
+        let progress = resume.started_at.elapsed().as_secs_f32() / RESUME_SCROLL_DURATION;
+        if progress >= 1. {
+            self.resume = None;
+            self.list.set_follow_mode(FollowMode::Tail);
+            return;
+        }
+        let eased = progress * progress * (3. - 2. * progress);
+        let end = self.list.max_offset_for_scrollbar().y;
+        let target = resume.from + (end - resume.from) * eased;
+        let delta = target - self.scroll_top();
+        if delta > px(0.) {
+            self.list.scroll_by(delta);
+        }
+        window.request_animation_frame();
     }
 
     fn sync_uptime_timer(&mut self, live: bool, cx: &mut Context<Self>) {
@@ -672,7 +719,7 @@ impl ChatPane {
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(2.))
-                .rounded_sm()
+                .tw_rounded_sm()
                 .bg(palette.live)
                 .px_1()
                 .py(px(1.))
@@ -693,15 +740,14 @@ impl ChatPane {
         });
 
         let icon_button = |id: &'static str, icon: &'static str| {
-            div()
-                .id(id)
+            surface(id)
+                .colors(gpui_kit::transparent_black(), palette.accent)
+                .foreground(palette.muted_foreground, palette.foreground)
                 .size(px(24.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_md()
-                .text_color(palette.muted_foreground)
-                .hover(|style| style.text_color(palette.foreground).bg(palette.accent))
+                .tw_rounded_md()
                 .child(lucide(icon).size(px(14.)))
         };
 
@@ -724,8 +770,8 @@ impl ChatPane {
                 }),
             )
             .child(
-                div()
-                    .id("stream-info-toggle")
+                surface("stream-info-toggle")
+                    .colors(gpui_kit::transparent_black(), palette.muted.opacity(0.7))
                     .cursor_pointer()
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation()
@@ -734,12 +780,11 @@ impl ChatPane {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .rounded_md()
+                    .tw_rounded_md()
                     .py(px(2.))
                     .pr_1()
                     .pl_1()
                     .ml_neg_1()
-                    .hover(|style| style.bg(palette.muted.opacity(0.7)))
                     .on_click(cx.listener(|pane, _, _, cx| {
                         pane.stream_info_expanded = !pane.stream_info_expanded;
                         cx.notify();
@@ -748,7 +793,7 @@ impl ChatPane {
                     .child(
                         div()
                             .truncate()
-                            .text_sm()
+                            .tw_text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child(label),
@@ -768,7 +813,7 @@ impl ChatPane {
                     .when(!joined, |this| {
                         this.child(
                             div()
-                                .text_xs()
+                                .tw_text_xs()
                                 .text_color(palette.muted_foreground)
                                 .child("Connecting…"),
                         )
@@ -828,7 +873,7 @@ impl ChatPane {
                 .bg(palette.background)
                 .px_3()
                 .py_1p5()
-                .text_xs()
+                .tw_text_xs()
                 .text_color(palette.muted_foreground)
                 .when_some(stream.as_ref().filter(|_| show_viewers), |this, stream| {
                     this.child(
@@ -986,7 +1031,7 @@ impl ChatPane {
                                 div()
                                     .max_w(px(320.))
                                     .text_center()
-                                    .text_sm()
+                                    .tw_text_sm()
                                     .text_color(palette.muted_foreground)
                                     .child(description),
                             ),
@@ -1000,6 +1045,7 @@ impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_env(window, cx);
         self.sync_entries(cx);
+        self.step_resume_scroll(window);
         self.refresh_bodies(cx);
         let live = self.room.read(cx).stream.is_some();
         self.sync_uptime_timer(live, cx);
@@ -1019,7 +1065,7 @@ impl Render for ChatPane {
         };
 
         let user_card = self.user_card.as_ref().map(|(card, position)| {
-            popup_at(*position, Anchor::TopLeft, card.clone().into_any_element())
+            popover_at(*position, Anchor::TopLeft, card.clone().into_any_element())
         });
 
         div()
@@ -1053,39 +1099,66 @@ impl Render for ChatPane {
                                 .justify_center()
                                 .px_3()
                                 .child(
-                                    div()
-                                        .id("resume-scroll")
-                                        .h(px(28.))
-                                        .px_2p5()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_md()
-                                        .bg(palette.primary)
-                                        .text_color(palette.primary_foreground)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .shadow_md()
-                                        .hover(|style| style.bg(palette.primary.opacity(0.8)))
-                                        .on_click(
-                                            cx.listener(|pane, _, _, cx| pane.resume_scroll(cx)),
-                                        )
-                                        .child("Scrolling Paused"),
+                                    button(
+                                        "resume-scroll",
+                                        ButtonVariant::Default,
+                                        ButtonSize::Sm,
+                                        cx,
+                                    )
+                                    .shadow_md()
+                                    .on_click(cx.listener(|pane, _, _, cx| pane.resume_scroll(cx)))
+                                    .child("Scrolling Paused"),
                                 ),
                         )
                     }),
             )
             .child(self.composer.clone())
             .children(self.emote_picker.clone().map(|picker| {
+                let entrance = motion::Entrance::new(
+                    motion::presence_progress(motion::presence(
+                        "emote-picker",
+                        true,
+                        motion::animate(motion::POPOVER_DURATION),
+                        window,
+                        cx,
+                    )),
+                    Some(motion::SlideFrom::Bottom),
+                    motion::SLIDE_DISTANCE,
+                );
                 div()
                     .absolute()
                     .right(px(8.))
-                    .bottom(px(64.))
+                    .bottom(px(64.) - entrance.offset_y)
+                    .opacity(entrance.opacity)
                     .max_w(gpui_kit::relative(1.))
                     .child(picker)
             }))
             .children(self.render_menu(cx))
             .children(user_card)
     }
+}
+
+const RESUME_SCROLL_DURATION: f32 = 0.3;
+
+fn track_follow_state<V: 'static>(
+    list: &ListState,
+    view: WeakEntity<V>,
+    apply: fn(&mut V, bool) -> bool,
+) {
+    list.set_scroll_handler(move |event, _, cx| {
+        let following = event.is_following_tail || !event.is_scrolled;
+        let _ = view.update(cx, |view, cx| {
+            if apply(view, following) {
+                cx.notify();
+            }
+        });
+    });
+}
+
+#[derive(Clone, Copy)]
+struct ResumeScroll {
+    started_at: Instant,
+    from: Pixels,
 }
 
 pub fn channel_avatar(login: &str, url: Option<&str>, size: Pixels, cx: &App) -> AnyElement {
@@ -1104,16 +1177,10 @@ pub fn channel_avatar(login: &str, url: Option<&str>, size: Pixels, cx: &App) ->
             .justify_center()
             .rounded_full()
             .bg(palette.primary.opacity(0.15))
-            .text_size(size * 0.42)
+            .text_size(size * (10. / 24.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.primary)
-            .child(
-                login
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_default(),
-            )
+            .child(login.chars().take(2).collect::<String>().to_uppercase())
             .into_any_element(),
     }
 }
@@ -1205,5 +1272,81 @@ mod tests {
         assert_eq!(format_stream_uptime(90_000_000), "1d 1h");
         assert_eq!(format_viewer_count(1234567), "1,234,567");
         assert_eq!(format_viewer_count(999), "999");
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use gpui_kit::{
+        AppContext, Context, FollowMode, IntoElement, ListAlignment, ListState, ParentElement,
+        Render, ScrollDelta, ScrollEvent, Styled, TestAppContext, Window, div, list, point, px,
+        size,
+    };
+
+    use super::track_follow_state;
+
+    struct Feed {
+        list: ListState,
+        following: bool,
+        notified: usize,
+    }
+
+    impl Render for Feed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            list(self.list.clone(), |index, _, _| {
+                div()
+                    .h(px(20.))
+                    .w_full()
+                    .child(format!("row {index}"))
+                    .into_any_element()
+            })
+            .size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn wheel_scrolling_updates_follow_state_without_reentrancy(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(200, ListAlignment::Bottom, px(100.));
+        state.set_follow_mode(FollowMode::Tail);
+        let feed = cx.new(|cx| {
+            track_follow_state(&state, cx.weak_entity(), |feed: &mut Feed, following| {
+                feed.notified += 1;
+                let changed = feed.following != following;
+                feed.following = following;
+                changed
+            });
+            Feed {
+                list: state.clone(),
+                following: true,
+                notified: 0,
+            }
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            let feed = feed.clone();
+            cx.draw(
+                point(px(0.), px(0.)),
+                size(px(200.), px(200.)),
+                move |_, _| feed.into_any_element(),
+            );
+        };
+
+        draw(cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(400.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(feed.read_with(cx, |feed, _| feed.notified) > 0);
+        assert!(!feed.read_with(cx, |feed, _| feed.following));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(feed.read_with(cx, |feed, _| feed.following));
     }
 }

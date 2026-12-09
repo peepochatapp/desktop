@@ -1,5 +1,3 @@
-use gpui_kit::component::slider::Slider;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::{
     Anchor, AnyElement, AppContext, ClickEvent, Context, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -15,12 +13,16 @@ use peepochat_twitch::moderation::{
 };
 
 use super::widgets::{
-    SwitchRow, group, row_text, section, select_row, select_trigger, slider_row, tab,
+    SWITCH_LINE_BOX, SwitchRow, group, row_text, section, select_row, select_trigger, slider_row,
+    tab,
 };
 use super::{OpenSelect, SelectKind, SettingsDialog, patch_config, toggle};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
+use crate::ui::slider::Slider;
+use crate::ui::switch::Switch;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const DELETED_OPTIONS: [(DeletedMessagesBehavior, &str); 3] = [
     (DeletedMessagesBehavior::Remove, "Remove from list"),
@@ -92,7 +94,7 @@ impl Render for QuickActionDragPreview {
             .py_2p5()
             .pr_3()
             .pl_1p5()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.border)
             .bg(palette.background)
@@ -112,7 +114,12 @@ impl Render for QuickActionDragPreview {
                     .size(px(16.))
                     .text_color(palette.muted_foreground),
             )
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+            .child(
+                div()
+                    .tw_text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
+            )
     }
 }
 
@@ -256,7 +263,7 @@ impl SettingsDialog {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_sm()
+                            .tw_rounded_sm()
                             .text_color(palette.muted_foreground)
                             .cursor_grab()
                             .hover(move |style| style.text_color(palette.foreground))
@@ -275,19 +282,21 @@ impl SettingsDialog {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .text_sm()
+                            .tw_text_sm()
+                            .line_height(px(17.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child(title),
                     )
                     .child(
-                        Switch::new(SharedString::from(format!(
-                            "settings-quick-action-switch-{}",
-                            id.as_str()
-                        )))
-                        .checked(quick_action_enabled(&actions, id))
-                        .on_click(move |checked, _, cx| {
-                            let checked = *checked;
+                        Switch::new(
+                            SharedString::from(format!(
+                                "settings-quick-action-switch-{}",
+                                id.as_str()
+                            )),
+                            quick_action_enabled(&actions, id),
+                        )
+                        .on_change(move |checked, _, cx| {
                             patch_config(&session, cx, |config| {
                                 set_quick_action_enabled(
                                     &mut config.chat.message_quick_actions,
@@ -327,6 +336,7 @@ impl SettingsDialog {
                     chat.recent_messages_enabled,
                 )
                 .description("Fetch messages sent before you connected to the channel.")
+                .icon("rotate-ccw-clock")
                 .render(
                     toggle(session, |config, checked| {
                         config.chat.recent_messages_enabled = checked
@@ -339,6 +349,7 @@ impl SettingsDialog {
                     chat.clear_chat_when_instructed,
                 )
                 .description("Moderators are exempt from clear commands.")
+                .icon("eraser")
                 .render(
                     toggle(session, |config, checked| {
                         config.chat.clear_chat_when_instructed = checked
@@ -350,6 +361,7 @@ impl SettingsDialog {
                     "Hide blocked users",
                     chat.hide_blocked_users,
                 )
+                .icon("user-x")
                 .render(
                     toggle(session, |config, checked| {
                         config.chat.hide_blocked_users = checked
@@ -362,6 +374,7 @@ impl SettingsDialog {
                     chat.show_suspicious_activity,
                 )
                 .description("Show monitored or restricted messages in applicable channels.")
+                .icon("shield-alert")
                 .render(
                     toggle(session, |config, checked| {
                         config.chat.show_suspicious_activity = checked
@@ -559,7 +572,7 @@ impl SettingsDialog {
                     .description(
                         "Render 7TV emotes that are not yet approved for listing on 7tv.app.",
                     )
-                    .icon("eye-off")
+                    .icon("eye")
                     .render(
                         toggle(session, |config, checked| {
                             config.chat.emotes.show_unlisted_emotes = checked
@@ -572,7 +585,7 @@ impl SettingsDialog {
                         chat.emotes.zero_width_emotes_enabled,
                     )
                     .description("Overlay 7TV zero-width emotes on the emote before them in chat.")
-                    .icon("layers")
+                    .icon("layers-2")
                     .render(
                         toggle(session, |config, checked| {
                             config.chat.emotes.zero_width_emotes_enabled = checked
@@ -665,9 +678,10 @@ fn provider_row(
                 .child(row_text(title, None, cx)),
         )
         .child(
-            Switch::new(id)
-                .checked(checked)
-                .on_click(move |checked, window, cx| on_change(*checked, window, cx)),
+            div()
+                .flex_shrink_0()
+                .h(px(SWITCH_LINE_BOX))
+                .child(Switch::new(id, checked).on_change(on_change)),
         )
         .into_any_element()
 }

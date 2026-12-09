@@ -11,6 +11,7 @@ use peepochat_config::{ChatSplit, normalize_split_channels, ops};
 
 use super::{ResizeDrag, Workspace};
 use crate::theme::ActivePalette;
+use crate::ui::text::ShadcnRadius;
 
 const DRAG_ACTIVATION_DISTANCE: f32 = 8.;
 const DIVIDER_HIT_AREA: Pixels = px(11.);
@@ -255,7 +256,7 @@ impl Workspace {
         let indicator = edge.map(|edge| {
             let bar = div()
                 .absolute()
-                .rounded_sm()
+                .tw_rounded_sm()
                 .bg(palette.primary.opacity(0.6));
             match edge {
                 SplitLayoutEdge::Top => bar.top_0().left_0().right_0().h_1(),

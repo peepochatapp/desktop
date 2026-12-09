@@ -19,7 +19,8 @@ use crate::chat::row::lucide;
 use crate::runtime;
 use crate::session::NoticeLevel;
 use crate::theme::{ActivePalette, apply_theme};
-use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when};
+use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, surface};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::{UiPrefs, UiState};
 
 const BACKUP_EXTRAS_FILE_NAME: &str = "backup-extras.json";
@@ -119,7 +120,7 @@ fn summary_row(label: &str, value: String, muted: bool, cx: &App) -> AnyElement 
         .child(
             div()
                 .truncate()
-                .text_sm()
+                .tw_text_sm()
                 .map(|this| {
                     if muted {
                         this.text_color(palette.muted_foreground)
@@ -152,17 +153,17 @@ fn preview_summary(preview: &BackupPreview, cx: &App) -> AnyElement {
             .items_center()
             .gap_1()
             .max_w_full()
-            .rounded_md()
+            .tw_rounded_md()
             .bg(palette.muted.opacity(0.6))
             .px_2()
             .py_1()
-            .text_xs()
+            .tw_text_xs()
             .text_color(palette.foreground)
     };
     let channels: AnyElement = if preview.channel_count == 0 {
         div()
             .mt_1p5()
-            .text_sm()
+            .tw_text_sm()
             .text_color(palette.muted_foreground)
             .child("None")
             .into_any_element()
@@ -205,7 +206,7 @@ fn preview_summary(preview: &BackupPreview, cx: &App) -> AnyElement {
                     div()
                         .px_1p5()
                         .py_1()
-                        .text_xs()
+                        .tw_text_xs()
                         .text_color(palette.muted_foreground)
                         .child(format!("+{hidden} more")),
                 )
@@ -416,7 +417,7 @@ impl SettingsDialog {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .tw_text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
                                     .child(title),
@@ -424,7 +425,7 @@ impl SettingsDialog {
                             .child(
                                 div()
                                     .mt(px(2.))
-                                    .text_xs()
+                                    .tw_text_xs()
                                     .text_color(palette.muted_foreground)
                                     .child(description),
                             ),
@@ -433,7 +434,7 @@ impl SettingsDialog {
         }
         div()
             .overflow_hidden()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.border)
             .bg(palette.background)
@@ -474,7 +475,7 @@ impl SettingsDialog {
                             .border_t_1()
                             .border_color(palette.border.opacity(0.6))
                             .pt_2p5()
-                            .text_xs()
+                            .tw_text_xs()
                             .text_color(palette.muted_foreground)
                             .child(lucide("shield-check").mt(px(1.)).size(px(14.)).flex_shrink_0())
                             .child(
@@ -491,7 +492,7 @@ impl SettingsDialog {
             let busy = self.data_busy;
             return div()
                 .overflow_hidden()
-                .rounded_lg()
+                .tw_rounded_lg()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.background)
@@ -522,7 +523,7 @@ impl SettingsDialog {
                             div()
                                 .flex()
                                 .gap_2()
-                                .text_xs()
+                                .tw_text_xs()
                                 .text_color(palette.muted_foreground)
                                 .child(lucide("info").mt(px(1.)).size(px(14.)).flex_shrink_0())
                                 .child(
@@ -563,26 +564,20 @@ impl SettingsDialog {
                 )
                 .into_any_element();
         }
-        div()
-            .id("settings-import-drop")
+        surface("settings-import-drop")
+            .colors(palette.background, palette.muted.opacity(0.2))
+            .border_colors(palette.border, palette.foreground.opacity(0.25))
             .w_full()
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_dashed()
-            .border_color(palette.border)
-            .bg(palette.background)
             .px_4()
             .py_6()
             .cursor_pointer()
-            .hover(move |style| {
-                style
-                    .border_color(palette.foreground.opacity(0.25))
-                    .bg(palette.muted.opacity(0.2))
-            })
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style
                     .border_color(palette.primary)
@@ -612,7 +607,7 @@ impl SettingsDialog {
                     .items_center()
                     .child(
                         div()
-                            .text_sm()
+                            .tw_text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child("Choose a backup file"),
@@ -620,7 +615,7 @@ impl SettingsDialog {
                     .child(
                         div()
                             .mt_1()
-                            .text_xs()
+                            .tw_text_xs()
                             .text_color(palette.muted_foreground)
                             .child("Or drag one here. Compatible with Peepochat backups."),
                     ),
@@ -634,7 +629,7 @@ impl SettingsDialog {
         let busy = self.data_busy;
         div()
             .overflow_hidden()
-            .rounded_lg()
+            .tw_rounded_lg()
             .border_1()
             .border_color(palette.destructive.opacity(0.3))
             .bg(palette.background)
@@ -680,7 +675,7 @@ impl SettingsDialog {
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .text_xs()
+                                .tw_text_xs()
                                 .text_color(palette.destructive)
                                 .child("This can't be undone. Export a backup first if you might want your setup back."),
                         )

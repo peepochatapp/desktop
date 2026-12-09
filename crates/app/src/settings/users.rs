@@ -1,7 +1,7 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AppContext, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, FontWeight, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::nicknames::{NICKNAME_MAX_LENGTH, is_valid_nickname, is_valid_twitch_login};
 use peepochat_config::{AppConfig, NicknameEntry};
@@ -11,7 +11,8 @@ use super::{NicknameEdit, SettingsDialog};
 use crate::chat::row::lucide;
 use crate::session::NoticeLevel;
 use crate::theme::ActivePalette;
-use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, icon_button};
+use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, icon_button, surface};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const USER_PAGE_SIZE: usize = 25;
 
@@ -242,7 +243,7 @@ impl SettingsDialog {
                     .px_3()
                     .py_6()
                     .text_center()
-                    .text_xs()
+                    .tw_text_xs()
                     .text_color(palette.muted_foreground)
                     .child(if query.trim().is_empty() {
                         "Add a nickname above to get started."
@@ -267,33 +268,28 @@ impl SettingsDialog {
                 None => {
                     let login = entry.login.clone();
                     let nickname = entry.nickname.clone();
-                    div()
-                        .id(SharedString::from(format!(
-                            "settings-nickname-{}",
-                            entry.login
-                        )))
-                        .h(px(32.))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.foreground)
-                        .cursor_pointer()
-                        .hover(move |style| {
-                            style
-                                .border_color(palette.border)
-                                .bg(palette.muted.opacity(0.3))
-                        })
-                        .on_click(cx.listener(move |dialog, _, window, cx| {
-                            dialog.start_nickname_edit(login.clone(), nickname.clone(), window, cx)
-                        }))
-                        .child(div().truncate().child(entry.nickname.clone()))
-                        .into_any_element()
+                    surface(SharedString::from(format!(
+                        "settings-nickname-{}",
+                        entry.login
+                    )))
+                    .colors(gpui_kit::transparent_black(), palette.muted.opacity(0.3))
+                    .border_colors(gpui_kit::transparent_black(), palette.border)
+                    .h(px(32.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .tw_rounded_md()
+                    .border_1()
+                    .tw_text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.foreground)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |dialog, _, window, cx| {
+                        dialog.start_nickname_edit(login.clone(), nickname.clone(), window, cx)
+                    }))
+                    .child(div().truncate().child(entry.nickname.clone()))
+                    .into_any_element()
                 }
             };
             let remove_login = entry.login.clone();
@@ -309,7 +305,7 @@ impl SettingsDialog {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .tw_text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child(entry.login.clone()),
@@ -336,7 +332,7 @@ impl SettingsDialog {
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_xs()
+                .tw_text_xs()
                 .text_color(palette.muted_foreground)
                 .child(format!("{total} users · page {} of {pages}", page + 1))
                 .child(

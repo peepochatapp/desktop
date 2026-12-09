@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
-    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ShapedLine,
-    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, font,
-    point, px, size,
+    FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
+    Window, font, point, px, size,
 };
 
 pub type FlowClickHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -23,6 +23,8 @@ pub struct TextSpan {
     pub strikethrough: bool,
     pub background: Option<Hsla>,
     pub font_size: Option<Pixels>,
+    pub line_height: Option<Pixels>,
+    pub tabular_numbers: bool,
     pub nowrap: bool,
     pub on_click: Option<FlowClickHandler>,
 }
@@ -40,6 +42,8 @@ impl TextSpan {
             strikethrough: false,
             background: None,
             font_size: None,
+            line_height: None,
+            tabular_numbers: false,
             nowrap: false,
             on_click: None,
         }
@@ -82,6 +86,16 @@ impl TextSpan {
 
     pub fn font_size(mut self, font_size: Pixels) -> Self {
         self.font_size = Some(font_size);
+        self
+    }
+
+    pub fn line_height(mut self, line_height: Pixels) -> Self {
+        self.line_height = Some(line_height);
+        self
+    }
+
+    pub fn tabular_numbers(mut self) -> Self {
+        self.tabular_numbers = true;
         self
     }
 
@@ -159,6 +173,7 @@ struct TextMeasure {
     text: SharedString,
     runs: Vec<TextRun>,
     font_size: Pixels,
+    line_height: Pixels,
     nowrap: bool,
 }
 
@@ -185,6 +200,52 @@ struct Fragment {
     kind: FragmentKind,
     x: Pixels,
     width: Pixels,
+    extent: VerticalExtent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct VerticalExtent {
+    above: Pixels,
+    below: Pixels,
+}
+
+impl VerticalExtent {
+    fn text(ascent: Pixels, descent: Pixels, line_height: Pixels) -> Self {
+        let ascent = ascent.round();
+        let descent = descent.abs().round();
+        let half_leading = ((line_height - ascent - descent) / 2.0).floor();
+        let above = ascent + half_leading;
+        Self {
+            above,
+            below: line_height - above,
+        }
+    }
+
+    fn middle(outer_height: Pixels, x_height: Pixels) -> Self {
+        let half = outer_height / 2.0;
+        let shift = x_height / 2.0;
+        Self {
+            above: half + shift,
+            below: half - shift,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            above: self.above.max(other.above),
+            below: self.below.max(other.below),
+        }
+    }
+
+    fn height(self) -> Pixels {
+        self.above + self.below
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlowMetrics {
+    strut: VerticalExtent,
+    x_height: Pixels,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -192,6 +253,8 @@ struct Line {
     fragments: Vec<Fragment>,
     top: Pixels,
     height: Pixels,
+    baseline: Pixels,
+    extent: VerticalExtent,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -203,6 +266,8 @@ struct FlowLayout {
 
 pub struct FlowShared {
     items: Vec<MeasureItem>,
+    strut_font: gpui_kit::Font,
+    font_size: Pixels,
     line_height: Pixels,
     layout: Option<FlowLayout>,
 }
@@ -241,6 +306,9 @@ impl InlineFlow {
         run_font.weight = span.weight;
         if span.italic {
             run_font.style = FontStyle::Italic;
+        }
+        if span.tabular_numbers {
+            run_font.features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
         }
         let color = match (hovered, span.hover_color) {
             (true, Some(color)) => color,
@@ -297,6 +365,7 @@ impl Element for InlineFlow {
                     text: span.text.clone(),
                     runs: self.text_runs(span, false),
                     font_size: span.font_size.unwrap_or(self.font_size),
+                    line_height: span.line_height.unwrap_or(self.line_height),
                     nowrap: span.nowrap,
                 }),
                 FlowItem::Atom(atom) => MeasureItem::Atom(AtomMeasure {
@@ -307,6 +376,8 @@ impl Element for InlineFlow {
             .collect();
         let shared = Rc::new(RefCell::new(FlowShared {
             items,
+            strut_font: font(self.font_family.clone()),
+            font_size: self.font_size,
             line_height: self.line_height,
             layout: None,
         }));
@@ -346,9 +417,10 @@ impl Element for InlineFlow {
                 match &fragment.kind {
                     FragmentKind::Atom { item } => {
                         if let FlowItem::Atom(atom) = &mut self.items[*item] {
+                            let margin_top = line.baseline - fragment.extent.above + atom.margin_y;
                             let origin = point(
                                 bounds.origin.x + fragment.x + atom.margin_left,
-                                bounds.origin.y + line.top + (line.height - atom.height) / 2.0,
+                                bounds.origin.y + line.top + margin_top,
                             );
                             atom.element.layout_as_root(
                                 size(
@@ -418,10 +490,14 @@ impl Element for InlineFlow {
                         let shaped = window
                             .text_system()
                             .shape_line(text, font_size, &runs, None);
-                        let origin =
-                            point(bounds.origin.x + fragment.x, bounds.origin.y + line.top);
+                        let ascent = shaped.ascent;
+                        let content_height = ascent + shaped.descent.abs();
+                        let origin = point(
+                            bounds.origin.x + fragment.x,
+                            bounds.origin.y + line.top + line.baseline - ascent,
+                        );
                         let _ =
-                            shaped.paint(origin, line.height, TextAlign::Left, None, window, cx);
+                            shaped.paint(origin, content_height, TextAlign::Left, None, window, cx);
                     }
                     FragmentKind::Atom { item } => {
                         if let FlowItem::Atom(atom) = &mut self.items[*item] {
@@ -473,7 +549,13 @@ fn ensure_layout<'a>(
         .as_ref()
         .is_none_or(|layout| (layout.width - width).abs() > px(0.01));
     if stale {
-        let layout = compute_layout(&state.items, state.line_height, width, window);
+        let metrics = flow_metrics(
+            &state.strut_font,
+            state.font_size,
+            state.line_height,
+            window,
+        );
+        let layout = compute_layout(&state.items, metrics, width, window);
         state.layout = Some(layout);
     }
     state.layout.as_ref().expect("layout computed above")
@@ -484,7 +566,7 @@ struct LineBuilder {
     current: Line,
     x: Pixels,
     max_width: Pixels,
-    line_height: Pixels,
+    strut: VerticalExtent,
 }
 
 impl LineBuilder {
@@ -496,19 +578,22 @@ impl LineBuilder {
         self.current.fragments.is_empty()
     }
 
-    fn push(&mut self, kind: FragmentKind, width: Pixels, height: Pixels) {
+    fn push(&mut self, kind: FragmentKind, width: Pixels, extent: VerticalExtent) {
         self.current.fragments.push(Fragment {
             kind,
             x: self.x,
             width,
+            extent,
         });
-        self.current.height = self.current.height.max(height);
+        self.current.extent = self.current.extent.union(extent);
         self.x += width;
     }
 
     fn break_line(&mut self) {
         let mut line = std::mem::take(&mut self.current);
-        line.height = line.height.max(self.line_height);
+        line.extent = line.extent.union(self.strut);
+        line.baseline = line.extent.above;
+        line.height = line.extent.height();
         self.lines.push(line);
         self.x = Pixels::ZERO;
     }
@@ -530,9 +615,27 @@ impl LineBuilder {
     }
 }
 
+fn flow_metrics(
+    strut_font: &gpui_kit::Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    window: &Window,
+) -> FlowMetrics {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(strut_font);
+    FlowMetrics {
+        strut: VerticalExtent::text(
+            text_system.ascent(font_id, font_size),
+            text_system.descent(font_id, font_size),
+            line_height,
+        ),
+        x_height: text_system.x_height(font_id, font_size),
+    }
+}
+
 fn compute_layout(
     items: &[MeasureItem],
-    line_height: Pixels,
+    metrics: FlowMetrics,
     max_width: Pixels,
     window: &mut Window,
 ) -> FlowLayout {
@@ -541,7 +644,7 @@ fn compute_layout(
         current: Line::default(),
         x: Pixels::ZERO,
         max_width: max_width.max(px(1.)),
-        line_height,
+        strut: metrics.strut,
     };
 
     for (index, item) in items.iter().enumerate() {
@@ -553,7 +656,7 @@ fn compute_layout(
                 builder.push(
                     FragmentKind::Atom { item: index },
                     atom.outer_width,
-                    atom.outer_height,
+                    VerticalExtent::middle(atom.outer_height, metrics.x_height),
                 );
             }
             MeasureItem::Text(text) => {
@@ -566,7 +669,8 @@ fn compute_layout(
                     &text.runs,
                     None,
                 );
-                place_text(&mut builder, index, text, &shaped);
+                let extent = VerticalExtent::text(shaped.ascent, shaped.descent, text.line_height);
+                place_text(&mut builder, index, text, &shaped, extent);
             }
         }
     }
@@ -574,15 +678,19 @@ fn compute_layout(
     builder.finish(max_width)
 }
 
-fn place_text(builder: &mut LineBuilder, index: usize, text: &TextMeasure, shaped: &ShapedLine) {
+fn place_text(
+    builder: &mut LineBuilder,
+    index: usize,
+    text: &TextMeasure,
+    shaped: &ShapedLine,
+    extent: VerticalExtent,
+) {
     let source = text.text.as_ref();
     let chunks: Vec<Range<usize>> = if text.nowrap {
         std::iter::once(0..source.len()).collect()
     } else {
         word_chunks(source)
     };
-    let line_height = builder.line_height;
-
     for chunk in chunks {
         let mut start = chunk.start;
         let end = chunk.end;
@@ -601,7 +709,7 @@ fn place_text(builder: &mut LineBuilder, index: usize, text: &TextMeasure, shape
                         range: start..end,
                     },
                     full_width,
-                    line_height,
+                    extent,
                 );
                 break;
             }
@@ -617,7 +725,7 @@ fn place_text(builder: &mut LineBuilder, index: usize, text: &TextMeasure, shape
                     range: start..split,
                 },
                 width,
-                line_height,
+                extent,
             );
             builder.break_line();
             start = split;
@@ -672,7 +780,24 @@ fn word_chunks(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::word_chunks;
+    use super::{VerticalExtent, word_chunks};
+    use gpui_kit::px;
+
+    fn outfit(font_size: f32, line_height: f32) -> VerticalExtent {
+        VerticalExtent::text(px(font_size), px(-0.26 * font_size), px(line_height))
+    }
+
+    #[test]
+    fn line_boxes_match_chromium() {
+        let strut = outfit(13., 16.25);
+        assert_eq!(strut.height(), px(16.25));
+        let timestamp = outfit(12., 16.);
+        assert_eq!(strut.union(timestamp).height(), px(17.));
+        let emote = VerticalExtent::middle(px(28. - 11.2), px(0.475 * 13.));
+        let line = strut.union(timestamp).union(emote).height();
+        assert!((f32::from(line) - 18.3125).abs() < 0.01);
+        assert_eq!(outfit(10., 12.5).union(timestamp).height(), px(16.));
+    }
 
     #[test]
     fn splits_words_with_trailing_whitespace() {

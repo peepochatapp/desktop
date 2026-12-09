@@ -21,10 +21,13 @@ use peepochat_config::{
 };
 
 use crate::chat::row::lucide;
+use crate::dialogs::RING_WIDTH;
 use crate::runtime;
 use crate::session::{NoticeLevel, Session};
-use crate::theme::ActivePalette;
-use crate::ui::button::{ButtonSize, ButtonVariant, icon_button};
+use crate::theme::{ActivePalette, mono_font};
+use crate::ui::button::{ButtonSize, ButtonVariant, icon_button, surface};
+use crate::ui::motion;
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub enum SettingsEvent {
     Dismiss,
@@ -434,45 +437,40 @@ impl SettingsDialog {
         let mut rows = div().flex().flex_col().gap(px(2.));
         for category in Category::ALL {
             let selected = self.category == category;
+            let selected_bg = palette
+                .primary
+                .opacity(if palette.is_dark { 0.2 } else { 0.1 });
             rows = rows.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "settings-nav-{}",
-                        category.label()
-                    )))
-                    .h(px(32.))
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .px_2p5()
-                    .rounded_md()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .map(|this| {
-                        if selected {
-                            this.bg(palette.primary.opacity(if palette.is_dark {
-                                0.2
-                            } else {
-                                0.1
-                            }))
-                            .text_color(palette.foreground)
-                        } else {
-                            this.text_color(palette.muted_foreground)
-                                .hover(move |style| {
-                                    style
-                                        .bg(palette.foreground.opacity(0.04))
-                                        .text_color(palette.foreground)
-                                })
-                        }
-                    })
-                    .on_click(
-                        cx.listener(move |dialog, _, _, cx| dialog.select_category(category, cx)),
-                    )
-                    .child(lucide(category.icon()).size(px(16.)).flex_shrink_0())
-                    .child(div().truncate().child(category.label())),
+                surface(SharedString::from(format!(
+                    "settings-nav-{}",
+                    category.label()
+                )))
+                .map(|this| {
+                    if selected {
+                        this.colors(selected_bg, selected_bg)
+                            .foreground(palette.foreground, palette.foreground)
+                    } else {
+                        this.colors(
+                            gpui_kit::transparent_black(),
+                            palette.foreground.opacity(0.04),
+                        )
+                        .foreground(palette.muted_foreground, palette.foreground)
+                    }
+                })
+                .h(px(32.))
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .px_2p5()
+                .tw_rounded_md()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .on_click(cx.listener(move |dialog, _, _, cx| dialog.select_category(category, cx)))
+                .child(lucide(category.icon()).size(px(16.)).flex_shrink_0())
+                .child(div().truncate().child(category.label())),
             );
         }
         div()
@@ -515,7 +513,7 @@ impl SettingsDialog {
                         img("brand/appicon.png")
                             .size(px(28.))
                             .flex_shrink_0()
-                            .rounded_md()
+                            .tw_rounded_md()
                             .border_1()
                             .border_color(palette.border.opacity(0.4)),
                     )
@@ -525,7 +523,7 @@ impl SettingsDialog {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_xs()
+                                    .tw_text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.foreground)
                                     .child("Peepochat"),
@@ -533,7 +531,7 @@ impl SettingsDialog {
                             .child(
                                 div()
                                     .mt(px(2.))
-                                    .font_family("monospace")
+                                    .font_family(mono_font(cx))
                                     .text_size(px(10.))
                                     .text_color(palette.muted_foreground.opacity(0.8))
                                     .child(format!("v{}", runtime::APP_VERSION)),
@@ -565,18 +563,29 @@ impl Render for SettingsDialog {
         let category = self.category;
         let tab = self.render_tab(window, cx);
         let select = self.render_select(cx);
+        let entrance = motion::Entrance::new(
+            motion::presence_progress(motion::presence(
+                SharedString::from(format!("settings-tab-{}", category.label())),
+                true,
+                motion::animate(motion::POPOVER_DURATION),
+                window,
+                cx,
+            )),
+            Some(motion::SlideFrom::Bottom),
+            px(4.),
+        );
         div()
             .id("settings-dialog")
             .key_context("SettingsDialog")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .occlude()
-            .w(dialog_size.width)
-            .h(dialog_size.height)
+            .w(dialog_size.width + px(RING_WIDTH * 2.))
+            .h(dialog_size.height + px(RING_WIDTH * 2.))
             .flex()
             .overflow_hidden()
-            .rounded_xl()
-            .border_1()
+            .rounded(px(14. + RING_WIDTH))
+            .border(px(RING_WIDTH))
             .border_color(palette.foreground.opacity(0.1))
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
@@ -601,7 +610,7 @@ impl Render for SettingsDialog {
                         .absolute()
                         .top_3()
                         .right_3()
-                        .bg(palette.background.opacity(0.7))
+                        .colors(palette.background.opacity(0.7), palette.background)
                         .shadow_xs()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismiss))),
                     )
@@ -615,7 +624,7 @@ impl Render for SettingsDialog {
                             .pl_6()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .tw_text_lg()
                                     .line_height(px(22.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.foreground)
@@ -640,7 +649,16 @@ impl Render for SettingsDialog {
                             .track_scroll(&self.scroll)
                             .px_6()
                             .py_5()
-                            .child(div().mx_auto().w_full().max_w(px(896.)).child(tab)),
+                            .child(
+                                div()
+                                    .mx_auto()
+                                    .w_full()
+                                    .max_w(px(896.))
+                                    .relative()
+                                    .top(entrance.offset_y)
+                                    .opacity(entrance.opacity)
+                                    .child(tab),
+                            ),
                     ),
             )
             .children(select)

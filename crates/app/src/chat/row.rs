@@ -32,6 +32,7 @@ use super::inline_flow::{Atom, FlowClickHandler, FlowItem, TextSpan, inline_flow
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
 use crate::images::{ImageStore, remote_image};
 use crate::theme::{Palette, parse_hex_color};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub fn lucide(name: &str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -276,10 +277,12 @@ impl RowEnv {
             items.push(
                 TextSpan::new(stamp, self.palette.chat_timestamp)
                     .font_size(self.metrics.timestamp_size)
+                    .line_height(self.metrics.timestamp_line_height)
+                    .tabular_numbers()
                     .nowrap()
                     .into(),
             );
-            items.push(Atom::new(px(6.), px(1.), div()).into());
+            items.push(Atom::new(px(6.), px(0.), div()).into());
         }
     }
 
@@ -731,7 +734,7 @@ impl RowEnv {
                         .px_3()
                         .py_1()
                         .bg(palette.chat_notice_background)
-                        .text_xs()
+                        .tw_text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.chat_message_foreground)
                         .child(
@@ -776,8 +779,8 @@ impl RowEnv {
             .items_start()
             .gap_1p5()
             .pl_0p5()
-            .rounded_sm()
-            .text_xs()
+            .tw_rounded_sm()
+            .tw_text_xs()
             .line_height(px(15.))
             .when(can_reply, |this| {
                 this.cursor_pointer()
@@ -1128,7 +1131,7 @@ impl RowEnv {
                                     .px_3()
                                     .py_1()
                                     .bg(palette.chat_notice_background)
-                                    .text_xs()
+                                    .tw_text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.chat_message_foreground)
                                     .child(lucide("megaphone").size(px(14.)).mr_2())
