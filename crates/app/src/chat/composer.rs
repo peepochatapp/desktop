@@ -340,11 +340,6 @@ impl Composer {
                     next_suggestion_index(self.colon.current, self.colon.suggestions.len());
                 cx.notify();
             }
-            "enter" if colon_open && !modifiers.modified() => {
-                cx.stop_propagation();
-                let index = self.colon.current;
-                self.apply_colon(index, window, cx);
-            }
             "escape" if !modifiers.modified() => {
                 if colon_open {
                     cx.stop_propagation();
@@ -361,6 +356,11 @@ impl Composer {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.colon.suggestions.is_empty() {
+            let index = self.colon.current;
+            self.apply_colon(index, window, cx);
+            return;
+        }
         if self.sending {
             return;
         }
