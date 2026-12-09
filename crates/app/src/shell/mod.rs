@@ -101,6 +101,8 @@ pub struct Workspace {
     pending_composer_focus: Option<String>,
     resize: Option<ResizeDrag>,
     pane_drag: Option<PaneDrag>,
+    sidebar_drag: Option<sidebar::SidebarDrag>,
+    sidebar_generation: u64,
     geometry: Rc<RefCell<Geometry>>,
     toasts: Vec<Toast>,
     next_toast_id: u64,
@@ -155,6 +157,8 @@ impl Workspace {
             pending_composer_focus: None,
             resize: None,
             pane_drag: None,
+            sidebar_drag: None,
+            sidebar_generation: 0,
             geometry: Rc::default(),
             toasts: Vec::new(),
             next_toast_id: 0,
@@ -270,7 +274,7 @@ impl Workspace {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            if self.resize.is_some() || self.pane_drag.is_some() {
+            if self.resize.is_some() || self.pane_drag.is_some() || self.sidebar_drag.is_some() {
                 self.finish_interaction(cx);
             }
             return;
@@ -282,6 +286,9 @@ impl Workspace {
         if self.pane_drag.is_some() {
             self.update_pane_drag(event.position, cx);
         }
+        if self.sidebar_drag.is_some() {
+            self.update_sidebar_drag(event.position.y, cx);
+        }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -289,6 +296,7 @@ impl Workspace {
     }
 
     fn finish_interaction(&mut self, cx: &mut Context<Self>) {
+        self.finish_sidebar_drag(cx);
         if let Some(resize) = self.resize.take() {
             if resize.preview != resize.start_sizes {
                 let ResizeDrag {
@@ -653,7 +661,9 @@ impl Render for Workspace {
         } else {
             self.pane_drag
                 .as_ref()
-                .filter(|drag| drag.active)
+                .map(|drag| drag.active)
+                .or_else(|| self.sidebar_drag.as_ref().map(|drag| drag.active))
+                .filter(|active| *active)
                 .map(|_| gpui_kit::CursorStyle::ClosedHand)
         };
 

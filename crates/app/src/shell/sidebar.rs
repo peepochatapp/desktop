@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext, Context, ElementId, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    Anchor, AnyElement, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use peepochat_config::sidebar_order::{
     CHANNEL_ORDER_PREFIX, SPLIT_ORDER_PREFIX, normalize_sidebar_order,
@@ -26,32 +26,59 @@ const SIDEBAR_WIDTH: Pixels = px(70.);
 const TILE: Pixels = px(44.);
 const TILE_DURATION: Duration = Duration::from_millis(200);
 const INDICATOR_DURATION: Duration = Duration::from_millis(200);
+const ROW_GAP: Pixels = px(12.);
+const ROW_PITCH: Pixels = px(56.);
+const LIST_PADDING: f32 = 12.;
+const SORT_DURATION: Duration = Duration::from_millis(200);
+const DRAG_THRESHOLD: f32 = 4.;
 
 pub(super) enum SidebarEntry {
     Channel(TwitchChannel),
     Split(ChatSplit, Vec<TwitchChannel>),
 }
 
-#[derive(Clone)]
-struct SidebarDrag {
+pub(super) struct SidebarDrag {
     key: String,
-    avatars: Vec<(String, Option<String>)>,
+    origin: usize,
+    count: usize,
+    start_y: Pixels,
+    delta: Pixels,
+    pub(super) active: bool,
 }
 
-struct SidebarDragPreview {
-    avatars: Vec<(String, Option<String>)>,
+impl SidebarDrag {
+    fn offset(&self) -> f32 {
+        clamp_drag_offset(self.origin, self.count, f32::from(self.delta))
+    }
+
+    fn target(&self) -> usize {
+        sortable_target(self.origin, self.count, self.offset())
+    }
 }
 
-impl Render for SidebarDragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let palette = *cx.palette();
-        div()
-            .size(TILE)
-            .opacity(0.85)
-            .rounded(px(22.))
-            .bg(palette.secondary)
-            .shadow_lg()
-            .child(tile_content(&self.avatars, px(22.), &palette))
+fn clamp_drag_offset(origin: usize, count: usize, delta: f32) -> f32 {
+    let pitch = f32::from(ROW_PITCH);
+    let min = -(origin as f32) * pitch;
+    let max = count.saturating_sub(origin + 1) as f32 * pitch;
+    delta.clamp(min, max)
+}
+
+fn sortable_target(origin: usize, count: usize, offset: f32) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let steps = (offset / f32::from(ROW_PITCH)).round() as isize;
+    (origin as isize + steps).clamp(0, count as isize - 1) as usize
+}
+
+fn sortable_shift(index: usize, origin: usize, target: usize) -> f32 {
+    let pitch = f32::from(ROW_PITCH);
+    if origin < target && index > origin && index <= target {
+        -pitch
+    } else if target < origin && index >= target && index < origin {
+        pitch
+    } else {
+        0.
     }
 }
 
@@ -342,8 +369,16 @@ impl Workspace {
         };
         let room_flags = |login: &str| flags.get(login).copied().unwrap_or_default();
 
+        let count = entries.len();
+        let drag_view = self
+            .sidebar_drag
+            .as_ref()
+            .filter(|drag| drag.active && drag.count == count)
+            .map(|drag| (drag.key.clone(), drag.origin, drag.target(), drag.offset()));
+        let generation = self.sidebar_generation;
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (key, entry) in entries {
+        let mut dragged_row: Option<AnyElement> = None;
+        for (index, (key, entry)) in entries.into_iter().enumerate() {
             let row_hover = motion::hover(
                 ElementId::Name(format!("sidebar-row-{key}").into()),
                 motion::colors(),
@@ -445,61 +480,95 @@ impl Workspace {
 
             let select_key = key.clone();
             let menu_key = key.clone();
-            let drop_key = key.clone();
-            let drag = SidebarDrag {
-                key: key.clone(),
-                avatars: avatars.clone(),
-            };
+            let press_key = key.clone();
             let tooltip = SharedString::from(label);
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("sidebar-{key}")))
-                    .relative()
-                    .h(TILE)
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_hover(row_hover.listener())
-                    .child(indicator)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("sidebar-tile-{key}")))
-                            .cursor_pointer()
-                            .on_hover(tile_hover.listener())
-                            .tooltip(move |window, cx| {
+            let dragging = drag_view
+                .as_ref()
+                .is_some_and(|(drag_key, ..)| drag_key == &key);
+            let row = div()
+                .id(SharedString::from(format!("sidebar-{key}")))
+                .relative()
+                .h(TILE)
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_hover(row_hover.listener())
+                .child(indicator)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("sidebar-tile-{key}")))
+                        .map(|this| {
+                            if drag_view.is_some() {
+                                this.cursor_grabbing()
+                            } else {
+                                this.cursor_pointer()
+                            }
+                        })
+                        .on_hover(tile_hover.listener())
+                        .when(drag_view.is_none(), |this| {
+                            this.tooltip(move |window, cx| {
                                 gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
                                     .build(window, cx)
                             })
-                            .on_click(cx.listener(move |workspace, _, _, cx| {
-                                workspace.select_sidebar_entry(&select_key, cx)
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
-                                    workspace.open_sidebar_menu(&menu_key, event.position, cx);
-                                }),
-                            )
-                            .on_drag(drag, |drag, _, _, cx| {
-                                cx.new(|_| SidebarDragPreview {
-                                    avatars: drag.avatars.clone(),
-                                })
-                            })
-                            .child(tile),
-                    )
-                    .drag_over::<SidebarDrag>(move |style, _, _, _| {
-                        style.bg(palette.sidebar_accent)
-                    })
-                    .on_drop(cx.listener(move |workspace, drag: &SidebarDrag, _, cx| {
-                        if drag.key != drop_key {
-                            let (from, to) = (drag.key.clone(), drop_key.clone());
-                            workspace.update_config(cx, |config| {
-                                ops::reorder_sidebar(config, &from, &to)
-                            });
-                        }
-                    }))
-                    .into_any_element(),
-            );
+                        })
+                        .on_click(cx.listener(move |workspace, _, _, cx| {
+                            if workspace
+                                .sidebar_drag
+                                .as_ref()
+                                .is_some_and(|drag| drag.active)
+                            {
+                                return;
+                            }
+                            workspace.select_sidebar_entry(&select_key, cx)
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |workspace, event: &MouseDownEvent, _, _| {
+                                workspace.begin_sidebar_drag(
+                                    &press_key,
+                                    index,
+                                    count,
+                                    event.position.y,
+                                );
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
+                                workspace.open_sidebar_menu(&menu_key, event.position, cx);
+                            }),
+                        )
+                        .child(tile),
+                );
+            match &drag_view {
+                Some((_, origin, _, offset)) if dragging => {
+                    rows.push(div().h(TILE).w_full().flex_shrink_0().into_any_element());
+                    dragged_row = Some(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(LIST_PADDING
+                                + *origin as f32 * f32::from(ROW_PITCH)
+                                + offset))
+                            .opacity(0.6)
+                            .child(row)
+                            .into_any_element(),
+                    );
+                }
+                Some((_, origin, target, _)) => {
+                    let shift = motion::value(
+                        SharedString::from(format!("sidebar-shift-{generation}-{key}")),
+                        sortable_shift(index, *origin, *target),
+                        motion::animate(SORT_DURATION),
+                        window,
+                        cx,
+                    );
+                    rows.push(row.top(px(shift)).into_any_element());
+                }
+                None => rows.push(row.into_any_element()),
+            }
         }
 
         let add_button = surface("add-channel")
@@ -540,14 +609,16 @@ impl Workspace {
             .child(
                 div()
                     .id("sidebar-list")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .py_3()
+                    .py(px(LIST_PADDING))
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .children(rows),
+                    .gap(ROW_GAP)
+                    .children(rows)
+                    .children(dragged_row),
             )
             .child(
                 div()
@@ -558,6 +629,49 @@ impl Workspace {
                     .child(add_button),
             )
             .into_any_element()
+    }
+
+    fn begin_sidebar_drag(&mut self, key: &str, origin: usize, count: usize, start_y: Pixels) {
+        self.sidebar_drag = Some(SidebarDrag {
+            key: key.to_owned(),
+            origin,
+            count,
+            start_y,
+            delta: Pixels::ZERO,
+            active: false,
+        });
+    }
+
+    pub(super) fn update_sidebar_drag(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        drag.delta = y - drag.start_y;
+        if !drag.active && f32::from(drag.delta).abs() < DRAG_THRESHOLD {
+            return;
+        }
+        drag.active = true;
+        cx.notify();
+    }
+
+    pub(super) fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        self.sidebar_generation = self.sidebar_generation.wrapping_add(1);
+        let order = normalize_sidebar_order(self.config(cx));
+        let target = drag.target();
+        if order.len() == drag.count
+            && target != drag.origin
+            && order.get(drag.origin) == Some(&drag.key)
+            && let Some(over) = order.get(target).cloned()
+        {
+            self.update_config(cx, |config| ops::reorder_sidebar(config, &drag.key, &over));
+        }
+        cx.notify();
     }
 
     pub(super) fn select_sidebar_entry(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -812,5 +926,40 @@ impl Workspace {
                 Some(popup_at(*position, Anchor::TopLeft, menu))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_follows_the_dragged_offset() {
+        assert_eq!(sortable_target(0, 4, 0.), 0);
+        assert_eq!(sortable_target(0, 4, 27.), 0);
+        assert_eq!(sortable_target(0, 4, 29.), 1);
+        assert_eq!(sortable_target(0, 4, 112.), 2);
+        assert_eq!(sortable_target(3, 4, -168.), 0);
+        assert_eq!(sortable_target(1, 4, 10_000.), 3);
+        assert_eq!(sortable_target(0, 0, 50.), 0);
+    }
+
+    #[test]
+    fn offset_is_restricted_to_the_list() {
+        assert_eq!(clamp_drag_offset(1, 3, -500.), -56.);
+        assert_eq!(clamp_drag_offset(1, 3, 500.), 56.);
+        assert_eq!(clamp_drag_offset(0, 1, 30.), 0.);
+    }
+
+    #[test]
+    fn items_between_origin_and_target_make_room() {
+        assert_eq!(sortable_shift(0, 0, 2), 0.);
+        assert_eq!(sortable_shift(1, 0, 2), -56.);
+        assert_eq!(sortable_shift(2, 0, 2), -56.);
+        assert_eq!(sortable_shift(3, 0, 2), 0.);
+        assert_eq!(sortable_shift(0, 3, 1), 0.);
+        assert_eq!(sortable_shift(1, 3, 1), 56.);
+        assert_eq!(sortable_shift(2, 3, 1), 56.);
+        assert_eq!(sortable_shift(3, 3, 1), 0.);
     }
 }
