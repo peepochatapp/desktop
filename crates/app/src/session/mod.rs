@@ -1,0 +1,1385 @@
+mod auth;
+mod credentials;
+mod room;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Task, WeakEntity};
+use indexmap::IndexMap;
+use peepochat_config::is_unread_indicator_enabled_for_channel;
+use peepochat_config::{AppConfig, ConfigStore, TwitchAccount};
+use peepochat_emotes::catalog::EmoteCatalog;
+use peepochat_emotes::providers::{
+    GlobalEmotes, RoomEmotes, ThirdPartyEmoteFetchOptions, ThirdPartyEmoteService,
+};
+use peepochat_irc::client::{Credentials, IrcClient, IrcClientOptions, IrcHandle, SendError};
+use peepochat_irc::recent::{
+    RECENT_MESSAGES_ERROR_TEXT, RECENT_MESSAGES_UNAVAILABLE_TEXT, RecentMessagesError,
+    create_recent_messages_status_message, fetch_recent_messages,
+};
+use peepochat_irc::send::{
+    CHAT_RATE_LIMIT_TOO_FAST_MESSAGE, CHAT_RATE_LIMIT_TOO_MANY_MESSAGE, ChatRateLimitResult,
+    ChatRateLimiter, ChatSenderPrivileges, is_privileged_channel_sender,
+};
+use peepochat_model::{
+    CatalogEmote, ChatEvent, ConnectionRole, TimelineItem, TwitchUser, normalize_login,
+};
+use peepochat_twitch::badges::{
+    BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
+};
+use peepochat_twitch::commands::{
+    ChatCommandContext, ChatCommandResult, CommandFeedbackLevel, execute_chat_command,
+};
+use peepochat_twitch::helix::HelixClient;
+use peepochat_twitch::moderation::permissions::AccountContext;
+use peepochat_twitch::rcw::{
+    ResolvedMemberBadge, build_member_badge_catalog, build_member_badge_index,
+    fetch_member_assignments, fetch_member_badge_definitions,
+};
+
+pub use auth::{AuthState, fetch_login_user};
+pub use credentials::{CredentialStore, StoredCredentials};
+pub use room::{Room, RoomEvent, RoomStatus};
+
+use crate::runtime;
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const EVENT_BATCH_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    ConfigChanged,
+    AuthChanged,
+    Notice { level: NoticeLevel, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Success,
+    Error,
+}
+
+pub struct FollowedChannels {
+    pub rows: Vec<peepochat_twitch::channel::FollowedChannelRow>,
+    pub avatars: HashMap<String, String>,
+}
+
+pub enum SendOutcome {
+    Sent,
+    Feedback { level: NoticeLevel, message: String },
+}
+
+#[derive(Default)]
+struct RoomAssets {
+    third_party: Option<Arc<RoomEmotes>>,
+    channel_badges: Option<BadgeCatalog>,
+    twitch_emotes: Vec<CatalogEmote>,
+    loading_room_id: Option<String>,
+}
+
+pub struct Session {
+    store: Arc<ConfigStore>,
+    pub(crate) credentials: Arc<CredentialStore>,
+    config: AppConfig,
+    save_task: Option<Task<()>>,
+    rooms: IndexMap<String, Entity<Room>>,
+    room_assets: HashMap<String, RoomAssets>,
+    read: IrcHandle,
+    send: Option<IrcHandle>,
+    send_generation: u64,
+    helix: Option<HelixClient>,
+    auth: AuthState,
+    emote_service: ThirdPartyEmoteService,
+    global_emotes: Option<Arc<GlobalEmotes>>,
+    global_badges: BadgeCatalog,
+    user_emotes: Vec<CatalogEmote>,
+    member_badges: Arc<HashMap<String, ResolvedMemberBadge>>,
+    rate_limiter: ChatRateLimiter,
+    read_connected: bool,
+    send_connected: bool,
+    _read_task: Task<()>,
+    _poll_task: Option<Task<()>>,
+    refresh_task: Option<Task<()>>,
+    user_cache: HashMap<String, Arc<TwitchUser>>,
+    visible_rooms: HashSet<String>,
+}
+
+impl EventEmitter<SessionEvent> for Session {}
+
+impl Session {
+    pub fn init(cx: &mut App) -> Entity<Session> {
+        Self::init_in(runtime::config_dir(), cx)
+    }
+
+    pub fn init_in(dir: std::path::PathBuf, cx: &mut App) -> Entity<Session> {
+        let store = Arc::new(ConfigStore::new(dir.clone()));
+        let credentials = Arc::new(CredentialStore::new(dir));
+        let config = store.load();
+        let session = cx.new(|cx| Session::new(store, credentials, config, cx));
+        session.update(cx, |session, cx| session.start(cx));
+        cx.on_app_quit({
+            let session = session.downgrade();
+            move |cx| {
+                let flush = session.update(cx, |session, _| session.prepare_flush());
+                async move {
+                    if let Ok(Some((store, config))) = flush
+                        && let Err(error) = store.save(&config)
+                    {
+                        tracing::error!(%error, "failed to save config on quit");
+                    }
+                }
+            }
+        })
+        .detach();
+        session
+    }
+
+    fn new(
+        store: Arc<ConfigStore>,
+        credentials: Arc<CredentialStore>,
+        config: AppConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (read, events) = {
+            let _guard = runtime::handle().enter();
+            IrcClient::spawn(IrcClientOptions {
+                role: ConnectionRole::Read,
+                credentials: None,
+            })
+        };
+        let read_task = cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            while let Ok(first) = events.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < EVENT_BATCH_LIMIT {
+                    match events.try_recv() {
+                        Ok(event) => batch.push(event),
+                        Err(_) => break,
+                    }
+                }
+                if this
+                    .update(cx, |session, cx| session.handle_read_events(batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            store,
+            credentials,
+            config,
+            save_task: None,
+            rooms: IndexMap::new(),
+            room_assets: HashMap::new(),
+            read,
+            send: None,
+            send_generation: 0,
+            helix: None,
+            auth: AuthState::LoggedOut,
+            emote_service: ThirdPartyEmoteService::with_client(runtime::http()),
+            global_emotes: None,
+            global_badges: BadgeCatalog::default(),
+            user_emotes: Vec::new(),
+            member_badges: Arc::new(HashMap::new()),
+            rate_limiter: ChatRateLimiter::new(),
+            read_connected: false,
+            send_connected: false,
+            _read_task: read_task,
+            _poll_task: None,
+            refresh_task: None,
+            user_cache: HashMap::new(),
+            visible_rooms: HashSet::new(),
+        }
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.sync_rooms(cx);
+        self.load_global_emotes(cx);
+        self.load_member_badges(cx);
+        self.restore_auth(cx);
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn auth(&self) -> &AuthState {
+        &self.auth
+    }
+
+    pub fn account(&self) -> Option<&TwitchAccount> {
+        self.config.twitch.account.as_ref()
+    }
+
+    pub fn self_login(&self) -> Option<&str> {
+        self.account().map(|account| account.login.as_str())
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.send.is_some() && self.send_connected && matches!(self.auth, AuthState::Active)
+    }
+
+    pub fn room(&self, login: &str) -> Option<Entity<Room>> {
+        self.rooms.get(login).cloned()
+    }
+
+    pub fn member_badges(&self) -> Arc<HashMap<String, ResolvedMemberBadge>> {
+        self.member_badges.clone()
+    }
+
+    pub fn update_config(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&AppConfig) -> AppConfig,
+    ) {
+        let next = peepochat_config::normalize_config(update(&self.config));
+        if next == self.config {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.config, next);
+        self.after_config_change(&previous, cx);
+        self.schedule_save(cx);
+        cx.emit(SessionEvent::ConfigChanged);
+        cx.notify();
+    }
+
+    pub fn replace_config(&mut self, config: AppConfig, cx: &mut Context<Self>) {
+        self.update_config(cx, |_| config);
+    }
+
+    pub fn restore_config(&mut self, restored: AppConfig, cx: &mut Context<Self>) {
+        let current_id = self.account().map(|account| account.id.clone());
+        let restored_id = restored
+            .twitch
+            .account
+            .as_ref()
+            .map(|account| account.id.clone());
+        if current_id.is_some() && current_id != restored_id {
+            self.logout(cx);
+        }
+        self.replace_config(restored, cx);
+        if restored_id.is_some() && current_id != restored_id {
+            self.restore_auth(cx);
+        }
+    }
+
+    pub fn delete_all_data(&mut self, cx: &mut Context<Self>) {
+        if self.account().is_some() {
+            self.logout(cx);
+        }
+        self.user_cache.clear();
+        self.replace_config(AppConfig::default(), cx);
+    }
+
+    fn after_config_change(&mut self, previous: &AppConfig, cx: &mut Context<Self>) {
+        let channels_changed = previous
+            .twitch
+            .channels
+            .iter()
+            .map(|channel| &channel.login)
+            .ne(self
+                .config
+                .twitch
+                .channels
+                .iter()
+                .map(|channel| &channel.login));
+        if channels_changed {
+            self.sync_rooms(cx);
+        }
+        if previous.chat.max_live_messages_per_channel
+            != self.config.chat.max_live_messages_per_channel
+        {
+            let limit = self.config.chat.max_live_messages_per_channel as usize;
+            for room in self.rooms.values() {
+                room.update(cx, |room, cx| {
+                    room.timeline.set_limit(limit);
+                    cx.notify();
+                });
+            }
+        }
+        if previous.chat.emotes != self.config.chat.emotes {
+            self.emote_service.clear_all_cache();
+            self.global_emotes = None;
+            self.load_global_emotes(cx);
+            let logins: Vec<String> = self.rooms.keys().cloned().collect();
+            for login in logins {
+                if let Some(assets) = self.room_assets.get_mut(&login) {
+                    assets.third_party = None;
+                    assets.loading_room_id = None;
+                }
+                self.load_room_assets(&login, cx);
+            }
+        }
+        if previous.chat.badges != self.config.chat.badges {
+            let logins: Vec<String> = self.rooms.keys().cloned().collect();
+            for login in logins {
+                self.rebuild_room_badges(&login, cx);
+            }
+        }
+        if previous.twitch.account.as_ref().map(|account| &account.id)
+            != self
+                .config
+                .twitch
+                .account
+                .as_ref()
+                .map(|account| &account.id)
+        {
+            cx.emit(SessionEvent::AuthChanged);
+        }
+    }
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save_task = Some(cx.spawn(
+            async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(SAVE_DEBOUNCE).await;
+                let Ok(Some((store, config))) =
+                    this.update(cx, |session, _| session.prepare_flush())
+                else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { store.save(&config) })
+                    .await;
+                if let Err(error) = result {
+                    tracing::error!(%error, "failed to save config");
+                }
+            },
+        ));
+    }
+
+    fn prepare_flush(&mut self) -> Option<(Arc<ConfigStore>, AppConfig)> {
+        drop(self.save_task.take()?);
+        Some((self.store.clone(), self.config.clone()))
+    }
+
+    pub fn notice(&self, level: NoticeLevel, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.emit_notice(level, message, cx);
+    }
+
+    fn emit_notice(&self, level: NoticeLevel, message: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(SessionEvent::Notice {
+            level,
+            message: message.into(),
+        });
+    }
+
+    fn sync_rooms(&mut self, cx: &mut Context<Self>) {
+        let desired: Vec<String> = self
+            .config
+            .twitch
+            .channels
+            .iter()
+            .map(|channel| channel.login.clone())
+            .collect();
+        let desired_set: HashSet<&String> = desired.iter().collect();
+        self.rooms.retain(|login, _| desired_set.contains(login));
+        self.room_assets
+            .retain(|login, _| desired_set.contains(login));
+        let limit = self.config.chat.max_live_messages_per_channel as usize;
+        let mut added = Vec::new();
+        for login in &desired {
+            if !self.rooms.contains_key(login) {
+                let room = cx.new(|_| Room::new(login.clone(), limit));
+                let room_login = login.clone();
+                cx.subscribe(&room, move |session, room, event: &RoomEvent, cx| {
+                    session.handle_room_event(&room_login, &room, event, cx);
+                })
+                .detach();
+                self.rooms.insert(login.clone(), room);
+                self.room_assets
+                    .insert(login.clone(), RoomAssets::default());
+                added.push(login.clone());
+            }
+        }
+        self.rooms
+            .sort_by_cached_key(|login, _| desired.iter().position(|entry| entry == login));
+        self.read.set_channels(desired.clone());
+        if let Some(send) = &self.send
+            && !added.is_empty()
+        {
+            send.probe_send_status(added.clone());
+        }
+        for login in added {
+            self.request_recent_messages(&login, cx);
+        }
+    }
+
+    fn handle_room_event(
+        &mut self,
+        login: &str,
+        room: &Entity<Room>,
+        event: &RoomEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RoomEvent::RoomIdResolved => self.load_room_assets(login, cx),
+            RoomEvent::MessageReceived { mentions_self } => {
+                if self.visible_rooms.contains(login) {
+                    return;
+                }
+                let unread = is_unread_indicator_enabled_for_channel(&self.config, login);
+                let mention = *mentions_self;
+                room.update(cx, |room, cx| room.mark_unread(unread, mention, cx));
+            }
+        }
+    }
+
+    pub(crate) fn handle_read_events(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
+        let self_login = self.self_login().map(str::to_owned);
+        for event in events {
+            match event {
+                ChatEvent::Connected => {
+                    self.read_connected = true;
+                    cx.notify();
+                }
+                ChatEvent::ConnectionLost { .. } | ChatEvent::Disconnected { .. } => {
+                    self.read_connected = false;
+                    for room in self.rooms.values() {
+                        room.update(cx, |room, cx| room.handle_disconnect(cx));
+                    }
+                    cx.notify();
+                }
+                ChatEvent::ChannelJoined { channel } => {
+                    let login = normalize_login(&channel);
+                    if let Some(room) = self.rooms.get(&login).cloned() {
+                        let anchor = room.update(cx, |room, cx| {
+                            room.set_status(RoomStatus::Joined, cx);
+                            room.disconnect_anchor.take()
+                        });
+                        if anchor.is_some() {
+                            self.merge_reconnect_gap(&login, anchor, cx);
+                        }
+                    }
+                }
+                ChatEvent::ChannelJoinFailed { channel } => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&channel)) {
+                        room.update(cx, |room, cx| room.set_status(RoomStatus::Failed, cx));
+                    }
+                }
+                ChatEvent::ChannelParted { channel } => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&channel)) {
+                        room.update(cx, |room, cx| room.set_status(RoomStatus::Connecting, cx));
+                    }
+                }
+                ChatEvent::RoomState(update) => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&update.channel)) {
+                        room.update(cx, |room, cx| room.apply_room_state(&update, cx));
+                    }
+                }
+                ChatEvent::Message(message) => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&message.channel)) {
+                        let self_login = self_login.as_deref();
+                        room.update(cx, |room, cx| room.push_message(*message, self_login, cx));
+                    }
+                }
+                ChatEvent::ClearMessage(event) => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&event.channel)) {
+                        let config = &self.config;
+                        room.update(cx, |room, cx| room.apply_clear_message(&event, config, cx));
+                    }
+                }
+                ChatEvent::ClearChat(event) => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&event.channel)) {
+                        let config = &self.config;
+                        room.update(cx, |room, cx| room.apply_clear_chat(&event, config, cx));
+                    }
+                }
+                ChatEvent::System(message) => {
+                    let target = message.channel.as_deref().map(normalize_login);
+                    if let Some(room) = target.and_then(|login| self.rooms.get(&login)) {
+                        room.update(cx, |room, cx| room.push_system(*message, cx));
+                    }
+                }
+                ChatEvent::SelfState(_) | ChatEvent::AuthFailure | ChatEvent::Error { .. } => {}
+            }
+        }
+    }
+
+    fn handle_send_events(
+        &mut self,
+        generation: u64,
+        events: Vec<ChatEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.send_generation {
+            return;
+        }
+        for event in events {
+            match event {
+                ChatEvent::Connected => {
+                    self.send_connected = true;
+                    let channels: Vec<String> = self.rooms.keys().cloned().collect();
+                    if let Some(send) = &self.send {
+                        send.probe_send_status(channels);
+                    }
+                    cx.notify();
+                }
+                ChatEvent::ConnectionLost { .. } | ChatEvent::Disconnected { .. } => {
+                    self.send_connected = false;
+                    cx.notify();
+                }
+                ChatEvent::SelfState(state) => {
+                    if let Some(room) = self.rooms.get(&normalize_login(&state.channel)) {
+                        room.update(cx, |room, cx| room.apply_self_state(state, cx));
+                    }
+                }
+                ChatEvent::System(message) => {
+                    let target = message.channel.as_deref().map(normalize_login);
+                    if let Some(room) = target.and_then(|login| self.rooms.get(&login)) {
+                        room.update(cx, |room, cx| room.push_system(*message, cx));
+                    }
+                }
+                ChatEvent::AuthFailure => {
+                    self.send_connected = false;
+                    self.refresh_access_token(cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn start_send_connection(&mut self, cx: &mut Context<Self>) {
+        self.stop_send_connection();
+        let Some(account) = self.account() else {
+            return;
+        };
+        let credentials = Credentials {
+            login: account.login.clone(),
+            access_token: account.access_token.clone(),
+        };
+        let (send, events) = {
+            let _guard = runtime::handle().enter();
+            IrcClient::spawn(IrcClientOptions {
+                role: ConnectionRole::Send,
+                credentials: Some(credentials),
+            })
+        };
+        self.send_generation = self.send_generation.wrapping_add(1);
+        let generation = self.send_generation;
+        self.send = Some(send);
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            while let Ok(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                if this
+                    .update(cx, |session, cx| {
+                        session.handle_send_events(generation, batch, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn stop_send_connection(&mut self) {
+        if let Some(send) = self.send.take() {
+            send.shutdown();
+        }
+        self.send_connected = false;
+        self.send_generation = self.send_generation.wrapping_add(1);
+    }
+
+    fn update_send_credentials(&self) {
+        if let (Some(send), Some(account)) = (&self.send, self.account()) {
+            send.set_credentials(Some(Credentials {
+                login: account.login.clone(),
+                access_token: account.access_token.clone(),
+            }));
+        }
+    }
+
+    fn third_party_options(&self) -> ThirdPartyEmoteFetchOptions {
+        let emotes = &self.config.chat.emotes;
+        ThirdPartyEmoteFetchOptions {
+            bttv_enabled: emotes.bttv_enabled,
+            ffz_enabled: emotes.ffz_enabled,
+            seventv_enabled: emotes.seventv_enabled,
+            show_unlisted_emotes: emotes.show_unlisted_emotes,
+        }
+    }
+
+    fn load_global_emotes(&mut self, cx: &mut Context<Self>) {
+        let service = self.emote_service.clone();
+        let options = self.third_party_options();
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let Ok(global) =
+                runtime::spawn(async move { service.load_global(&options).await }).await
+            else {
+                return;
+            };
+            let _ = this.update(cx, |session, cx| {
+                session.global_emotes = Some(Arc::new(global));
+                let logins: Vec<String> = session.rooms.keys().cloned().collect();
+                for login in logins {
+                    session.rebuild_room_catalog(&login, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_member_badges(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let http = runtime::http();
+            let result = runtime::spawn(async move {
+                let definitions = fetch_member_badge_definitions(&http).await?;
+                let assignments = fetch_member_assignments(&http).await?;
+                let catalog = build_member_badge_catalog(&definitions);
+                Ok::<_, peepochat_twitch::rcw::RcwError>(build_member_badge_index(
+                    &assignments,
+                    &catalog,
+                ))
+            })
+            .await;
+            match result {
+                Ok(Ok(index)) => {
+                    let _ = this.update(cx, |session, cx| {
+                        session.member_badges = Arc::new(index);
+                        for room in session.rooms.values() {
+                            room.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
+                Ok(Err(error)) => tracing::warn!(%error, "failed to load member badges"),
+                Err(error) => tracing::warn!(%error, "member badge task failed"),
+            }
+        })
+        .detach();
+    }
+
+    fn request_recent_messages(&mut self, login: &str, cx: &mut Context<Self>) {
+        if !self.config.chat.recent_messages_enabled {
+            return;
+        }
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let already = room.update(cx, |room, _| {
+            std::mem::replace(&mut room.recent_requested, true)
+        });
+        if already {
+            return;
+        }
+        let login = login.to_owned();
+        let limit = self.config.chat.max_live_messages_per_channel as usize;
+        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let http = runtime::http();
+            let fetch_login = login.clone();
+            let result =
+                runtime::spawn(
+                    async move { fetch_recent_messages(&http, &fetch_login, limit).await },
+                )
+                .await;
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(%error, "recent messages task failed");
+                    return;
+                }
+            };
+            room.update(cx, |room, cx| {
+                match outcome {
+                    Ok(items) => {
+                        room.note_historical_chatters(&items);
+                        room.timeline.prepend_historical(items);
+                    }
+                    Err(RecentMessagesError::Unavailable) => {
+                        room.timeline.push_live(TimelineItem::system(
+                            create_recent_messages_status_message(
+                                &login,
+                                RECENT_MESSAGES_UNAVAILABLE_TEXT,
+                                Utc::now(),
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, channel = %login, "failed to load recent messages");
+                        room.timeline.push_live(TimelineItem::system(
+                            create_recent_messages_status_message(
+                                &login,
+                                RECENT_MESSAGES_ERROR_TEXT,
+                                Utc::now(),
+                            ),
+                            false,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn merge_reconnect_gap(
+        &mut self,
+        login: &str,
+        anchor: Option<peepochat_irc::timeline::DisconnectTimelineAnchor>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(anchor), Some(room)) = (anchor, self.rooms.get(login).cloned()) else {
+            return;
+        };
+        if !self.config.chat.recent_messages_enabled {
+            return;
+        }
+        let login = login.to_owned();
+        let limit = self.config.chat.max_live_messages_per_channel as usize;
+        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let http = runtime::http();
+            let fetch_login = login.clone();
+            let fetched =
+                runtime::spawn(
+                    async move { fetch_recent_messages(&http, &fetch_login, limit).await },
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            room.update(cx, |room, cx| {
+                let result = room.timeline.merge_reconnect_gap(
+                    fetched,
+                    &anchor,
+                    None::<fn() -> TimelineItem>,
+                );
+                if !result.inserted_items.is_empty() || result.missing_messages_possible {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_room_assets(&mut self, login: &str, cx: &mut Context<Self>) {
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let Some(room_id) = room.read(cx).room_id.clone() else {
+            return;
+        };
+        let assets = self.room_assets.entry(login.to_owned()).or_default();
+        if assets.loading_room_id.as_deref() == Some(room_id.as_str()) {
+            return;
+        }
+        assets.loading_room_id = Some(room_id.clone());
+
+        let service = self.emote_service.clone();
+        let options = self.third_party_options();
+        let helix = self.helix.clone();
+        let user_id = self.account().map(|account| account.id.clone());
+        let login = login.to_owned();
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let room_login = login.clone();
+            let fetch_room_id = room_id.clone();
+            let third_party = runtime::spawn(async move {
+                service
+                    .load_room_with_login(&fetch_room_id, Some(&room_login), &options)
+                    .await
+            });
+            let helix_assets = helix.map(|helix| {
+                let room_id = room_id.clone();
+                runtime::spawn(async move {
+                    let badges = fetch_channel_badge_catalog(&helix, &room_id).await;
+                    let emotes = match user_id {
+                        Some(user_id) => helix.get_user_catalog_emotes(&user_id, Some(&room_id)).await,
+                        None => Ok(Vec::new()),
+                    };
+                    (badges, emotes)
+                })
+            });
+            if let Ok(room_emotes) = third_party.await {
+                let _ = this.update(cx, |session, cx| {
+                    if let Some(assets) = session.room_assets.get_mut(&login) {
+                        assets.third_party = Some(Arc::new(room_emotes));
+                    }
+                    session.rebuild_room_catalog(&login, cx);
+                });
+            }
+            if let Some(task) = helix_assets
+                && let Ok((badges, emotes)) = task.await
+            {
+                let _ = this.update(cx, |session, cx| {
+                    if let Some(assets) = session.room_assets.get_mut(&login) {
+                        match badges {
+                            Ok(badges) => assets.channel_badges = Some(badges),
+                            Err(error) => tracing::warn!(%error, channel = %login, "failed to load channel badges"),
+                        }
+                        match emotes {
+                            Ok(emotes) => assets.twitch_emotes = emotes,
+                            Err(error) => tracing::warn!(%error, channel = %login, "failed to load twitch emotes"),
+                        }
+                    }
+                    session.rebuild_room_badges(&login, cx);
+                    session.rebuild_room_catalog(&login, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn rebuild_room_catalog(&mut self, login: &str, cx: &mut Context<Self>) {
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let assets = self.room_assets.get(login);
+        let empty_global = GlobalEmotes::default();
+        let empty_room = RoomEmotes::default();
+        let global = self.global_emotes.as_deref().unwrap_or(&empty_global);
+        let room_emotes = assets
+            .and_then(|assets| assets.third_party.as_deref())
+            .unwrap_or(&empty_room);
+        let mut twitch_emotes: Vec<CatalogEmote> = self.user_emotes.clone();
+        if let Some(assets) = assets {
+            let known: HashSet<String> =
+                twitch_emotes.iter().map(|emote| emote.id.clone()).collect();
+            twitch_emotes.extend(
+                assets
+                    .twitch_emotes
+                    .iter()
+                    .filter(|emote| !known.contains(&emote.id))
+                    .cloned(),
+            );
+        }
+        let catalog = EmoteCatalog::build(
+            global,
+            room_emotes,
+            &twitch_emotes,
+            &self.third_party_options(),
+        );
+        room.update(cx, |room, cx| {
+            if *room.catalog != catalog {
+                room.catalog = Arc::new(catalog);
+                cx.notify();
+            }
+        });
+    }
+
+    fn rebuild_room_badges(&mut self, login: &str, cx: &mut Context<Self>) {
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let mut catalog = if self.config.chat.badges.twitch_enabled {
+            self.global_badges.clone()
+        } else {
+            BadgeCatalog::default()
+        };
+        if self.config.chat.badges.twitch_enabled
+            && let Some(channel) = self
+                .room_assets
+                .get(login)
+                .and_then(|assets| assets.channel_badges.as_ref())
+        {
+            catalog.extend(
+                channel
+                    .iter()
+                    .map(|(key, badge)| (key.clone(), badge.clone())),
+            );
+        }
+        room.update(cx, |room, cx| {
+            room.badges = Arc::new(catalog);
+            cx.notify();
+        });
+    }
+
+    fn on_authenticated(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account().cloned() else {
+            return;
+        };
+        let helix = HelixClient::new(
+            runtime::http(),
+            account.client_id.clone(),
+            Some(account.access_token.clone()),
+        );
+        self.helix = Some(helix.clone());
+        self.auth = AuthState::Active;
+        self.start_send_connection(cx);
+        self.schedule_token_refresh(cx);
+        self.start_polling(cx);
+        cx.emit(SessionEvent::AuthChanged);
+        cx.notify();
+
+        let user_id = account.id.clone();
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let fetch = helix.clone();
+            let result = runtime::spawn(async move {
+                let badges = fetch_global_badge_catalog(&fetch).await;
+                let emotes = fetch.get_user_catalog_emotes(&user_id, None).await;
+                (badges, emotes)
+            })
+            .await;
+            let Ok((badges, emotes)) = result else {
+                return;
+            };
+            let _ = this.update(cx, |session, cx| {
+                match badges {
+                    Ok(badges) => session.global_badges = badges,
+                    Err(error) => tracing::warn!(%error, "failed to load global badges"),
+                }
+                match emotes {
+                    Ok(emotes) => session.user_emotes = emotes,
+                    Err(error) => tracing::warn!(%error, "failed to load user emotes"),
+                }
+                let logins: Vec<String> = session.rooms.keys().cloned().collect();
+                for login in logins {
+                    if let Some(assets) = session.room_assets.get_mut(&login) {
+                        assets.loading_room_id = None;
+                    }
+                    session.rebuild_room_badges(&login, cx);
+                    session.load_room_assets(&login, cx);
+                    session.rebuild_room_catalog(&login, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        self._poll_task = Some(cx.spawn(
+            async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+                loop {
+                    let request = this.update(cx, |session, _| {
+                        let helix = session.helix.clone()?;
+                        let logins: Vec<String> = session.rooms.keys().cloned().collect();
+                        Some((helix, logins))
+                    });
+                    let Ok(request) = request else {
+                        break;
+                    };
+                    if let Some((helix, logins)) = request
+                        && !logins.is_empty()
+                    {
+                        let result =
+                            runtime::spawn(async move { poll_channels(&helix, &logins).await })
+                                .await;
+                        if let Ok(poll) = result {
+                            let _ = this.update(cx, |session, cx| session.apply_poll(poll, cx));
+                        }
+                    }
+                    cx.background_executor().timer(LIVE_POLL_INTERVAL).await;
+                }
+            },
+        ));
+    }
+
+    fn apply_poll(&mut self, poll: ChannelPoll, cx: &mut Context<Self>) {
+        if let Some(streams) = poll.streams {
+            for (login, room) in &self.rooms {
+                let stream = streams
+                    .iter()
+                    .find(|stream| stream.user_login.eq_ignore_ascii_case(login))
+                    .cloned();
+                room.update(cx, |room, cx| {
+                    if room.stream != stream {
+                        room.stream = stream;
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        if let Some(users) = poll.users {
+            self.update_config(cx, |config| {
+                let mut next = config.clone();
+                for channel in &mut next.twitch.channels {
+                    if let Some(user) = users
+                        .iter()
+                        .find(|user| user.login.eq_ignore_ascii_case(&channel.login))
+                    {
+                        if !user.display_name.is_empty() {
+                            channel.display_name = Some(user.display_name.clone());
+                        }
+                        if !user.profile_image_url.is_empty() {
+                            channel.profile_image_url = Some(user.profile_image_url.clone());
+                        }
+                    }
+                }
+                next
+            });
+        }
+    }
+
+    pub fn send_message(
+        &mut self,
+        login: &str,
+        text: &str,
+        reply_parent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<SendOutcome> {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return Task::ready(SendOutcome::Feedback {
+                level: NoticeLevel::Error,
+                message: "Message is empty.".into(),
+            });
+        }
+        if text.starts_with('/') && !text.starts_with("//") {
+            return self.run_command(login, text, cx);
+        }
+        let text = peepochat_config::nicknames::apply_nickname_mentions(
+            &text,
+            &peepochat_config::nicknames::create_nickname_mention_map(
+                &self.config.nicknames.entries,
+            ),
+        );
+        Task::ready(self.send_privmsg(login, &text, reply_parent_id, false, cx))
+    }
+
+    fn send_privmsg(
+        &mut self,
+        login: &str,
+        text: &str,
+        reply: Option<String>,
+        action: bool,
+        cx: &App,
+    ) -> SendOutcome {
+        let Some(send) = self.send.as_ref().filter(|_| self.send_connected) else {
+            return SendOutcome::Feedback {
+                level: NoticeLevel::Error,
+                message: "Not connected to chat.".into(),
+            };
+        };
+        let self_state = self.rooms.get(login).and_then(|room| {
+            room.read(cx)
+                .self_state
+                .as_ref()
+                .map(ChatSenderPrivileges::from)
+        });
+        let privileged = is_privileged_channel_sender(login, self.self_login(), self_state);
+        let now = Utc::now();
+        let message = match self.rate_limiter.check(login, privileged, now) {
+            ChatRateLimitResult::Ok => None,
+            ChatRateLimitResult::TooFast => Some(CHAT_RATE_LIMIT_TOO_FAST_MESSAGE),
+            ChatRateLimitResult::TooMany => Some(CHAT_RATE_LIMIT_TOO_MANY_MESSAGE),
+        };
+        if let Some(message) = message {
+            return SendOutcome::Feedback {
+                level: NoticeLevel::Error,
+                message: message.into(),
+            };
+        }
+        let result = if action {
+            send.send_action(login.to_owned(), text.to_owned(), reply)
+        } else {
+            send.send_privmsg(login.to_owned(), text.to_owned(), reply)
+        };
+        match result {
+            Ok(()) => {
+                self.rate_limiter.record(login, now);
+                SendOutcome::Sent
+            }
+            Err(SendError::EmptyMessage) => SendOutcome::Feedback {
+                level: NoticeLevel::Error,
+                message: "Message is empty.".into(),
+            },
+            Err(_) => SendOutcome::Feedback {
+                level: NoticeLevel::Error,
+                message: "Not connected to chat.".into(),
+            },
+        }
+    }
+
+    fn run_command(
+        &mut self,
+        login: &str,
+        input: String,
+        cx: &mut Context<Self>,
+    ) -> Task<SendOutcome> {
+        let account = self.account().map(|account| AccountContext {
+            id: account.id.clone(),
+            login: account.login.clone(),
+            scopes: account.scopes.clone(),
+        });
+        let room = self.rooms.get(login).map(|room| room.read(cx));
+        let broadcaster_id = room.and_then(|room| room.room_id.clone());
+        let self_state = room.and_then(|room| room.self_state.clone());
+        let helix = self.helix.clone();
+        let login = login.to_owned();
+        let raw_input = input.clone();
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let Some(helix) = helix else {
+                return SendOutcome::Feedback {
+                    level: NoticeLevel::Error,
+                    message: "Sign in with Twitch to use chat commands.".into(),
+                };
+            };
+            let command_login = login.clone();
+            let result = runtime::spawn(async move {
+                let context = ChatCommandContext {
+                    account: account.as_ref(),
+                    channel_login: &command_login,
+                    broadcaster_id: broadcaster_id.as_deref(),
+                    self_state: self_state.as_ref(),
+                };
+                execute_chat_command(&input, &context, &helix, &runtime::http()).await
+            })
+            .await;
+            let Ok(result) = result else {
+                return SendOutcome::Feedback {
+                    level: NoticeLevel::Error,
+                    message: "Command failed.".into(),
+                };
+            };
+            match result {
+                ChatCommandResult::NotHandled => this
+                    .update(cx, |session, cx| {
+                        session.send_privmsg(&login, &raw_input, None, false, cx)
+                    })
+                    .unwrap_or(SendOutcome::Sent),
+                ChatCommandResult::Feedback { level, message } => SendOutcome::Feedback {
+                    level: match level {
+                        CommandFeedbackLevel::Info => NoticeLevel::Success,
+                        CommandFeedbackLevel::Error => NoticeLevel::Error,
+                    },
+                    message,
+                },
+                ChatCommandResult::Me { text } => this
+                    .update(cx, |session, cx| {
+                        session.send_privmsg(&login, &text, None, true, cx)
+                    })
+                    .unwrap_or(SendOutcome::Sent),
+                ChatCommandResult::OpenUserCard { .. } => SendOutcome::Sent,
+                ChatCommandResult::BlockedUserChanged { message, .. } => SendOutcome::Feedback {
+                    level: NoticeLevel::Success,
+                    message,
+                },
+            }
+        })
+    }
+
+    pub fn delete_message(&mut self, login: &str, message_id: &str, cx: &mut Context<Self>) {
+        let (Some(helix), Some(account)) = (self.helix.clone(), self.account().cloned()) else {
+            return;
+        };
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let Some(room_id) = room.read(cx).room_id.clone() else {
+            return;
+        };
+        let message_id = message_id.to_owned();
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let id = message_id.clone();
+            let result = runtime::spawn(async move {
+                helix.delete_chat_message(&room_id, &account.id, &id).await
+            })
+            .await;
+            let _ = this.update(cx, |session, cx| match result {
+                Ok(Ok(())) => {
+                    let config = session.config.clone();
+                    room.update(cx, |room, cx| room.mark_deleted(&message_id, &config, cx));
+                    session.emit_notice(NoticeLevel::Success, "Message deleted.", cx);
+                }
+                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
+                Err(_) => session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn ban_user(
+        &mut self,
+        login: &str,
+        user_id: &str,
+        display_name: &str,
+        duration_seconds: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(helix), Some(account)) = (self.helix.clone(), self.account().cloned()) else {
+            return;
+        };
+        let Some(room_id) = self
+            .rooms
+            .get(login)
+            .and_then(|room| room.read(cx).room_id.clone())
+        else {
+            return;
+        };
+        let user_id = user_id.to_owned();
+        let success = match duration_seconds {
+            Some(_) => format!("Timed out {display_name}."),
+            None => format!("Banned {display_name}."),
+        };
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let result = runtime::spawn(async move {
+                helix
+                    .ban_user(&room_id, &account.id, &user_id, duration_seconds, None)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |session, cx| match result {
+                Ok(Ok(())) => session.emit_notice(NoticeLevel::Success, success, cx),
+                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
+                Err(_) => session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn fetch_user(
+        &mut self,
+        login: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Arc<TwitchUser>>> {
+        let login = normalize_login(login);
+        if let Some(user) = self.user_cache.get(&login) {
+            return Task::ready(Some(user.clone()));
+        }
+        let Some(helix) = self.helix.clone() else {
+            return Task::ready(None);
+        };
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let lookup = login.clone();
+            let result =
+                runtime::spawn(async move { helix.get_users_by_login(&[lookup.as_str()]).await })
+                    .await;
+            let user = match result {
+                Ok(Ok(users)) => users.into_iter().next().map(Arc::new)?,
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, %login, "failed to fetch user");
+                    return None;
+                }
+                Err(_) => return None,
+            };
+            let _ = this.update(cx, |session, _| {
+                session.user_cache.insert(login, user.clone());
+            });
+            Some(user)
+        })
+    }
+
+    pub fn add_channel(&mut self, login: &str, cx: &mut Context<Self>) -> Task<()> {
+        let login = normalize_login(login);
+        if login.is_empty() {
+            return Task::ready(());
+        }
+        let lookup = self.fetch_user(&login, cx);
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let user = lookup.await;
+            let _ = this.update(cx, |session, cx| {
+                let profile = match user {
+                    Some(user) => peepochat_config::create_twitch_channel(
+                        &user.login,
+                        Some(user.display_name.clone()).filter(|name| !name.is_empty()),
+                        Some(user.profile_image_url.clone()).filter(|url| !url.is_empty()),
+                    ),
+                    None => peepochat_config::create_twitch_channel(&login, None, None),
+                };
+                session.update_config(cx, |config| {
+                    peepochat_config::ops::add_channel(config, profile)
+                });
+            });
+        })
+    }
+
+    pub fn load_follows(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<FollowedChannels, String>> {
+        let (Some(helix), Some(account)) = (self.helix.clone(), self.account().cloned()) else {
+            return Task::ready(Err("Sign in to search channels you follow.".into()));
+        };
+        if !account
+            .scopes
+            .iter()
+            .any(|scope| scope == "user:read:follows")
+        {
+            return Task::ready(Err("Sign in again to search channels you follow.".into()));
+        }
+        cx.spawn(async move |_: WeakEntity<Session>, _: &mut AsyncApp| {
+            let result = runtime::spawn(async move {
+                let channels = helix.get_followed_channels(&account.id, None).await?;
+                let streams = helix
+                    .get_followed_live_streams(&account.id, None)
+                    .await
+                    .unwrap_or_default();
+                let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
+                let mut avatars = HashMap::new();
+                for chunk in ids.chunks(100) {
+                    let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                    if let Ok(users) = helix.get_users_by_id(&refs).await {
+                        for user in users {
+                            avatars.insert(user.login.to_lowercase(), user.profile_image_url);
+                        }
+                    }
+                }
+                Ok::<_, peepochat_twitch::helix::HelixError>(FollowedChannels {
+                    rows: peepochat_twitch::channel::build_followed_channel_rows(
+                        &channels, &streams,
+                    ),
+                    avatars,
+                })
+            })
+            .await;
+            match result {
+                Ok(Ok(follows)) => Ok(follows),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("Could not load followed channels.".into()),
+            }
+        })
+    }
+
+    pub fn set_visible_rooms(&mut self, logins: HashSet<String>, cx: &mut Context<Self>) {
+        if logins == self.visible_rooms {
+            return;
+        }
+        for login in &logins {
+            if let Some(room) = self.rooms.get(login) {
+                room.update(cx, |room, cx| room.clear_unread(cx));
+            }
+        }
+        self.visible_rooms = logins;
+    }
+
+    pub fn reload_room_emotes(&mut self, login: &str, cx: &mut Context<Self>) {
+        self.emote_service.clear_all_cache();
+        if let Some(assets) = self.room_assets.get_mut(login) {
+            assets.loading_room_id = None;
+        }
+        self.load_room_assets(login, cx);
+    }
+}
+
+pub struct ChannelPoll {
+    streams: Option<Vec<peepochat_model::LiveStream>>,
+    users: Option<Vec<peepochat_model::TwitchUser>>,
+}
+
+async fn poll_channels(helix: &HelixClient, logins: &[String]) -> ChannelPoll {
+    let mut streams = Some(Vec::new());
+    let mut users = Some(Vec::new());
+    for chunk in logins.chunks(100) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        match helix.get_live_streams_by_login(&refs).await {
+            Ok(found) => {
+                if let Some(streams) = streams.as_mut() {
+                    streams.extend(found);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to poll live streams");
+                streams = None;
+            }
+        }
+        match helix.get_users_by_login(&refs).await {
+            Ok(found) => {
+                if let Some(users) = users.as_mut() {
+                    users.extend(found);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to refresh channel profiles");
+                users = None;
+            }
+        }
+    }
+    ChannelPoll { streams, users }
+}

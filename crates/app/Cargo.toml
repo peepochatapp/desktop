@@ -1,0 +1,42 @@
+[package]
+name = "peepochat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "peepochat"
+path = "src/main.rs"
+
+[dependencies]
+peepochat-model.workspace = true
+peepochat-config.workspace = true
+peepochat-irc.workspace = true
+peepochat-twitch.workspace = true
+peepochat-emotes.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+indexmap.workspace = true
+open.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+pretty_assertions.workspace = true
+tempfile.workspace = true

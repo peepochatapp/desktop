@@ -1,0 +1,683 @@
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
+    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ShapedLine,
+    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, font,
+    point, px, size,
+};
+
+pub type FlowClickHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
+pub struct TextSpan {
+    pub text: SharedString,
+    pub color: Hsla,
+    pub hover_color: Option<Hsla>,
+    pub weight: FontWeight,
+    pub italic: bool,
+    pub underline: bool,
+    pub hover_underline: bool,
+    pub strikethrough: bool,
+    pub background: Option<Hsla>,
+    pub font_size: Option<Pixels>,
+    pub nowrap: bool,
+    pub on_click: Option<FlowClickHandler>,
+}
+
+impl TextSpan {
+    pub fn new(text: impl Into<SharedString>, color: Hsla) -> Self {
+        Self {
+            text: text.into(),
+            color,
+            hover_color: None,
+            weight: FontWeight::NORMAL,
+            italic: false,
+            underline: false,
+            hover_underline: false,
+            strikethrough: false,
+            background: None,
+            font_size: None,
+            nowrap: false,
+            on_click: None,
+        }
+    }
+
+    pub fn weight(mut self, weight: FontWeight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub fn italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
+        self
+    }
+
+    pub fn underline(mut self, underline: bool) -> Self {
+        self.underline = underline;
+        self
+    }
+
+    pub fn hover_underline(mut self) -> Self {
+        self.hover_underline = true;
+        self
+    }
+
+    pub fn hover_color(mut self, color: Hsla) -> Self {
+        self.hover_color = Some(color);
+        self
+    }
+
+    pub fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = strikethrough;
+        self
+    }
+
+    pub fn background(mut self, background: Option<Hsla>) -> Self {
+        self.background = background;
+        self
+    }
+
+    pub fn font_size(mut self, font_size: Pixels) -> Self {
+        self.font_size = Some(font_size);
+        self
+    }
+
+    pub fn nowrap(mut self) -> Self {
+        self.nowrap = true;
+        self
+    }
+
+    pub fn on_click(mut self, handler: FlowClickHandler) -> Self {
+        self.on_click = Some(handler);
+        self
+    }
+}
+
+pub struct Atom {
+    pub width: Pixels,
+    pub height: Pixels,
+    pub margin_left: Pixels,
+    pub margin_right: Pixels,
+    pub margin_y: Pixels,
+    pub element: AnyElement,
+}
+
+impl Atom {
+    pub fn new(width: Pixels, height: Pixels, element: impl IntoElement) -> Self {
+        Self {
+            width,
+            height,
+            margin_left: Pixels::ZERO,
+            margin_right: Pixels::ZERO,
+            margin_y: Pixels::ZERO,
+            element: element.into_any_element(),
+        }
+    }
+
+    pub fn margin_x(mut self, left: Pixels, right: Pixels) -> Self {
+        self.margin_left = left;
+        self.margin_right = right;
+        self
+    }
+
+    pub fn margin_y(mut self, margin: Pixels) -> Self {
+        self.margin_y = margin;
+        self
+    }
+
+    fn outer_width(&self) -> Pixels {
+        self.margin_left + self.width + self.margin_right
+    }
+
+    fn outer_height(&self) -> Pixels {
+        (self.height + self.margin_y * 2.0).max(Pixels::ZERO)
+    }
+}
+
+pub enum FlowItem {
+    Text(TextSpan),
+    Atom(Atom),
+}
+
+impl From<TextSpan> for FlowItem {
+    fn from(span: TextSpan) -> Self {
+        FlowItem::Text(span)
+    }
+}
+
+impl From<Atom> for FlowItem {
+    fn from(atom: Atom) -> Self {
+        FlowItem::Atom(atom)
+    }
+}
+
+#[derive(Clone)]
+struct TextMeasure {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    font_size: Pixels,
+    nowrap: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AtomMeasure {
+    outer_width: Pixels,
+    outer_height: Pixels,
+}
+
+#[derive(Clone)]
+enum MeasureItem {
+    Text(TextMeasure),
+    Atom(AtomMeasure),
+}
+
+#[derive(Clone, Debug)]
+enum FragmentKind {
+    Text { item: usize, range: Range<usize> },
+    Atom { item: usize },
+}
+
+#[derive(Clone, Debug)]
+struct Fragment {
+    kind: FragmentKind,
+    x: Pixels,
+    width: Pixels,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Line {
+    fragments: Vec<Fragment>,
+    top: Pixels,
+    height: Pixels,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FlowLayout {
+    width: Pixels,
+    lines: Vec<Line>,
+    height: Pixels,
+}
+
+pub struct FlowShared {
+    items: Vec<MeasureItem>,
+    line_height: Pixels,
+    layout: Option<FlowLayout>,
+}
+
+pub struct InlineFlow {
+    id: ElementId,
+    items: Vec<FlowItem>,
+    font_family: SharedString,
+    font_size: Pixels,
+    line_height: Pixels,
+}
+
+pub fn inline_flow(
+    id: impl Into<ElementId>,
+    font_family: impl Into<SharedString>,
+    font_size: Pixels,
+    line_height: Pixels,
+) -> InlineFlow {
+    InlineFlow {
+        id: id.into(),
+        items: Vec::new(),
+        font_family: font_family.into(),
+        font_size,
+        line_height,
+    }
+}
+
+impl InlineFlow {
+    pub fn items(mut self, items: impl IntoIterator<Item = FlowItem>) -> Self {
+        self.items.extend(items);
+        self
+    }
+
+    fn text_runs(&self, span: &TextSpan, hovered: bool) -> Vec<TextRun> {
+        let mut run_font = font(self.font_family.clone());
+        run_font.weight = span.weight;
+        if span.italic {
+            run_font.style = FontStyle::Italic;
+        }
+        let color = match (hovered, span.hover_color) {
+            (true, Some(color)) => color,
+            _ => span.color,
+        };
+        let underline = span.underline || (hovered && span.hover_underline);
+        vec![TextRun {
+            len: span.text.len(),
+            font: run_font,
+            color,
+            background_color: span.background,
+            underline: underline.then(|| UnderlineStyle {
+                thickness: px(1.),
+                color: Some(color),
+                wavy: false,
+            }),
+            strikethrough: span.strikethrough.then(|| StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(color),
+            }),
+        }]
+    }
+}
+
+pub struct FlowPrepaint {
+    layout: FlowLayout,
+    hitboxes: Vec<(usize, Hitbox)>,
+}
+
+impl Element for InlineFlow {
+    type RequestLayoutState = Rc<RefCell<FlowShared>>;
+    type PrepaintState = FlowPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let items = self
+            .items
+            .iter()
+            .map(|item| match item {
+                FlowItem::Text(span) => MeasureItem::Text(TextMeasure {
+                    text: span.text.clone(),
+                    runs: self.text_runs(span, false),
+                    font_size: span.font_size.unwrap_or(self.font_size),
+                    nowrap: span.nowrap,
+                }),
+                FlowItem::Atom(atom) => MeasureItem::Atom(AtomMeasure {
+                    outer_width: atom.outer_width(),
+                    outer_height: atom.outer_height(),
+                }),
+            })
+            .collect();
+        let shared = Rc::new(RefCell::new(FlowShared {
+            items,
+            line_height: self.line_height,
+            layout: None,
+        }));
+        let measure_state = shared.clone();
+        let mut style = Style::default();
+        style.size.width = gpui_kit::relative(1.).into();
+        let layout_id =
+            window.request_measured_layout(style, move |known, available, window, cx| {
+                let width = known.width.unwrap_or(match available.width {
+                    AvailableSpace::Definite(width) => width,
+                    AvailableSpace::MinContent | AvailableSpace::MaxContent => px(f32::MAX / 4.),
+                });
+                let mut state = measure_state.borrow_mut();
+                let layout = ensure_layout(&mut state, width, window, cx);
+                size(width, layout.height)
+            });
+        let _ = cx;
+        (layout_id, shared)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        shared: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let layout = {
+            let mut state = shared.borrow_mut();
+            ensure_layout(&mut state, bounds.size.width, window, cx).clone()
+        };
+        let mut hitboxes = Vec::new();
+        for line in &layout.lines {
+            for fragment in &line.fragments {
+                match &fragment.kind {
+                    FragmentKind::Atom { item } => {
+                        if let FlowItem::Atom(atom) = &mut self.items[*item] {
+                            let origin = point(
+                                bounds.origin.x + fragment.x + atom.margin_left,
+                                bounds.origin.y + line.top + (line.height - atom.height) / 2.0,
+                            );
+                            atom.element.layout_as_root(
+                                size(
+                                    AvailableSpace::Definite(atom.width),
+                                    AvailableSpace::Definite(atom.height),
+                                ),
+                                window,
+                                cx,
+                            );
+                            atom.element.prepaint_at(origin, window, cx);
+                        }
+                    }
+                    FragmentKind::Text { item, .. } => {
+                        if let FlowItem::Text(span) = &self.items[*item]
+                            && span.on_click.is_some()
+                        {
+                            let fragment_bounds = Bounds::new(
+                                point(bounds.origin.x + fragment.x, bounds.origin.y + line.top),
+                                size(fragment.width, line.height),
+                            );
+                            hitboxes.push((
+                                *item,
+                                window.insert_hitbox(fragment_bounds, HitboxBehavior::Normal),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        FlowPrepaint { layout, hitboxes }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _shared: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let hovered_items: Vec<usize> = prepaint
+            .hitboxes
+            .iter()
+            .filter(|(_, hitbox)| hitbox.is_hovered(window))
+            .map(|(item, _)| *item)
+            .collect();
+
+        for line in &prepaint.layout.lines {
+            for fragment in &line.fragments {
+                match &fragment.kind {
+                    FragmentKind::Text { item, range } => {
+                        let FlowItem::Text(span) = &self.items[*item] else {
+                            continue;
+                        };
+                        let hovered = hovered_items.contains(item);
+                        let font_size = span.font_size.unwrap_or(self.font_size);
+                        let text: SharedString = if range.start == 0 && range.end == span.text.len()
+                        {
+                            span.text.clone()
+                        } else {
+                            span.text[range.clone()].to_string().into()
+                        };
+                        let mut runs = self.text_runs(span, hovered);
+                        runs[0].len = text.len();
+                        let shaped = window
+                            .text_system()
+                            .shape_line(text, font_size, &runs, None);
+                        let origin =
+                            point(bounds.origin.x + fragment.x, bounds.origin.y + line.top);
+                        let _ =
+                            shaped.paint(origin, line.height, TextAlign::Left, None, window, cx);
+                    }
+                    FragmentKind::Atom { item } => {
+                        if let FlowItem::Atom(atom) = &mut self.items[*item] {
+                            atom.element.paint(window, cx);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (item, hitbox) in &prepaint.hitboxes {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            let was_hovered = hovered_items.contains(item);
+            let hover_hitbox = hitbox.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+                if phase == DispatchPhase::Bubble && hover_hitbox.is_hovered(window) != was_hovered
+                {
+                    window.refresh();
+                }
+            });
+            let FlowItem::Text(span) = &self.items[*item] else {
+                continue;
+            };
+            let Some(handler) = span.on_click.clone() else {
+                continue;
+            };
+            let click_hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && click_hitbox.is_hovered(window)
+                {
+                    cx.stop_propagation();
+                    handler(event, window, cx);
+                }
+            });
+        }
+    }
+}
+
+fn ensure_layout<'a>(
+    state: &'a mut FlowShared,
+    width: Pixels,
+    window: &mut Window,
+    _cx: &mut App,
+) -> &'a FlowLayout {
+    let stale = state
+        .layout
+        .as_ref()
+        .is_none_or(|layout| (layout.width - width).abs() > px(0.01));
+    if stale {
+        let layout = compute_layout(&state.items, state.line_height, width, window);
+        state.layout = Some(layout);
+    }
+    state.layout.as_ref().expect("layout computed above")
+}
+
+struct LineBuilder {
+    lines: Vec<Line>,
+    current: Line,
+    x: Pixels,
+    max_width: Pixels,
+    line_height: Pixels,
+}
+
+impl LineBuilder {
+    fn remaining(&self) -> Pixels {
+        self.max_width - self.x
+    }
+
+    fn is_line_empty(&self) -> bool {
+        self.current.fragments.is_empty()
+    }
+
+    fn push(&mut self, kind: FragmentKind, width: Pixels, height: Pixels) {
+        self.current.fragments.push(Fragment {
+            kind,
+            x: self.x,
+            width,
+        });
+        self.current.height = self.current.height.max(height);
+        self.x += width;
+    }
+
+    fn break_line(&mut self) {
+        let mut line = std::mem::take(&mut self.current);
+        line.height = line.height.max(self.line_height);
+        self.lines.push(line);
+        self.x = Pixels::ZERO;
+    }
+
+    fn finish(mut self, width: Pixels) -> FlowLayout {
+        if !self.current.fragments.is_empty() || self.lines.is_empty() {
+            self.break_line();
+        }
+        let mut top = Pixels::ZERO;
+        for line in &mut self.lines {
+            line.top = top;
+            top += line.height;
+        }
+        FlowLayout {
+            width,
+            lines: self.lines,
+            height: top,
+        }
+    }
+}
+
+fn compute_layout(
+    items: &[MeasureItem],
+    line_height: Pixels,
+    max_width: Pixels,
+    window: &mut Window,
+) -> FlowLayout {
+    let mut builder = LineBuilder {
+        lines: Vec::new(),
+        current: Line::default(),
+        x: Pixels::ZERO,
+        max_width: max_width.max(px(1.)),
+        line_height,
+    };
+
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            MeasureItem::Atom(atom) => {
+                if atom.outer_width > builder.remaining() && !builder.is_line_empty() {
+                    builder.break_line();
+                }
+                builder.push(
+                    FragmentKind::Atom { item: index },
+                    atom.outer_width,
+                    atom.outer_height,
+                );
+            }
+            MeasureItem::Text(text) => {
+                if text.text.is_empty() {
+                    continue;
+                }
+                let shaped = window.text_system().shape_line(
+                    text.text.clone(),
+                    text.font_size,
+                    &text.runs,
+                    None,
+                );
+                place_text(&mut builder, index, text, &shaped);
+            }
+        }
+    }
+
+    builder.finish(max_width)
+}
+
+fn place_text(builder: &mut LineBuilder, index: usize, text: &TextMeasure, shaped: &ShapedLine) {
+    let source = text.text.as_ref();
+    let chunks: Vec<Range<usize>> = if text.nowrap {
+        std::iter::once(0..source.len()).collect()
+    } else {
+        word_chunks(source)
+    };
+    let line_height = builder.line_height;
+
+    for chunk in chunks {
+        let mut start = chunk.start;
+        let end = chunk.end;
+        let visible_end = start + source[start..end].trim_end().len();
+        loop {
+            let start_x = shaped.x_for_index(start);
+            let full_width = shaped.x_for_index(end) - start_x;
+            let visible_width = shaped.x_for_index(visible_end.max(start)) - start_x;
+            if visible_width <= builder.remaining() || text.nowrap {
+                if text.nowrap && visible_width > builder.remaining() && !builder.is_line_empty() {
+                    builder.break_line();
+                }
+                builder.push(
+                    FragmentKind::Text {
+                        item: index,
+                        range: start..end,
+                    },
+                    full_width,
+                    line_height,
+                );
+                break;
+            }
+            if !builder.is_line_empty() {
+                builder.break_line();
+                continue;
+            }
+            let split = split_index(source, shaped, start, visible_end, builder.remaining());
+            let width = shaped.x_for_index(split) - start_x;
+            builder.push(
+                FragmentKind::Text {
+                    item: index,
+                    range: start..split,
+                },
+                width,
+                line_height,
+            );
+            builder.break_line();
+            start = split;
+            if start >= visible_end {
+                break;
+            }
+        }
+    }
+}
+
+fn split_index(
+    source: &str,
+    shaped: &ShapedLine,
+    start: usize,
+    end: usize,
+    available: Pixels,
+) -> usize {
+    let start_x = shaped.x_for_index(start);
+    let mut best = None;
+    for (offset, ch) in source[start..end].char_indices() {
+        let next = start + offset + ch.len_utf8();
+        if shaped.x_for_index(next) - start_x > available {
+            break;
+        }
+        best = Some(next);
+    }
+    best.unwrap_or_else(|| {
+        source[start..end]
+            .chars()
+            .next()
+            .map_or(end, |ch| start + ch.len_utf8())
+    })
+}
+
+fn word_chunks(text: &str) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut in_space = false;
+    for (index, ch) in text.char_indices() {
+        let is_space = ch.is_whitespace();
+        if in_space && !is_space {
+            chunks.push(start..index);
+            start = index;
+        }
+        in_space = is_space;
+    }
+    if start < text.len() {
+        chunks.push(start..text.len());
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_chunks;
+
+    #[test]
+    fn splits_words_with_trailing_whitespace() {
+        assert_eq!(word_chunks("ab  cd e"), vec![0..4, 4..7, 7..8]);
+        assert_eq!(word_chunks(" ab"), vec![0..1, 1..3]);
+        assert_eq!(word_chunks(""), Vec::<std::ops::Range<usize>>::new());
+    }
+}

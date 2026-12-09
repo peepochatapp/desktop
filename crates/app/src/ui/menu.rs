@@ -1,0 +1,251 @@
+use std::rc::Rc;
+
+use gpui_kit::{
+    Anchor, AnyElement, App, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    prelude::FluentBuilder, px,
+};
+
+use crate::chat::row::lucide;
+use crate::theme::ActivePalette;
+
+pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+pub struct MenuItem {
+    icon: Option<&'static str>,
+    label: SharedString,
+    destructive: bool,
+    disabled: bool,
+    on_select: MenuAction,
+}
+
+impl MenuItem {
+    pub fn new(
+        label: impl Into<SharedString>,
+        on_select: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            icon: None,
+            label: label.into(),
+            destructive: false,
+            disabled: false,
+            on_select: Rc::new(on_select),
+        }
+    }
+
+    pub fn icon(mut self, icon: &'static str) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+pub enum MenuEntry {
+    Item(MenuItem),
+    Label(SharedString),
+    Checkbox(MenuItem, bool),
+    Separator,
+}
+
+impl From<MenuItem> for MenuEntry {
+    fn from(item: MenuItem) -> Self {
+        Self::Item(item)
+    }
+}
+
+pub struct Menu {
+    id: SharedString,
+    entries: Vec<MenuEntry>,
+    width: Pixels,
+    on_dismiss: MenuAction,
+}
+
+impl Menu {
+    pub fn new(
+        id: impl Into<SharedString>,
+        on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            entries: Vec::new(),
+            width: px(192.),
+            on_dismiss: Rc::new(on_dismiss),
+        }
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn entry(mut self, entry: impl Into<MenuEntry>) -> Self {
+        self.entries.push(entry.into());
+        self
+    }
+
+    pub fn separator(mut self) -> Self {
+        self.entries.push(MenuEntry::Separator);
+        self
+    }
+
+    pub fn render(self, cx: &App) -> AnyElement {
+        let palette = *cx.palette();
+        let dismiss = self.on_dismiss.clone();
+        let mut panel = div()
+            .id(self.id.clone())
+            .occlude()
+            .w(self.width)
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.foreground.opacity(0.1))
+            .bg(palette.popover)
+            .text_color(palette.popover_foreground)
+            .shadow_md()
+            .on_mouse_down_out(move |_, window, cx| dismiss(window, cx));
+        for (index, entry) in self.entries.into_iter().enumerate() {
+            let id = SharedString::from(format!("{}-{index}", self.id));
+            panel = match entry {
+                MenuEntry::Item(item) => panel.child(render_item(id, item, &self.on_dismiss, cx)),
+                MenuEntry::Label(label) => panel.child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.muted_foreground)
+                        .child(label),
+                ),
+                MenuEntry::Checkbox(item, checked) => {
+                    panel.child(render_checkbox(id, item, checked, &self.on_dismiss, cx))
+                }
+                MenuEntry::Separator => {
+                    panel.child(div().mx_neg_1().my_1().h_px().bg(palette.border))
+                }
+            };
+        }
+        panel.into_any_element()
+    }
+}
+
+fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App) -> AnyElement {
+    let palette = *cx.palette();
+    let color = if item.destructive {
+        palette.destructive
+    } else {
+        palette.popover_foreground
+    };
+    let hover = if item.destructive {
+        palette
+            .destructive
+            .opacity(if palette.is_dark { 0.2 } else { 0.1 })
+    } else {
+        palette.foreground.opacity(0.1)
+    };
+    let on_select = item.on_select.clone();
+    let dismiss = dismiss.clone();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .text_color(color)
+        .when(item.disabled, |this| this.opacity(0.5))
+        .when(!item.disabled, |this| {
+            this.hover(move |style| style.bg(hover))
+                .on_click(move |_, window, cx| {
+                    dismiss(window, cx);
+                    on_select(window, cx);
+                })
+        })
+        .when_some(item.icon, |this, icon| {
+            this.child(lucide(icon).size(px(16.)).flex_shrink_0().text_color(color))
+        })
+        .child(div().min_w_0().truncate().child(item.label))
+        .into_any_element()
+}
+
+fn render_checkbox(
+    id: SharedString,
+    item: MenuItem,
+    checked: bool,
+    dismiss: &MenuAction,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    let hover = palette.foreground.opacity(0.1);
+    let on_select = item.on_select.clone();
+    let dismiss = dismiss.clone();
+    let check = div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .map(|this| {
+            if checked {
+                this.border_color(palette.primary)
+                    .bg(palette.primary)
+                    .child(
+                        lucide("check")
+                            .size(px(14.))
+                            .text_color(palette.primary_foreground),
+                    )
+            } else {
+                this.border_color(palette.input).bg(if palette.is_dark {
+                    palette.input.opacity(0.3)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+            }
+        });
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .text_color(palette.popover_foreground)
+        .hover(move |style| style.bg(hover))
+        .on_click(move |_, window, cx| {
+            dismiss(window, cx);
+            on_select(window, cx);
+        })
+        .child(check)
+        .child(div().min_w_0().truncate().child(item.label))
+        .into_any_element()
+}
+
+pub fn popup_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
+    deferred(
+        anchored()
+            .position(position)
+            .anchor(anchor)
+            .snap_to_window_with_margin(px(8.))
+            .child(div().py_1().child(content)),
+    )
+    .with_priority(crate::ui::layers::POPUP)
+    .into_any_element()
+}

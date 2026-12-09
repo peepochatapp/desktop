@@ -1,0 +1,1342 @@
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::Icon;
+use gpui_kit::{
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent,
+    ParentElement, Pixels, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
+};
+use peepochat_config::{
+    DeletedMessagesBehavior, GifMessageAppearance, MessageQuickActionId, MessageQuickActionsConfig,
+    MessageTimestampFormat,
+};
+use peepochat_emotes::catalog::EmoteCatalog;
+use peepochat_emotes::hydrate::{
+    HydrateOptions, hydrate_message_emotes, hydrate_system_message_details,
+};
+use peepochat_emotes::tokens::tokenize_body;
+use peepochat_model::{
+    BodyToken, ChatGif, ChatMessage, ChatReply, Emote, ModActionKind, NoticeActor, SelfChatState,
+    SystemEventKind, SystemMessage, TimelineEntry, TimelineItem,
+};
+use peepochat_twitch::badges::BadgeCatalog;
+use peepochat_twitch::moderation::permissions::{
+    AccountContext, ModerationTarget, can_delete_message_in_channel, can_moderate_target,
+};
+use peepochat_twitch::rcw::ResolvedMemberBadge;
+
+use super::inline_flow::{Atom, FlowClickHandler, FlowItem, TextSpan, inline_flow};
+use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
+use crate::images::{ImageStore, remote_image};
+use crate::theme::{Palette, parse_hex_color};
+
+pub fn lucide(name: &str) -> Icon {
+    Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
+}
+
+#[derive(Clone)]
+pub struct UserTarget {
+    pub user_id: Option<String>,
+    pub login: String,
+    pub display_name: String,
+}
+
+pub type UserHandler = Box<dyn Fn(UserTarget, gpui_kit::Point<Pixels>, &mut Window, &mut App)>;
+pub type MessageHandler = Box<dyn Fn(Arc<ChatMessage>, &mut Window, &mut App)>;
+pub type BanHandler = Box<dyn Fn(Arc<ChatMessage>, Option<u64>, &mut Window, &mut App)>;
+pub type MessageMenuHandler =
+    Box<dyn Fn(Arc<ChatMessage>, gpui_kit::Point<Pixels>, &mut Window, &mut App)>;
+
+pub struct RowCallbacks {
+    pub open_user: UserHandler,
+    pub reply: MessageHandler,
+    pub delete: MessageHandler,
+    pub ban: BanHandler,
+    pub timeout_menu: MessageMenuHandler,
+}
+
+pub struct RowEnv {
+    pub palette: Palette,
+    pub metrics: ChatMetrics,
+    pub font_family: SharedString,
+    pub timestamp_format: MessageTimestampFormat,
+    pub deleted_behavior: DeletedMessagesBehavior,
+    pub gif_appearance: GifMessageAppearance,
+    pub alternating_rows: bool,
+    pub separators: bool,
+    pub badges: Arc<BadgeCatalog>,
+    pub member_badges: Arc<HashMap<String, ResolvedMemberBadge>>,
+    pub show_twitch_badges: bool,
+    pub show_member_badges: bool,
+    pub quick_actions: MessageQuickActionsConfig,
+    pub moderation: ModerationContext,
+    pub nicknames: Arc<HashMap<String, String>>,
+    pub chatter_colors: Rc<std::cell::RefCell<indexmap::IndexMap<String, String>>>,
+    pub scale_factor: f32,
+    pub callbacks: Rc<RowCallbacks>,
+    pub name_colors: std::cell::RefCell<HashMap<String, Option<Hsla>>>,
+}
+
+#[derive(Clone, Default)]
+pub struct ModerationContext {
+    pub account: Option<AccountContext>,
+    pub broadcaster_id: Option<String>,
+    pub channel_login: String,
+    pub self_state: Option<SelfChatState>,
+}
+
+impl ModerationContext {
+    pub fn can_delete(&self) -> bool {
+        can_delete_message_in_channel(
+            self.account.as_ref(),
+            self.broadcaster_id.as_deref(),
+            Some(&self.channel_login),
+            self.self_state.as_ref(),
+        )
+    }
+
+    pub fn can_target_user(
+        &self,
+        user_id: Option<&str>,
+        login: &str,
+        is_broadcaster: bool,
+        is_moderator: bool,
+    ) -> bool {
+        user_id.is_some()
+            && can_moderate_target(
+                self.account.as_ref(),
+                self.broadcaster_id.as_deref(),
+                &self.channel_login,
+                self.self_state.as_ref(),
+                &ModerationTarget {
+                    user_id: user_id.map(str::to_owned),
+                    user_name: login.to_owned(),
+                    is_broadcaster,
+                    is_moderator,
+                },
+            )
+    }
+
+    pub fn can_target(&self, message: &ChatMessage) -> bool {
+        self.can_target_user(
+            message.user_id.as_deref(),
+            &message.user_name,
+            message.flags.is_broadcaster,
+            message.flags.is_moderator,
+        )
+    }
+}
+
+pub struct RowState {
+    pub is_alternate: bool,
+    pub ping_range: Option<Option<Range<usize>>>,
+}
+
+pub struct BodyModel {
+    pub offset: usize,
+    pub text: SharedString,
+    pub tokens: Vec<BodyToken>,
+}
+
+pub fn build_chat_body(
+    message: &ChatMessage,
+    catalog: &EmoteCatalog,
+    zero_width: bool,
+) -> BodyModel {
+    let options = HydrateOptions {
+        zero_width_enabled: zero_width,
+        bits: message.bits,
+        reserved_ranges: &message
+            .gifs
+            .iter()
+            .map(|gif| gif.range.clone())
+            .collect::<Vec<_>>(),
+        cheermotes: None,
+    };
+    let emotes = hydrate_message_emotes(&message.text, &message.emotes, catalog, &options);
+    let offset = message
+        .reply
+        .as_ref()
+        .map_or(0, |reply| reply_strip_offset(&message.text, reply));
+    let text = &message.text[offset..];
+    let emotes: Vec<Emote> = emotes
+        .into_iter()
+        .filter_map(|emote| shift_emote(emote, offset))
+        .collect();
+    let gifs: Vec<ChatGif> = message
+        .gifs
+        .iter()
+        .filter(|gif| gif.range.start >= offset)
+        .map(|gif| ChatGif {
+            range: gif.range.start - offset..gif.range.end - offset,
+            ..gif.clone()
+        })
+        .collect();
+    BodyModel {
+        offset,
+        text: SharedString::from(text.to_owned()),
+        tokens: tokenize_body(text, &emotes, &gifs),
+    }
+}
+
+pub fn build_system_details(message: &SystemMessage, catalog: &EmoteCatalog) -> Option<BodyModel> {
+    let mut hydrated = message.clone();
+    hydrate_system_message_details(&mut hydrated, catalog, &HydrateOptions::default());
+    let details = hydrated
+        .details
+        .as_deref()
+        .filter(|text| !text.is_empty())?;
+    Some(BodyModel {
+        offset: 0,
+        text: SharedString::from(details.to_owned()),
+        tokens: tokenize_body(details, &hydrated.details_emotes, &[]),
+    })
+}
+
+fn shift_emote(emote: Emote, offset: usize) -> Option<Emote> {
+    if offset == 0 {
+        return Some(emote);
+    }
+    if emote.range.start < offset {
+        return None;
+    }
+    let overlays = emote
+        .overlays
+        .iter()
+        .cloned()
+        .filter_map(|overlay| shift_emote(overlay, offset))
+        .collect();
+    Some(Emote {
+        range: emote.range.start - offset..emote.range.end - offset,
+        overlays,
+        ..emote
+    })
+}
+
+fn reply_strip_offset(text: &str, reply: &ChatReply) -> usize {
+    let mut candidates: Vec<&str> = Vec::new();
+    for name in [
+        reply.parent_display_name.as_str(),
+        reply.parent_user_name.as_str(),
+    ] {
+        if !name.is_empty() && !candidates.contains(&name) {
+            candidates.push(name);
+        }
+    }
+    if !text.starts_with('@') {
+        return 0;
+    }
+    for name in candidates {
+        let end = 1 + name.len();
+        let Some(body) = text.get(1..end) else {
+            continue;
+        };
+        if !body.eq_ignore_ascii_case(name) && body.to_lowercase() != name.to_lowercase() {
+            continue;
+        }
+        if text.len() <= end || text.as_bytes()[end] != b' ' {
+            continue;
+        }
+        return end + 1;
+    }
+    0
+}
+
+impl RowEnv {
+    fn name_color(&self, login: &str, color: Option<&str>) -> Option<Hsla> {
+        let resolved = color
+            .filter(|color| !color.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.chatter_colors
+                    .borrow()
+                    .get(&login.to_lowercase())
+                    .cloned()
+            })?;
+        if let Some(cached) = self.name_colors.borrow().get(&resolved) {
+            return *cached;
+        }
+        let background = Rgba::from(self.palette.background);
+        let value = readable_username_color(&resolved, background).map(Hsla::from);
+        self.name_colors.borrow_mut().insert(resolved, value);
+        value
+    }
+
+    fn display_name<'a>(&'a self, login: &str, display_name: &'a str) -> &'a str {
+        self.nicknames
+            .get(&login.to_lowercase())
+            .map_or(display_name, String::as_str)
+    }
+
+    fn timestamp_items(&self, at: chrono::DateTime<chrono::Utc>, items: &mut Vec<FlowItem>) {
+        if let Some(stamp) = format_timestamp(at, self.timestamp_format) {
+            items.push(
+                TextSpan::new(stamp, self.palette.chat_timestamp)
+                    .font_size(self.metrics.timestamp_size)
+                    .nowrap()
+                    .into(),
+            );
+            items.push(Atom::new(px(6.), px(1.), div()).into());
+        }
+    }
+
+    fn badge_atom(&self, url: &str, title: &str) -> Atom {
+        let size = self.metrics.badge_size;
+        let title = SharedString::from(title.to_owned());
+        Atom::new(
+            size,
+            size,
+            div()
+                .id(SharedString::from(format!("badge-{url}")))
+                .size(size)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                })
+                .child(remote_image(url.to_owned()).size(size)),
+        )
+        .margin_x(px(0.), px(2.))
+    }
+
+    fn badge_items(&self, message: &ChatMessage, items: &mut Vec<FlowItem>) {
+        let mut atoms = Vec::new();
+        if self.show_twitch_badges {
+            for badge in &message.badges {
+                if let Some(resolved) = self.badges.get(&badge.key()) {
+                    let url = resolved.image.best_for_scale(
+                        self.scale_factor * f32::from(self.metrics.badge_size) / 18.0,
+                    );
+                    atoms.push(self.badge_atom(url, &resolved.title));
+                }
+            }
+        }
+        if self.show_member_badges
+            && let Some(member) = message
+                .user_id
+                .as_ref()
+                .and_then(|id| self.member_badges.get(id))
+        {
+            atoms.push(self.badge_atom(&member.image_url, &member.title));
+        }
+        let count = atoms.len();
+        for (index, mut atom) in atoms.into_iter().enumerate() {
+            if index + 1 == count {
+                atom.margin_right = px(4.);
+            }
+            items.push(atom.into());
+        }
+    }
+
+    fn user_click(&self, target: UserTarget) -> FlowClickHandler {
+        let callbacks = self.callbacks.clone();
+        Rc::new(
+            move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                (callbacks.open_user)(target.clone(), event.position, window, cx);
+            },
+        )
+    }
+
+    fn link_click(url: String) -> FlowClickHandler {
+        Rc::new(move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            cx.open_url(&url);
+        })
+    }
+
+    fn emote_atom(&self, emote: &Emote) -> Atom {
+        let height = self.metrics.emote_size;
+        let scale = self.scale_factor * f32::from(height) / 28.0;
+        let width = emote_width(
+            &emote.image,
+            height,
+            scale,
+            emote.image.best_for_scale(scale),
+        );
+        let mut container = div()
+            .id(SharedString::from(format!(
+                "emote-{}-{}",
+                emote.id, emote.range.start
+            )))
+            .relative()
+            .w(width)
+            .h(height)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                remote_image(emote.image.best_for_scale(scale).to_owned())
+                    .w(width)
+                    .h(height),
+            );
+        for overlay in &emote.overlays {
+            let overlay_width = emote_width(
+                &overlay.image,
+                height,
+                scale,
+                overlay.image.best_for_scale(scale),
+            );
+            container = container.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left((width - overlay_width) / 2.0)
+                    .w(overlay_width)
+                    .h(height)
+                    .child(
+                        remote_image(overlay.image.best_for_scale(scale).to_owned())
+                            .w(overlay_width)
+                            .h(height),
+                    ),
+            );
+        }
+        let mut label = emote.code.clone();
+        for overlay in &emote.overlays {
+            label.push_str(&format!(", {}", overlay.code));
+        }
+        let provider = emote.provider.label();
+        let tooltip = SharedString::from(format!("{label}\n{provider} emote"));
+        let container = container.tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+        });
+        Atom::new(
+            width.max(height),
+            height,
+            div()
+                .w(width.max(height))
+                .h(height)
+                .flex()
+                .justify_center()
+                .child(container),
+        )
+        .margin_y(self.metrics.emote_margin)
+    }
+
+    fn gif_atom(&self, gif: &ChatGif) -> Atom {
+        let max_height = self.metrics.gif_max_height;
+        let url = SharedString::from(gif.url.clone());
+        let (width, height) = match ImageStore::peek_size(&url) {
+            Some((w, h)) if w > 0 && h > 0 => {
+                let height = max_height.min(px(h as f32));
+                (height * (w as f32 / h as f32), height)
+            }
+            _ => (max_height, max_height),
+        };
+        Atom::new(
+            width,
+            height,
+            div()
+                .w(width)
+                .h(height)
+                .rounded(px(4.))
+                .overflow_hidden()
+                .child(remote_image(url).w(width).h(height).corner_radius(px(4.))),
+        )
+    }
+
+    fn body_items(
+        &self,
+        body: &BodyModel,
+        color: Hsla,
+        italic: bool,
+        strikethrough: bool,
+        ping_range: Option<&Range<usize>>,
+        items: &mut Vec<FlowItem>,
+    ) {
+        let text = body.text.as_ref();
+        let highlight = self.palette.primary.opacity(0.35);
+        let push_text = |items: &mut Vec<FlowItem>, range: Range<usize>| {
+            let mut cursor = range.start;
+            let mut segments: Vec<(Range<usize>, bool)> = Vec::new();
+            if let Some(ping) = ping_range {
+                let start = ping.start.clamp(range.start, range.end);
+                let end = ping.end.clamp(range.start, range.end);
+                if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    if cursor < start {
+                        segments.push((cursor..start, false));
+                    }
+                    segments.push((start..end, true));
+                    cursor = end;
+                }
+            }
+            if cursor < range.end {
+                segments.push((cursor..range.end, false));
+            }
+            for (segment, marked) in segments {
+                let Some(slice) = text.get(segment) else {
+                    continue;
+                };
+                items.push(
+                    TextSpan::new(collapse_whitespace(slice), color)
+                        .italic(italic)
+                        .strikethrough(strikethrough)
+                        .background(marked.then_some(highlight))
+                        .into(),
+                );
+            }
+        };
+        for token in &body.tokens {
+            match token {
+                BodyToken::Text(range) => push_text(items, range.clone()),
+                BodyToken::Mention(range) => {
+                    let Some(mention) = text.get(range.clone()) else {
+                        continue;
+                    };
+                    let login = mention.trim_start_matches('@').to_lowercase();
+                    let mention_color = self.name_color(&login, None).unwrap_or(color);
+                    let label = match self.nicknames.get(&login) {
+                        Some(nickname) => format!("@{nickname}"),
+                        None => mention.to_owned(),
+                    };
+                    items.push(
+                        TextSpan::new(label, mention_color)
+                            .weight(FontWeight::SEMIBOLD)
+                            .italic(italic)
+                            .strikethrough(strikethrough)
+                            .hover_underline()
+                            .on_click(self.user_click(UserTarget {
+                                user_id: None,
+                                login: login.clone(),
+                                display_name: mention.trim_start_matches('@').to_owned(),
+                            }))
+                            .into(),
+                    );
+                }
+                BodyToken::Url { range, url } => {
+                    let Some(label) = text.get(range.clone()) else {
+                        continue;
+                    };
+                    items.push(
+                        TextSpan::new(label.to_owned(), self.palette.chat_link)
+                            .hover_color(self.palette.chat_link_hover)
+                            .underline(true)
+                            .strikethrough(strikethrough)
+                            .on_click(Self::link_click(url.clone()))
+                            .into(),
+                    );
+                }
+                BodyToken::Emote(emote) => {
+                    items.push(self.emote_atom(emote).into());
+                    if let Some(cheer) = &emote.cheermote {
+                        let cheer_color = parse_hex_color(&cheer.color).map_or(color, Hsla::from);
+                        items.push(
+                            TextSpan::new(cheer.amount.to_string(), cheer_color)
+                                .weight(FontWeight::SEMIBOLD)
+                                .into(),
+                        );
+                    }
+                }
+                BodyToken::Gif(gif) => match self.gif_appearance {
+                    GifMessageAppearance::Display => items.push(self.gif_atom(gif).into()),
+                    GifMessageAppearance::Links => items.push(
+                        TextSpan::new(gif.url.clone(), self.palette.chat_link)
+                            .hover_color(self.palette.chat_link_hover)
+                            .underline(true)
+                            .on_click(Self::link_click(gif.url.clone()))
+                            .into(),
+                    ),
+                    GifMessageAppearance::Disabled => {}
+                },
+            }
+        }
+    }
+
+    fn flow(&self, id: impl Into<gpui_kit::ElementId>, items: Vec<FlowItem>) -> AnyElement {
+        inline_flow(
+            id,
+            self.font_family.clone(),
+            self.metrics.font_size,
+            self.metrics.line_height,
+        )
+        .items(items)
+        .into_any_element()
+    }
+
+    fn row_shell(
+        &self,
+        id: SharedString,
+        state: &RowState,
+        historical: bool,
+        pinged: bool,
+    ) -> gpui_kit::Stateful<Div> {
+        let palette = &self.palette;
+        let alternate = self.alternating_rows && state.is_alternate;
+        let (base, hover) = match (pinged, alternate) {
+            (true, false) => (Some(palette.ping_highlight), palette.ping_highlight_hover),
+            (true, true) => (
+                Some(palette.ping_highlight_alt),
+                palette.ping_highlight_alt_hover,
+            ),
+            (false, true) => (Some(palette.chat_row_alt), palette.chat_row_alt_hover),
+            (false, false) => (None, palette.chat_row_hover),
+        };
+        div()
+            .id(id)
+            .group("chat-row")
+            .relative()
+            .w_full()
+            .px_3()
+            .py(self.metrics.row_padding_y)
+            .when_some(base, |this, base| this.bg(base))
+            .hover(move |style| {
+                let style = style.bg(hover);
+                if historical {
+                    style.opacity(0.6)
+                } else {
+                    style
+                }
+            })
+            .when(self.separators, |this| {
+                this.border_b_1().border_color(palette.chat_row_separator)
+            })
+            .when(historical, |this| this.opacity(0.4))
+    }
+
+    pub fn render_item(
+        &self,
+        item: &TimelineItem,
+        body: Option<&BodyModel>,
+        state: &RowState,
+    ) -> AnyElement {
+        match &item.entry {
+            TimelineEntry::Chat(message) => {
+                self.render_chat(message, item.is_historical, body, state)
+            }
+            TimelineEntry::System(message) => {
+                self.render_system(message, item.is_historical, body, state)
+            }
+        }
+    }
+
+    fn render_chat(
+        &self,
+        message: &Arc<ChatMessage>,
+        historical: bool,
+        body: Option<&BodyModel>,
+        state: &RowState,
+    ) -> AnyElement {
+        let palette = &self.palette;
+        let deleted = message.deleted_at.is_some();
+        let dimmed =
+            historical || (deleted && self.deleted_behavior != DeletedMessagesBehavior::Remove);
+        let pinged = state.ping_range.is_some();
+        let body_offset = body.map_or(0, |body| body.offset);
+        let ping_range = state
+            .ping_range
+            .clone()
+            .flatten()
+            .filter(|range| range.end > body_offset)
+            .map(|range| range.start.saturating_sub(body_offset)..range.end - body_offset);
+        let name_color = self.name_color(&message.user_name, message.color.as_deref());
+        let name = self
+            .display_name(&message.user_name, &message.display_name)
+            .to_owned();
+        let action = message.flags.is_action;
+        let body_color = if action {
+            name_color.unwrap_or(palette.chat_message_foreground)
+        } else {
+            palette.chat_message_foreground
+        };
+        let strikethrough =
+            deleted && self.deleted_behavior == DeletedMessagesBehavior::Strikethrough;
+
+        let prefix = |items: &mut Vec<FlowItem>| {
+            self.timestamp_items(message.received_at, items);
+            self.badge_items(message, items);
+            items.push(
+                TextSpan::new(
+                    name.clone(),
+                    name_color.unwrap_or(palette.chat_message_foreground),
+                )
+                .weight(FontWeight::SEMIBOLD)
+                .hover_underline()
+                .on_click(self.user_click(UserTarget {
+                    user_id: message.user_id.clone(),
+                    login: message.user_name.clone(),
+                    display_name: message.display_name.clone(),
+                }))
+                .into(),
+            );
+            if action {
+                items.push(TextSpan::new(" ", palette.chat_colon).into());
+            } else {
+                items.push(TextSpan::new(": ", palette.chat_colon).into());
+            }
+        };
+
+        let id = SharedString::from(format!("msg-{}", message.id));
+        let mut content = div().w_full().flex().flex_col();
+        if let Some(reply) = &message.reply {
+            content = content.child(self.reply_preview(message, reply));
+        }
+
+        let show_on_hover =
+            deleted && self.deleted_behavior == DeletedMessagesBehavior::ShowOnHover;
+        let mut items = Vec::new();
+        prefix(&mut items);
+        if show_on_hover {
+            let mut hidden_items = Vec::new();
+            prefix(&mut hidden_items);
+            hidden_items.push(
+                TextSpan::new("Message was deleted.", palette.muted_foreground)
+                    .italic(true)
+                    .into(),
+            );
+            if let Some(body) = body {
+                self.body_items(
+                    body,
+                    body_color,
+                    action,
+                    false,
+                    ping_range.as_ref(),
+                    &mut items,
+                );
+            }
+            content =
+                content
+                    .child(div().group_hover("chat-row", |style| style.hidden()).child(
+                        self.flow(SharedString::from(format!("{id}-deleted")), hidden_items),
+                    ))
+                    .child(
+                        div()
+                            .hidden()
+                            .group_hover("chat-row", |style| style.block())
+                            .child(self.flow(SharedString::from(format!("{id}-body")), items)),
+                    );
+        } else {
+            if let Some(body) = body {
+                self.body_items(
+                    body,
+                    body_color,
+                    action,
+                    strikethrough,
+                    ping_range.as_ref(),
+                    &mut items,
+                );
+            }
+            content = content.child(self.flow(SharedString::from(format!("{id}-body")), items));
+        }
+
+        let content: AnyElement = if message.flags.is_first {
+            div()
+                .mx_neg_3()
+                .border_l_4()
+                .border_color(palette.chat_first_message_border)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .py_1()
+                        .bg(palette.chat_notice_background)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.chat_message_foreground)
+                        .child(
+                            lucide("message-circle-plus")
+                                .size(px(14.))
+                                .mr_2()
+                                .text_color(palette.chat_first_message_border),
+                        )
+                        .child("First Message"),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .bg(palette.chat_announcement_background)
+                        .child(content),
+                )
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
+
+        self.row_shell(id, state, dimmed, pinged)
+            .child(content)
+            .child(self.quick_actions(message))
+            .into_any_element()
+    }
+
+    fn reply_preview(&self, message: &ChatMessage, reply: &ChatReply) -> AnyElement {
+        let palette = &self.palette;
+        let color = self.name_color(&reply.parent_user_name, reply.parent_color.as_deref());
+        let name = self
+            .display_name(&reply.parent_user_name, &reply.parent_display_name)
+            .to_owned();
+        let reply_message = Arc::new(message.clone());
+        let callbacks = self.callbacks.clone();
+        let can_reply = self.quick_actions.reply_enabled && message.deleted_at.is_none();
+        div()
+            .id(SharedString::from(format!("reply-{}", message.id)))
+            .mb_0p5()
+            .flex()
+            .items_start()
+            .gap_1p5()
+            .pl_0p5()
+            .rounded_sm()
+            .text_xs()
+            .line_height(px(15.))
+            .when(can_reply, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(palette.muted.opacity(0.4)))
+                    .on_click(move |_, window, cx| {
+                        (callbacks.reply)(reply_message.clone(), window, cx)
+                    })
+            })
+            .child(
+                div().mt_0p5().child(
+                    lucide("corner-down-left")
+                        .size(px(14.))
+                        .text_color(palette.muted_foreground),
+                ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(
+                        gpui_kit::StyledText::new(format!("{name}: {}", reply.parent_body))
+                            .with_highlights([
+                                (
+                                    0..name.len(),
+                                    gpui_kit::HighlightStyle {
+                                        color: Some(
+                                            color.unwrap_or(palette.chat_message_foreground),
+                                        ),
+                                        font_weight: Some(FontWeight::SEMIBOLD),
+                                        ..Default::default()
+                                    },
+                                ),
+                                (
+                                    name.len()..name.len() + 2 + reply.parent_body.len(),
+                                    gpui_kit::HighlightStyle {
+                                        color: Some(palette.muted_foreground),
+                                        ..Default::default()
+                                    },
+                                ),
+                            ]),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn quick_actions(&self, message: &Arc<ChatMessage>) -> AnyElement {
+        let palette = &self.palette;
+        let config = &self.quick_actions;
+        let deleted = message.deleted_at.is_some();
+        let can_ban = self.moderation.can_target(message);
+        let can_delete = self.moderation.can_delete();
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        for id in &config.order {
+            let button = |icon: &str, label: &str, destructive: bool| {
+                let hover = if destructive {
+                    palette.destructive
+                } else {
+                    palette.foreground
+                };
+                div()
+                    .id(SharedString::from(format!("qa-{label}-{}", message.id)))
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(palette.muted_foreground)
+                    .hover(move |style| style.text_color(hover).bg(palette.accent))
+                    .child(lucide(icon).size(px(14.)))
+            };
+            let message = message.clone();
+            let callbacks = self.callbacks.clone();
+            match id {
+                MessageQuickActionId::Copy if config.copy_enabled => {
+                    let text = message.text.clone();
+                    buttons.push(
+                        button("copy", "copy", false)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    text.clone(),
+                                ))
+                            })
+                            .into_any_element(),
+                    );
+                }
+                MessageQuickActionId::Reply if config.reply_enabled && !deleted => buttons.push(
+                    button("corner-up-left", "reply", false)
+                        .on_click(move |_, window, cx| {
+                            (callbacks.reply)(message.clone(), window, cx)
+                        })
+                        .into_any_element(),
+                ),
+                MessageQuickActionId::Delete if config.delete_enabled && !deleted && can_delete => {
+                    buttons.push(
+                        button("trash", "delete", true)
+                            .on_click(move |_, window, cx| {
+                                (callbacks.delete)(message.clone(), window, cx)
+                            })
+                            .into_any_element(),
+                    )
+                }
+                MessageQuickActionId::Timeout if config.timeout_enabled && can_ban => buttons.push(
+                    button("clock", "timeout", false)
+                        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
+                            cx.stop_propagation();
+                            (callbacks.timeout_menu)(message.clone(), event.position, window, cx)
+                        })
+                        .into_any_element(),
+                ),
+                MessageQuickActionId::Ban if config.ban_enabled && can_ban => buttons.push(
+                    button("ban", "ban", true)
+                        .on_click(move |_, window, cx| {
+                            (callbacks.ban)(message.clone(), None, window, cx)
+                        })
+                        .into_any_element(),
+                ),
+                _ => {}
+            }
+        }
+        if buttons.is_empty() {
+            return div().into_any_element();
+        }
+        div()
+            .absolute()
+            .top(px(-14.))
+            .right_2()
+            .invisible()
+            .group_hover("chat-row", |style| style.visible())
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_0p5()
+            .rounded(px(6.))
+            .bg(palette.background.opacity(0.9))
+            .border_1()
+            .border_color(palette.border.opacity(0.4))
+            .shadow_sm()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn actor_items(&self, actor: &NoticeActor, weight: FontWeight, items: &mut Vec<FlowItem>) {
+        let color = self.name_color(&actor.user_name, actor.color.as_deref());
+        let name = self
+            .display_name(&actor.user_name, &actor.display_name)
+            .to_owned();
+        items.push(
+            TextSpan::new(name, color.unwrap_or(self.palette.chat_message_foreground))
+                .weight(if weight.0 > FontWeight::SEMIBOLD.0 {
+                    weight
+                } else {
+                    FontWeight::SEMIBOLD
+                })
+                .hover_underline()
+                .on_click(self.user_click(UserTarget {
+                    user_id: actor.user_id.clone(),
+                    login: actor.user_name.clone(),
+                    display_name: actor.display_name.clone(),
+                }))
+                .into(),
+        );
+    }
+
+    fn text_with_actor(
+        &self,
+        text: &str,
+        actor: Option<&NoticeActor>,
+        color: Hsla,
+        weight: FontWeight,
+        items: &mut Vec<FlowItem>,
+    ) {
+        if let Some(actor) = actor
+            && let Some((start, len)) = find_actor_name(text, actor)
+        {
+            if start > 0 {
+                items.push(
+                    TextSpan::new(text[..start].to_owned(), color)
+                        .weight(weight)
+                        .into(),
+                );
+            }
+            self.actor_items(actor, weight, items);
+            let rest = &text[start + len..];
+            if !rest.is_empty() {
+                items.push(TextSpan::new(rest.to_owned(), color).weight(weight).into());
+            }
+            return;
+        }
+        items.push(
+            TextSpan::new(collapse_whitespace(text), color)
+                .weight(weight)
+                .into(),
+        );
+    }
+
+    fn icon_atom(&self, name: &str, color: Hsla) -> Atom {
+        Atom::new(
+            px(16.),
+            px(16.),
+            lucide(name).size(px(16.)).text_color(color),
+        )
+        .margin_x(px(0.), px(6.))
+    }
+
+    fn render_system(
+        &self,
+        message: &Arc<SystemMessage>,
+        historical: bool,
+        details: Option<&BodyModel>,
+        state: &RowState,
+    ) -> AnyElement {
+        let palette = &self.palette;
+        let id = SharedString::from(format!("sys-{}", message.id));
+        let shell = self.row_shell(id.clone(), state, historical, false);
+        match message.event {
+            SystemEventKind::Subscription | SystemEventKind::Raid => {
+                let is_raid = message.event == SystemEventKind::Raid;
+                let border = message
+                    .actor
+                    .as_ref()
+                    .and_then(|actor| actor.color.as_deref())
+                    .and_then(parse_hex_color)
+                    .map(Hsla::from)
+                    .unwrap_or(if is_raid {
+                        palette.chat_notice_raid_border
+                    } else {
+                        palette.chat_notice_sub_border
+                    });
+                let gift = message.msg_id.as_deref().is_some_and(|id| {
+                    id.to_lowercase().contains("gift") || id.to_lowercase().contains("anon")
+                });
+                let icon = if is_raid {
+                    "users"
+                } else if gift {
+                    "gift"
+                } else {
+                    "star"
+                };
+                let mut items = Vec::new();
+                self.timestamp_items(message.received_at, &mut items);
+                items.push(self.icon_atom(icon, palette.muted_foreground).into());
+                let weight = if is_raid {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                };
+                if is_raid
+                    && let (Some(count), Some(actor)) =
+                        (message.viewer_count, message.actor.as_ref())
+                {
+                    self.actor_items(actor, weight, &mut items);
+                    let label = if count == 1 { "viewer" } else { "viewers" };
+                    items.push(
+                        TextSpan::new(
+                            format!(" is raiding with {count} {label}!"),
+                            palette.chat_message_foreground,
+                        )
+                        .weight(weight)
+                        .into(),
+                    );
+                } else {
+                    let headline = if message.headline.is_empty() {
+                        &message.text
+                    } else {
+                        &message.headline
+                    };
+                    self.text_with_actor(
+                        headline,
+                        message.actor.as_ref(),
+                        palette.chat_message_foreground,
+                        weight,
+                        &mut items,
+                    );
+                }
+                let mut block = div()
+                    .mx_neg_3()
+                    .border_l_4()
+                    .border_color(border)
+                    .bg(palette.chat_notice_background)
+                    .px_3()
+                    .py_1()
+                    .child(self.flow(SharedString::from(format!("{id}-head")), items));
+                if let Some(details) = details {
+                    let mut detail_items = Vec::new();
+                    self.body_items(
+                        details,
+                        palette.chat_message_foreground,
+                        false,
+                        false,
+                        None,
+                        &mut detail_items,
+                    );
+                    block = block.child(div().mt_1().when(is_raid, |this| this.pl_6()).child(
+                        self.flow(SharedString::from(format!("{id}-details")), detail_items),
+                    ));
+                }
+                shell.child(block).into_any_element()
+            }
+            SystemEventKind::Announcement => {
+                let (start, _) = announcement_gradient(
+                    message.announcement_theme.as_deref(),
+                    message.accent_color.as_deref(),
+                );
+                let mut items = Vec::new();
+                self.timestamp_items(message.received_at, &mut items);
+                if let Some(actor) = &message.actor {
+                    if self.show_twitch_badges {
+                        for badge in &message.badges {
+                            if let Some(resolved) = self.badges.get(&badge.key()) {
+                                let url = resolved.image.best_for_scale(self.scale_factor);
+                                items.push(self.badge_atom(url, &resolved.title).into());
+                            }
+                        }
+                    }
+                    self.actor_items(actor, FontWeight::SEMIBOLD, &mut items);
+                    items.push(TextSpan::new(": ", palette.muted_foreground).into());
+                }
+                match details {
+                    Some(details) => self.body_items(
+                        details,
+                        palette.chat_message_foreground,
+                        false,
+                        false,
+                        None,
+                        &mut items,
+                    ),
+                    None => items.push(
+                        TextSpan::new(message.headline.clone(), palette.chat_message_foreground)
+                            .into(),
+                    ),
+                }
+                shell
+                    .child(
+                        div()
+                            .mx_neg_3()
+                            .border_x_4()
+                            .border_color(start)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(palette.chat_notice_background)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.chat_message_foreground)
+                                    .child(lucide("megaphone").size(px(14.)).mr_2())
+                                    .child("Announcement"),
+                            )
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1p5()
+                                    .bg(palette.chat_announcement_background)
+                                    .child(
+                                        self.flow(SharedString::from(format!("{id}-body")), items),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            SystemEventKind::ModAction => {
+                let mut items = Vec::new();
+                self.timestamp_items(message.received_at, &mut items);
+                items.push(self.icon_atom("shield", palette.muted_foreground).into());
+                self.mod_action_items(message, &mut items);
+                shell
+                    .child(self.flow(SharedString::from(format!("{id}-body")), items))
+                    .into_any_element()
+            }
+            _ => {
+                let mut items = Vec::new();
+                self.timestamp_items(message.received_at, &mut items);
+                self.text_with_actor(
+                    &message.text,
+                    message.actor.as_ref(),
+                    palette.chat_colon,
+                    FontWeight::NORMAL,
+                    &mut items,
+                );
+                shell
+                    .child(self.flow(SharedString::from(format!("{id}-body")), items))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn mod_action_items(&self, message: &SystemMessage, items: &mut Vec<FlowItem>) {
+        let color = self.palette.chat_colon;
+        let text = |items: &mut Vec<FlowItem>, value: String| {
+            items.push(TextSpan::new(value, color).into())
+        };
+        let duration = message.ban_duration_seconds;
+        match (
+            message.mod_action_kind,
+            message.actor.as_ref(),
+            message.target.as_ref(),
+        ) {
+            (Some(ModActionKind::Timeout), Some(actor), Some(target)) => {
+                self.actor_items(actor, FontWeight::NORMAL, items);
+                text(items, " timed out ".into());
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(
+                    items,
+                    duration.map_or(".".into(), |seconds| format!(" for {seconds}s.")),
+                );
+            }
+            (Some(ModActionKind::Ban), Some(actor), Some(target)) => {
+                self.actor_items(actor, FontWeight::NORMAL, items);
+                text(items, " banned ".into());
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(items, ".".into());
+            }
+            (Some(ModActionKind::Untimeout), Some(actor), Some(target)) => {
+                self.actor_items(actor, FontWeight::NORMAL, items);
+                text(items, " removed ".into());
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(items, "'s timeout.".into());
+            }
+            (Some(ModActionKind::Unban), Some(actor), Some(target)) => {
+                self.actor_items(actor, FontWeight::NORMAL, items);
+                text(items, " unbanned ".into());
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(items, ".".into());
+            }
+            (Some(ModActionKind::AnonymousTimeout), _, Some(target)) => {
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(
+                    items,
+                    duration.map_or(" was timed out.".into(), |seconds| {
+                        format!(" was timed out for {seconds}s.")
+                    }),
+                );
+            }
+            (Some(ModActionKind::AnonymousBan), _, Some(target)) => {
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(items, " was banned.".into());
+            }
+            (_, actor, target) => {
+                self.text_with_actor(
+                    &message.text,
+                    target.or(actor),
+                    color,
+                    FontWeight::NORMAL,
+                    items,
+                );
+            }
+        }
+    }
+}
+
+fn announcement_gradient(theme: Option<&str>, accent: Option<&str>) -> (Hsla, Hsla) {
+    let pair = match theme.map(str::to_lowercase).as_deref().unwrap_or("primary") {
+        "primary" => ("#9146ff", "#9146ff"),
+        "blue" => ("#00d6d6", "#9146ff"),
+        "green" => ("#00db84", "#57bee6"),
+        "orange" => ("#ffb31a", "#e0e000"),
+        "purple" => ("#9146ff", "#ff75e6"),
+        _ => {
+            let fallback = accent.unwrap_or("#9146ff");
+            (fallback, fallback)
+        }
+    };
+    let parse =
+        |value: &str| parse_hex_color(value).map_or(gpui_kit::rgb(0x9146ff).into(), Hsla::from);
+    (parse(pair.0), parse(pair.1))
+}
+
+fn emote_width(
+    image: &peepochat_model::EmoteImage,
+    height: Pixels,
+    _scale: f32,
+    url: &str,
+) -> Pixels {
+    if let Some(size) = image.size_1x
+        && size.width > 0
+        && size.height > 0
+    {
+        return height * (size.width as f32 / size.height as f32);
+    }
+    match ImageStore::peek_size(&SharedString::from(url.to_owned())) {
+        Some((w, h)) if w > 0 && h > 0 => height * (w as f32 / h as f32),
+        _ => height,
+    }
+}
+
+fn find_actor_name(text: &str, actor: &NoticeActor) -> Option<(usize, usize)> {
+    [actor.display_name.as_str(), actor.user_name.as_str()]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .find_map(|name| {
+            let lower_text = text.to_ascii_lowercase();
+            lower_text
+                .find(&name.to_ascii_lowercase())
+                .filter(|start| {
+                    text.is_char_boundary(*start) && text.is_char_boundary(start + name.len())
+                })
+                .map(|start| (start, name.len()))
+        })
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(display: &str, login: &str) -> ChatReply {
+        ChatReply {
+            parent_message_id: "p".into(),
+            thread_root_message_id: "p".into(),
+            parent_display_name: display.into(),
+            parent_user_name: login.into(),
+            parent_body: "hello".into(),
+            parent_color: None,
+        }
+    }
+
+    #[test]
+    fn strips_leading_reply_mention() {
+        assert_eq!(
+            reply_strip_offset("@Forsen hi", &reply("Forsen", "forsen")),
+            8
+        );
+        assert_eq!(
+            reply_strip_offset("@forsen hi", &reply("Forsen", "forsen")),
+            8
+        );
+        assert_eq!(reply_strip_offset("@forsen", &reply("Forsen", "forsen")), 0);
+        assert_eq!(
+            reply_strip_offset("hi @forsen", &reply("Forsen", "forsen")),
+            0
+        );
+    }
+
+    #[test]
+    fn collapses_runs_of_whitespace() {
+        assert_eq!(collapse_whitespace("a  b\t\tc"), "a b c");
+    }
+}

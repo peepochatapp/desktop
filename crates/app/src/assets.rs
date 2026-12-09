@@ -1,0 +1,116 @@
+use std::borrow::Cow;
+
+use gpui_kit::{AssetSource, Result, SharedString};
+
+macro_rules! embedded {
+    ($($path:literal),* $(,)?) => {
+        &[$(($path, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/", $path)) as &[u8])),*]
+    };
+}
+
+const EMBEDDED: &[(&str, &[u8])] = embedded![
+    "brand/7tv.svg",
+    "brand/bttv.svg",
+    "brand/ffz.svg",
+    "brand/twitch.svg",
+    "brand/icon.svg",
+    "brand/appicon.png",
+    "fonts/Outfit-Regular.ttf",
+    "fonts/Outfit-Medium.ttf",
+    "fonts/Outfit-SemiBold.ttf",
+    "fonts/Outfit-Bold.ttf",
+];
+
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Archive,
+        ArrowRightLeft,
+        AtSign,
+        CalendarDays,
+        CheckCheck,
+        CircleDot,
+        CirclePlus,
+        Clock,
+        Columns2,
+        CornerDownLeft,
+        CornerUpLeft,
+        Database,
+        Download,
+        FaceSlightlySmiling,
+        FileBraces,
+        Gamepad2,
+        Gift,
+        GripVertical,
+        Hash,
+        Highlighter,
+        IdCard,
+        Images,
+        Layers,
+        Link2,
+        LogOut,
+        Megaphone,
+        MessageCirclePlus,
+        MessageSquare,
+        MessagesSquare,
+        Monitor,
+        Paintbrush,
+        Radio,
+        RefreshCcw,
+        Reply,
+        Save,
+        SendHorizontal,
+        Shield,
+        ShieldCheck,
+        SlidersHorizontal,
+        Trash,
+        Type,
+        Ungroup,
+        Unlink2,
+        Upload,
+        Users,
+        X,
+    ]
+);
+
+pub struct AppAssets;
+
+impl AppAssets {
+    pub fn get(path: &str) -> Option<&'static [u8]> {
+        EMBEDDED
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .map(|(_, bytes)| *bytes)
+    }
+
+    pub fn fonts() -> Vec<Cow<'static, [u8]>> {
+        EMBEDDED
+            .iter()
+            .filter(|(path, _)| path.starts_with("fonts/") && path.ends_with(".ttf"))
+            .map(|(_, bytes)| Cow::Borrowed(*bytes))
+            .collect()
+    }
+}
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = Self::get(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut entries: Vec<SharedString> = EMBEDDED
+            .iter()
+            .filter(|(candidate, _)| candidate.starts_with(path))
+            .map(|(candidate, _)| SharedString::from(*candidate))
+            .collect();
+        entries.extend(ExtraIcons.list(path)?);
+        entries.extend(gpui_kit::assets::Assets.list(path)?);
+        Ok(entries)
+    }
+}

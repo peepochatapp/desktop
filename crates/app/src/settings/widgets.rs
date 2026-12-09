@@ -1,0 +1,379 @@
+use gpui_kit::component::Disableable;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::{
+    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
+};
+
+use crate::chat::row::lucide;
+use crate::theme::ActivePalette;
+
+pub fn tab(children: Vec<AnyElement>) -> AnyElement {
+    div()
+        .pb_2()
+        .flex()
+        .flex_col()
+        .gap(px(28.))
+        .children(children)
+        .into_any_element()
+}
+
+pub fn section(
+    title: &str,
+    description: Option<&str>,
+    content: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .child(
+                    div()
+                        .text_sm()
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.foreground)
+                        .child(title.to_owned()),
+                )
+                .when_some(description, |this, description| {
+                    this.child(
+                        div()
+                            .mt_1()
+                            .text_xs()
+                            .line_height(px(19.5))
+                            .text_color(palette.muted_foreground)
+                            .child(description.to_owned()),
+                    )
+                }),
+        )
+        .child(content)
+        .into_any_element()
+}
+
+pub fn group(rows: Vec<AnyElement>, cx: &App) -> Div {
+    let palette = *cx.palette();
+    let count = rows.len();
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.background);
+    for (index, row) in rows.into_iter().enumerate() {
+        container = container.child(
+            div()
+                .when(index + 1 < count, |this| {
+                    this.border_b_1().border_color(palette.border)
+                })
+                .child(row),
+        );
+    }
+    container
+}
+
+pub fn row_text(title: &str, description: Option<&str>, cx: &App) -> Div {
+    let palette = *cx.palette();
+    div()
+        .min_w_0()
+        .flex_1()
+        .child(
+            div()
+                .text_sm()
+                .line_height(px(17.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .child(title.to_owned()),
+        )
+        .when_some(description, |this, description| {
+            this.child(
+                div()
+                    .mt(px(2.))
+                    .text_xs()
+                    .line_height(px(16.5))
+                    .text_color(palette.muted_foreground)
+                    .child(description.to_owned()),
+            )
+        })
+}
+
+pub struct SwitchRow<'a> {
+    id: ElementId,
+    title: &'a str,
+    description: Option<&'a str>,
+    icon: Option<&'a str>,
+    checked: bool,
+    disabled: bool,
+}
+
+impl<'a> SwitchRow<'a> {
+    pub fn new(id: impl Into<ElementId>, title: &'a str, checked: bool) -> Self {
+        Self {
+            id: id.into(),
+            title,
+            description: None,
+            icon: None,
+            checked,
+            disabled: false,
+        }
+    }
+
+    pub fn description(mut self, description: &'a str) -> Self {
+        self.description = Some(description);
+        self
+    }
+
+    pub fn icon(mut self, icon: &'a str) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn render(
+        self,
+        on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        let Self {
+            id,
+            title,
+            description,
+            icon,
+            checked,
+            disabled,
+        } = self;
+        let palette = *cx.palette();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2p5()
+            .when(disabled, |this| this.opacity(0.6))
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_3()
+                    .when_some(icon, |this, icon| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(palette.muted_foreground)
+                                .when(description.is_some(), |this| this.mt(px(2.)).self_start())
+                                .child(lucide(icon).size(px(16.))),
+                        )
+                    })
+                    .child(row_text(title, description, cx)),
+            )
+            .child(
+                Switch::new(id)
+                    .checked(checked)
+                    .disabled(disabled)
+                    .on_click(move |checked, window, cx| on_change(*checked, window, cx)),
+            )
+            .into_any_element()
+    }
+}
+
+pub fn segmented<T: Copy + PartialEq + 'static>(
+    id: &str,
+    value: T,
+    options: Vec<(T, Option<&'static str>, String)>,
+    large: bool,
+    mono: bool,
+    on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    let mut container = div().flex().flex_wrap().gap_1();
+    for (index, (option, icon, label)) in options.into_iter().enumerate() {
+        let selected = option == value;
+        let on_change = on_change.clone();
+        container = container.child(
+            div()
+                .id(SharedString::from(format!("{id}-{index}")))
+                .flex()
+                .items_center()
+                .border_1()
+                .rounded_md()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .map(|this| {
+                    if large {
+                        this.gap_2().px_3().py_1p5().text_sm()
+                    } else {
+                        this.gap_1p5().px_2p5().py_1().text_xs()
+                    }
+                })
+                .map(|this| {
+                    if selected {
+                        this.border_color(palette.primary)
+                            .bg(palette.primary.opacity(0.1))
+                            .text_color(palette.foreground)
+                    } else {
+                        this.border_color(palette.border)
+                            .text_color(palette.muted_foreground)
+                            .hover(move |style| {
+                                style.bg(palette.muted).text_color(palette.foreground)
+                            })
+                    }
+                })
+                .on_click(move |_, window, cx| on_change(option, window, cx))
+                .when_some(icon, |this, icon| {
+                    this.child(
+                        lucide(icon)
+                            .size(if large { px(16.) } else { px(14.) })
+                            .flex_shrink_0(),
+                    )
+                })
+                .child(
+                    div()
+                        .when(mono, |this| this.font_family("monospace"))
+                        .child(label),
+                ),
+        );
+    }
+    container.into_any_element()
+}
+
+pub fn slider_row(
+    title: &str,
+    description: Option<&str>,
+    value_label: String,
+    slider: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    div()
+        .px_3()
+        .py_2p5()
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(row_text(title, description, cx))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(palette.muted_foreground)
+                        .child(value_label),
+                ),
+        )
+        .child(div().pt_3().pb_2().child(slider))
+        .into_any_element()
+}
+
+pub fn select_trigger(id: impl Into<ElementId>, label: String, cx: &App) -> Stateful<Div> {
+    let palette = *cx.palette();
+    div()
+        .id(id)
+        .mt_2()
+        .w_full()
+        .h(px(32.))
+        .px_2p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.input)
+        .bg(palette.muted.opacity(0.3))
+        .text_sm()
+        .text_color(palette.foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(palette.muted.opacity(0.5)))
+        .child(div().truncate().child(label))
+        .child(
+            lucide("chevron-down")
+                .size(px(16.))
+                .text_color(palette.muted_foreground),
+        )
+}
+
+pub fn select_row(
+    title: &str,
+    description: Option<&str>,
+    trigger: Stateful<Div>,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .px_3()
+        .py_2p5()
+        .child(row_text(title, description, cx))
+        .child(trigger)
+        .into_any_element()
+}
+
+pub fn field_row(
+    label: &str,
+    description: Option<&str>,
+    input: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    div()
+        .px_3()
+        .py_2p5()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child(label.to_owned()),
+                )
+                .when_some(description, |this, description| {
+                    this.child(
+                        div()
+                            .mt(px(2.))
+                            .text_xs()
+                            .text_color(palette.muted_foreground)
+                            .child(description.to_owned()),
+                    )
+                }),
+        )
+        .child(input)
+        .into_any_element()
+}
+
+pub fn icon_tile(icon: &str, destructive: bool, cx: &App) -> AnyElement {
+    let palette = *cx.palette();
+    let color = if destructive {
+        palette.destructive
+    } else {
+        palette.primary
+    };
+    div()
+        .size(px(36.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_lg()
+        .bg(color.opacity(0.1))
+        .text_color(color)
+        .child(lucide(icon).size(px(16.)))
+        .into_any_element()
+}

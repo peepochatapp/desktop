@@ -1,0 +1,160 @@
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::{App, AppContext, Global};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::theme::{ColorScheme, ThemeMode};
+
+const UI_STATE_FILE_NAME: &str = "ui-state.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiState {
+    pub theme_mode: ThemeMode,
+    pub color_scheme: ColorScheme,
+    pub sidebar_visible: bool,
+    pub window: Option<WindowGeometry>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::System,
+            color_scheme: ColorScheme::Gray,
+            sidebar_visible: true,
+            window: None,
+        }
+    }
+}
+
+pub struct UiStateStore {
+    dir: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl UiStateStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join(UI_STATE_FILE_NAME)
+    }
+
+    pub fn load(&self) -> UiState {
+        fs::read(self.path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state: &UiState) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let payload = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+        let temp = self.dir.join(format!("{UI_STATE_FILE_NAME}.tmp"));
+        {
+            let mut file = fs::File::create(&temp)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+        }
+        fs::rename(&temp, self.path())
+    }
+}
+
+pub struct UiPrefs {
+    store: Arc<UiStateStore>,
+    pending: Arc<Mutex<Option<UiState>>>,
+    state: UiState,
+}
+
+impl Global for UiPrefs {}
+
+impl UiPrefs {
+    pub fn init(store: UiStateStore, cx: &mut App) -> UiState {
+        let state = store.load();
+        cx.set_global(UiPrefs {
+            store: Arc::new(store),
+            pending: Arc::default(),
+            state: state.clone(),
+        });
+        state
+    }
+
+    pub fn state(cx: &App) -> &UiState {
+        &cx.global::<UiPrefs>().state
+    }
+
+    pub fn update(cx: &mut App, update: impl FnOnce(&mut UiState)) {
+        let prefs = cx.global_mut::<UiPrefs>();
+        let mut next = prefs.state.clone();
+        update(&mut next);
+        if next == prefs.state {
+            return;
+        }
+        prefs.state = next.clone();
+        *prefs.pending.lock() = Some(next);
+        let store = prefs.store.clone();
+        let pending = prefs.pending.clone();
+        cx.background_spawn(async move {
+            let _guard = store.write_lock.lock();
+            let Some(state) = pending.lock().take() else {
+                return;
+            };
+            if let Err(error) = store.save(&state) {
+                tracing::error!(%error, "failed to save ui state");
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_and_tolerates_missing_fields() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = UiStateStore::new(dir.path().to_path_buf());
+        assert_eq!(store.load(), UiState::default());
+        let state = UiState {
+            theme_mode: ThemeMode::Dark,
+            color_scheme: ColorScheme::Purple,
+            sidebar_visible: false,
+            window: Some(WindowGeometry {
+                x: 10.0,
+                y: 20.0,
+                width: 1200.0,
+                height: 800.0,
+                maximized: false,
+            }),
+        };
+        store.save(&state).expect("save");
+        assert_eq!(store.load(), state);
+        fs::write(
+            dir.path().join(UI_STATE_FILE_NAME),
+            br#"{"themeMode":"light"}"#,
+        )
+        .expect("write");
+        let partial = store.load();
+        assert_eq!(partial.theme_mode, ThemeMode::Light);
+        assert!(partial.sidebar_visible);
+    }
+}

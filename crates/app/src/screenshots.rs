@@ -1,0 +1,223 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, HeadlessAppContext, size};
+use peepochat_config::{AppConfig, TwitchChannel, create_chat_split, normalize_config};
+use peepochat_irc::recent::parse_recent_chat_messages;
+use peepochat_model::ChatEvent;
+
+use crate::assets::AppAssets;
+use crate::session::Session;
+use crate::shell::Workspace;
+use crate::theme::{ColorScheme, ThemeMode, apply_theme};
+use crate::ui_state::{UiPrefs, UiStateStore};
+use crate::{images, runtime};
+
+fn fixture_config() -> AppConfig {
+    let mut config = AppConfig::default();
+    for login in ["forsen", "lirik", "xqc", "pokimane"] {
+        config.twitch.channels.push(TwitchChannel {
+            login: login.to_owned(),
+            display_name: None,
+            profile_image_url: None,
+            unread_indicator_enabled: None,
+            live_notifications_enabled: None,
+        });
+    }
+    let split = create_chat_split(&["forsen", "lirik", "xqc"], None);
+    config.layout.active_split_id = Some(split.id.clone());
+    config.layout.splits.push(split);
+    config.twitch.active_channel_login = "pokimane".to_owned();
+    normalize_config(config)
+}
+
+fn fixture_lines(channel: &str) -> Vec<String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let chatters = [
+        (
+            "alice",
+            "Alice",
+            "#FF4500",
+            "moderator/1",
+            "hello everyone, how's the stream going today?",
+        ),
+        (
+            "bob_the_builder",
+            "bob_the_builder",
+            "#1E90FF",
+            "subscriber/12",
+            "LUL that was amazing",
+        ),
+        (
+            "carol",
+            "Carol",
+            "#9ACD32",
+            "",
+            "can someone link the schedule? I missed the announcement earlier",
+        ),
+        (
+            "dave",
+            "Dave",
+            "#DAA520",
+            "vip/1",
+            "@alice it's going great so far",
+        ),
+        (
+            "eve",
+            "Eve",
+            "#8A2BE2",
+            "subscriber/3",
+            "this chat is moving fast today",
+        ),
+        (
+            "frank",
+            "Frank",
+            "#2E8B57",
+            "",
+            "first time catching this live, hi chat",
+        ),
+    ];
+    chatters
+        .iter()
+        .enumerate()
+        .map(|(index, (login, display, color, badges, text))| {
+            format!(
+                "@badge-info=;badges={badges};color={color};display-name={display};emotes=;id=fixture-{channel}-{index};room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
+                ts = now - (chatters.len() - index) as i64 * 4000,
+                uid = 100 + index,
+            )
+        })
+        .collect()
+}
+
+fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let _ = cx.update_window(window, |_, window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn capture(cx: &mut HeadlessAppContext, window: AnyWindowHandle, dir: &Path, name: &str) {
+    settle(cx, window);
+    let image = cx.capture_screenshot(window).expect("capture screenshot");
+    image
+        .save(dir.join(format!("{name}.png")))
+        .expect("save screenshot");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_screenshots() {
+    let output =
+        PathBuf::from(std::env::var("PEEPOCHAT_SCREENSHOT_DIR").expect("PEEPOCHAT_SCREENSHOT_DIR"));
+    std::fs::create_dir_all(&output).expect("output dir");
+    let state_dir = tempfile::tempdir().expect("state dir");
+    runtime::init().expect("runtime");
+
+    let text_system = gpui_kit::platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(AppAssets), || {
+        gpui_kit::platform::current_headless_renderer()
+    });
+    cx.allow_parking();
+
+    let state_path = state_dir.path().to_path_buf();
+    let session: Entity<Session> = cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.text_system()
+            .add_fonts(AppAssets::fonts())
+            .expect("fonts");
+        UiPrefs::init(UiStateStore::new(state_path.clone()), cx);
+        UiPrefs::update(cx, |state| state.theme_mode = ThemeMode::Dark);
+        apply_theme(
+            ThemeMode::Dark,
+            ColorScheme::Gray,
+            cx.window_appearance(),
+            None,
+            cx,
+        );
+        images::ImageStore::init(cx);
+        let session = Session::init_in(state_path, cx);
+        session.update(cx, |session, cx| {
+            session.replace_config(fixture_config(), cx)
+        });
+        session
+    });
+
+    let mut workspace = None;
+    let handle = cx
+        .open_window(
+            size(gpui_kit::px(1280.), gpui_kit::px(800.)),
+            |window, cx| {
+                let view = cx.new(|cx| Workspace::new(session.clone(), true, window, cx));
+                workspace = Some(view.clone());
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+            },
+        )
+        .expect("open window");
+    let window: AnyWindowHandle = handle.into();
+    let workspace = workspace.expect("workspace");
+
+    cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            let now = chrono::Utc::now();
+            let mut events = Vec::new();
+            for channel in ["forsen", "lirik", "xqc"] {
+                for message in parse_recent_chat_messages(&fixture_lines(channel), now) {
+                    events.push(ChatEvent::Message(Box::new(message)));
+                }
+            }
+            session.handle_read_events(events, cx);
+        })
+    });
+    capture(&mut cx, window, &output, "workspace-dark");
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("lirik") {
+            pane.update(cx, |pane, cx| pane.toggle_emote_picker(window, cx));
+        }
+    });
+    capture(&mut cx, window, &output, "emote-picker-dark");
+    let _ = cx.update_window(window, |_, window, cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("lirik") {
+            pane.update(cx, |pane, cx| pane.toggle_emote_picker(window, cx));
+        }
+    });
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
+    });
+    for (index, name) in ["appearance", "chat", "users", "notifications", "data"]
+        .iter()
+        .enumerate()
+    {
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                if let Some(dialog) = workspace.settings_dialog() {
+                    dialog.update(cx, |dialog, cx| dialog.select_tab(index, cx));
+                }
+            })
+        });
+        capture(&mut cx, window, &output, &format!("settings-{name}"));
+    }
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.close_dialog(cx));
+        UiPrefs::update(cx, |state| state.theme_mode = ThemeMode::Light);
+        apply_theme(
+            ThemeMode::Light,
+            ColorScheme::Gray,
+            window.appearance(),
+            Some(window),
+            cx,
+        );
+    });
+    capture(&mut cx, window, &output, "workspace-light");
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_add_channel(window, cx));
+    });
+    capture(&mut cx, window, &output, "add-channel-light");
+}

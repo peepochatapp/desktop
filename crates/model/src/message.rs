@@ -1,0 +1,172 @@
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Badge, ChatGif, Emote, Timestamp};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReply {
+    pub parent_message_id: String,
+    pub thread_root_message_id: String,
+    pub parent_display_name: String,
+    pub parent_user_name: String,
+    pub parent_body: String,
+    pub parent_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageFlags {
+    pub is_broadcaster: bool,
+    pub is_moderator: bool,
+    pub is_subscriber: bool,
+    pub is_vip: bool,
+    pub is_first: bool,
+    pub is_action: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub channel: String,
+    pub room_id: Option<String>,
+    pub source_room_id: Option<String>,
+    pub user_id: Option<String>,
+    pub user_name: String,
+    pub display_name: String,
+    pub text: String,
+    pub color: Option<String>,
+    pub received_at: Timestamp,
+    pub badges: Vec<Badge>,
+    pub badge_info: Vec<Badge>,
+    pub emotes: Vec<Emote>,
+    pub gifs: Vec<ChatGif>,
+    pub reply: Option<ChatReply>,
+    pub bits: Option<u64>,
+    pub deleted_at: Option<Timestamp>,
+    pub flags: MessageFlags,
+}
+
+impl ChatMessage {
+    pub fn is_shared_from_other_room(&self) -> bool {
+        match (&self.source_room_id, &self.room_id) {
+            (Some(source), Some(room)) => source != room,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeActor {
+    pub user_id: Option<String>,
+    pub user_name: String,
+    pub display_name: String,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemEventKind {
+    Subscription,
+    Raid,
+    Announcement,
+    ModAction,
+    Connection,
+    Notice,
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModActionKind {
+    Timeout,
+    Ban,
+    Untimeout,
+    Unban,
+    AnonymousTimeout,
+    AnonymousBan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemMessage {
+    pub id: String,
+    pub channel: Option<String>,
+    pub room_id: Option<String>,
+    pub text: String,
+    pub headline: String,
+    pub details: Option<String>,
+    pub details_emotes: Vec<Emote>,
+    pub received_at: Timestamp,
+    pub event: SystemEventKind,
+    pub level: SystemLevel,
+    pub accent_color: Option<String>,
+    pub msg_id: Option<String>,
+    pub ban_duration_seconds: Option<u64>,
+    pub actor: Option<NoticeActor>,
+    pub target: Option<NoticeActor>,
+    pub badges: Vec<Badge>,
+    pub mod_action_kind: Option<ModActionKind>,
+    pub viewer_count: Option<u64>,
+    pub cumulative_months: Option<u64>,
+    pub streak_months: Option<u64>,
+    pub gift_count: Option<u64>,
+    pub sub_plan: Option<String>,
+    pub announcement_theme: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineEntry {
+    Chat(Arc<ChatMessage>),
+    System(Arc<SystemMessage>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineItem {
+    pub entry: TimelineEntry,
+    pub is_historical: bool,
+}
+
+impl TimelineItem {
+    pub fn chat(message: ChatMessage, is_historical: bool) -> Self {
+        Self {
+            entry: TimelineEntry::Chat(Arc::new(message)),
+            is_historical,
+        }
+    }
+
+    pub fn system(message: SystemMessage, is_historical: bool) -> Self {
+        Self {
+            entry: TimelineEntry::System(Arc::new(message)),
+            is_historical,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match &self.entry {
+            TimelineEntry::Chat(message) => &message.id,
+            TimelineEntry::System(message) => &message.id,
+        }
+    }
+
+    pub fn received_at(&self) -> Timestamp {
+        match &self.entry {
+            TimelineEntry::Chat(message) => message.received_at,
+            TimelineEntry::System(message) => message.received_at,
+        }
+    }
+
+    pub fn as_chat(&self) -> Option<&Arc<ChatMessage>> {
+        match &self.entry {
+            TimelineEntry::Chat(message) => Some(message),
+            TimelineEntry::System(_) => None,
+        }
+    }
+}
