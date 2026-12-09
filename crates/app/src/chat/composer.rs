@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +12,10 @@ use gpui_kit::{
 use peepochat_emotes::completion::{
     ColonCompletionOptions, EmoteCompletionSearchMode, EmoteTabCompleterState,
     apply_emote_suggestion, find_colon_emote_suggestions, find_tab_emote_matches,
-    insert_emote_at_end, is_tab_state_current, next_suggestion_index, prev_suggestion_index,
-    tab_complete,
+    get_word_at_cursor, insert_emote_at_end, is_tab_state_current, next_suggestion_index,
+    prev_suggestion_index, tab_complete,
 };
+use peepochat_irc::chatters::{CHATTER_COMPLETION_MAX, ChatterSuggestion, chatter_suggestions};
 use peepochat_model::{CatalogEmote, ChatReply};
 use peepochat_twitch::commands::completion::{
     CommandCompleterState, SuggestionDirection, apply_command_suggestion, find_command_suggestions,
@@ -47,6 +49,13 @@ struct ColonState {
     current: usize,
 }
 
+#[derive(Default)]
+struct ChatterState {
+    suggestions: Vec<ChatterSuggestion>,
+    replace_range: Option<std::ops::Range<usize>>,
+    current: usize,
+}
+
 pub enum ComposerEvent {
     OpenEmotePicker,
     ReplyChanged,
@@ -62,6 +71,7 @@ pub struct Composer {
     notice_task: Option<Task<()>>,
     colon: ColonState,
     command: CommandCompleterState,
+    chatter: ChatterState,
     suggestion_scroll: ScrollHandle,
     history: SentHistory,
     tab: Option<EmoteTabCompleterState>,
@@ -124,6 +134,7 @@ impl Composer {
             notice_task: None,
             colon: ColonState::default(),
             command: CommandCompleterState::default(),
+            chatter: ChatterState::default(),
             suggestion_scroll: ScrollHandle::new(),
             history: SentHistory::default(),
             tab: None,
@@ -233,6 +244,7 @@ impl Composer {
 
     fn refresh_completers(&mut self, cx: &mut Context<Self>) {
         self.refresh_command(cx);
+        self.refresh_chatter(cx);
         self.refresh_colon(cx);
     }
 
@@ -290,6 +302,79 @@ impl Composer {
             direction,
         );
         self.suggestion_scroll.scroll_to_item(self.command.current);
+        cx.notify();
+    }
+
+    fn nicknames(&self, cx: &App) -> HashMap<String, String> {
+        self.session
+            .read(cx)
+            .config()
+            .nicknames
+            .entries
+            .iter()
+            .map(|entry| (entry.login.to_lowercase(), entry.nickname.clone()))
+            .collect()
+    }
+
+    fn refresh_chatter(&mut self, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value();
+        let cursor = self.input.read(cx).cursor();
+        let Some(word) =
+            get_word_at_cursor(&value, cursor).filter(|word| word.word.starts_with('@'))
+        else {
+            if !self.chatter.suggestions.is_empty() || self.chatter.replace_range.is_some() {
+                self.chatter = ChatterState::default();
+                cx.notify();
+            }
+            return;
+        };
+        let query = word.word[1..].trim_end_matches(' ');
+        let nicknames = self.nicknames(cx);
+        let suggestions = chatter_suggestions(
+            &self.room.read(cx).chatters,
+            query,
+            &nicknames,
+            |_| false,
+            CHATTER_COMPLETION_MAX,
+        );
+        let previous = self
+            .chatter
+            .suggestions
+            .first()
+            .map(|suggestion| suggestion.login.clone());
+        let current =
+            if suggestions.first().map(|suggestion| &suggestion.login) == previous.as_ref() {
+                self.chatter
+                    .current
+                    .min(suggestions.len().saturating_sub(1))
+            } else {
+                self.suggestion_scroll.scroll_to_item(0);
+                0
+            };
+        self.chatter = ChatterState {
+            suggestions,
+            replace_range: Some(word.range),
+            current,
+        };
+        cx.notify();
+    }
+
+    fn apply_chatter(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(suggestion) = self.chatter.suggestions.get(index).cloned() else {
+            return;
+        };
+        let value = self.input.read(cx).value().to_string();
+        let applied = apply_emote_suggestion(
+            &value,
+            self.chatter.replace_range.clone(),
+            &suggestion.mention_value(),
+            true,
+        );
+        self.chatter = ChatterState::default();
+        self.tab = None;
+        self.set_text(applied.value, applied.caret, window, cx);
+        self.chatter = ChatterState::default();
+        self.focus(window, cx);
         cx.notify();
     }
 
@@ -367,32 +452,29 @@ impl Composer {
         if query.is_empty() {
             return Vec::new();
         }
-        let query = query.to_lowercase();
-        let room = self.room.read(cx);
-        let mut names: Vec<&String> = room
-            .chatters
-            .iter()
-            .filter(|name| name.to_lowercase().starts_with(&query))
-            .collect();
-        names.sort_by_key(|name| name.to_lowercase());
-        names.dedup();
-        names
-            .into_iter()
-            .take(TAB_MATCH_LIMIT)
-            .map(|name| {
-                Arc::new(CatalogEmote {
-                    id: format!("chatter:{name}"),
-                    code: format!("{prefix}{name}"),
-                    provider: peepochat_model::EmoteProvider::Twitch,
-                    image: peepochat_model::EmoteImage::single(String::new()),
-                    zero_width: false,
-                    listed: true,
-                    animated: None,
-                    owner: None,
-                    aliases: Vec::new(),
-                })
+        let nicknames = self.nicknames(cx);
+        chatter_suggestions(
+            &self.room.read(cx).chatters,
+            query,
+            &nicknames,
+            |_| false,
+            TAB_MATCH_LIMIT,
+        )
+        .into_iter()
+        .map(|suggestion| {
+            Arc::new(CatalogEmote {
+                id: format!("chatter:{}", suggestion.login),
+                code: format!("{prefix}{}", suggestion.mention),
+                provider: peepochat_model::EmoteProvider::Twitch,
+                image: peepochat_model::EmoteImage::single(String::new()),
+                zero_width: false,
+                listed: true,
+                animated: None,
+                owner: None,
+                aliases: Vec::new(),
             })
-            .collect()
+        })
+        .collect()
     }
 
     fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,6 +484,7 @@ impl Composer {
             return;
         }
         let colon_open = !self.colon.suggestions.is_empty();
+        let chatter_open = !self.chatter.suggestions.is_empty();
         let command_list_open = self.command_list_open();
         match key {
             "tab" if !modifiers.control && !modifiers.alt => {
@@ -410,6 +493,9 @@ impl Composer {
                 if should_complete_command_on_submit(&value, &self.command) {
                     let index = self.command.current;
                     self.apply_command(index, window, cx);
+                } else if chatter_open {
+                    let index = self.chatter.current;
+                    self.apply_chatter(index, window, cx);
                 } else if colon_open {
                     let index = self.colon.current;
                     self.apply_colon(index, window, cx);
@@ -424,6 +510,20 @@ impl Composer {
             "down" if command_list_open && !modifiers.modified() => {
                 cx.stop_propagation();
                 self.move_command(SuggestionDirection::Next, cx);
+            }
+            "up" if chatter_open && !modifiers.modified() => {
+                cx.stop_propagation();
+                self.chatter.current =
+                    prev_suggestion_index(self.chatter.current, self.chatter.suggestions.len());
+                self.suggestion_scroll.scroll_to_item(self.chatter.current);
+                cx.notify();
+            }
+            "down" if chatter_open && !modifiers.modified() => {
+                cx.stop_propagation();
+                self.chatter.current =
+                    next_suggestion_index(self.chatter.current, self.chatter.suggestions.len());
+                self.suggestion_scroll.scroll_to_item(self.chatter.current);
+                cx.notify();
             }
             "up" if colon_open && !modifiers.modified() => {
                 cx.stop_propagation();
@@ -471,7 +571,11 @@ impl Composer {
                 self.set_text(recalled, caret, window, cx);
             }
             "escape" if !modifiers.modified() => {
-                if colon_open {
+                if chatter_open {
+                    cx.stop_propagation();
+                    self.chatter = ChatterState::default();
+                    cx.notify();
+                } else if colon_open {
                     cx.stop_propagation();
                     self.colon = ColonState::default();
                     cx.notify();
@@ -490,6 +594,11 @@ impl Composer {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chatter.suggestions.is_empty() {
+            let index = self.chatter.current;
+            self.apply_chatter(index, window, cx);
+            return;
+        }
         if !self.colon.suggestions.is_empty() {
             let index = self.colon.current;
             self.apply_colon(index, window, cx);
@@ -565,6 +674,9 @@ impl Composer {
     }
 
     fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.chatter.suggestions.is_empty() {
+            return Some(self.render_chatter_suggestions(cx));
+        }
         if !self.colon.suggestions.is_empty() {
             return Some(self.render_emote_suggestions(cx));
         }
@@ -619,6 +731,58 @@ impl Composer {
             });
         suggestion_popup("emote-suggestions", &palette)
             .child(suggestion_list("emote-suggestion-list", &self.suggestion_scroll).children(rows))
+            .into_any_element()
+    }
+
+    fn render_chatter_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let current = self.chatter.current;
+        let rows = self
+            .chatter
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                let secondary = match &suggestion.nickname {
+                    Some(_) => Some(format!("({})", suggestion.login)),
+                    None if suggestion.display_name.to_lowercase() != suggestion.login => {
+                        Some(suggestion.login.clone())
+                    }
+                    None => None,
+                };
+                suggestion_row(
+                    SharedString::from(format!("chatter-suggestion-{index}")),
+                    index == current,
+                    &palette,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.apply_chatter(index, window, cx)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(
+                            suggestion
+                                .nickname
+                                .clone()
+                                .unwrap_or_else(|| suggestion.display_name.clone()),
+                        ),
+                )
+                .children(secondary.map(|secondary| {
+                    div()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .tw_text_xs()
+                        .text_color(palette.muted_foreground)
+                        .child(secondary)
+                }))
+            });
+        suggestion_popup("chatter-suggestions", &palette)
+            .child(
+                suggestion_list("chatter-suggestion-list", &self.suggestion_scroll).children(rows),
+            )
             .into_any_element()
     }
 

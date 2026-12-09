@@ -213,6 +213,15 @@ fn render_screenshots() {
     });
     capture(&mut cx, window, &output, "composer-dark");
     let _ = cx.update_window(window, |_, window, cx| {
+        for (login, draft) in [("forsen", "hey @"), ("lirik", "@ca"), ("xqc", "nice :LU")] {
+            if let Some(pane) = workspace.read(cx).pane_for(login) {
+                let composer = pane.read(cx).composer().clone();
+                composer.update(cx, |composer, cx| composer.set_draft(draft, window, cx));
+            }
+        }
+    });
+    capture(&mut cx, window, &output, "composer-suggestions-dark");
+    let _ = cx.update_window(window, |_, window, cx| {
         for login in ["lirik", "xqc", "forsen"] {
             if let Some(pane) = workspace.read(cx).pane_for(login) {
                 let composer = pane.read(cx).composer().clone();

@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use peepochat_config::AppConfig;
 use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_emotes::picker::EmotePickerPlatform;
+use peepochat_irc::chatters::{ChatterIndex, ChatterSighting};
 use peepochat_irc::timeline::{
     ClearChatOptions, DeletedMessagesBehavior as TimelineDeletedBehavior, DisconnectTimelineAnchor,
     Timeline,
@@ -18,7 +19,6 @@ use peepochat_model::{
 };
 use peepochat_twitch::badges::BadgeCatalog;
 
-const MAX_CHATTERS: usize = 1000;
 const MAX_CHATTER_COLORS: usize = 5000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,11 +50,20 @@ pub struct Room {
     pub disconnect_anchor: Option<DisconnectTimelineAnchor>,
     pub has_unread: bool,
     pub has_mention: bool,
-    pub chatters: IndexSet<String>,
+    pub chatters: ChatterIndex,
     pub chatter_colors: Rc<RefCell<IndexMap<String, String>>>,
 }
 
 impl EventEmitter<RoomEvent> for Room {}
+
+fn sighting(message: &ChatMessage) -> ChatterSighting<'_> {
+    ChatterSighting {
+        user_id: message.user_id.as_deref(),
+        login: &message.user_name,
+        display_name: &message.display_name,
+        color: message.color.as_deref(),
+    }
+}
 
 pub fn timeline_behavior(
     behavior: peepochat_config::DeletedMessagesBehavior,
@@ -88,7 +97,7 @@ impl Room {
             disconnect_anchor: None,
             has_unread: false,
             has_mention: false,
-            chatters: IndexSet::new(),
+            chatters: ChatterIndex::new(),
             chatter_colors: Rc::default(),
         }
     }
@@ -106,7 +115,7 @@ impl Room {
         cx: &mut Context<Self>,
     ) {
         let mentions_self = self_login.is_some_and(|login| message_mentions(&message, login));
-        self.note_chatter(&message.display_name);
+        self.chatters.note(sighting(&message));
         self.note_color(&message.user_name, message.color.as_deref());
         let result = self.timeline.push_live(TimelineItem::chat(message, false));
         if result.added_count == 0 {
@@ -114,17 +123,6 @@ impl Room {
         }
         cx.emit(RoomEvent::MessageReceived { mentions_self });
         cx.notify();
-    }
-
-    pub fn note_chatter(&mut self, display_name: &str) {
-        if display_name.is_empty() {
-            return;
-        }
-        self.chatters.shift_remove(display_name);
-        self.chatters.insert(display_name.to_owned());
-        if self.chatters.len() > MAX_CHATTERS {
-            self.chatters.shift_remove_index(0);
-        }
     }
 
     fn note_color(&mut self, login: &str, color: Option<&str>) {
@@ -144,13 +142,14 @@ impl Room {
     }
 
     pub fn note_historical_chatters(&mut self, items: &[TimelineItem]) {
-        for item in items.iter().rev() {
-            if self.chatters.len() >= MAX_CHATTERS {
-                break;
-            }
-            let TimelineEntry::Chat(message) = &item.entry else {
-                continue;
-            };
+        let messages: Vec<&ChatMessage> = items
+            .iter()
+            .filter_map(|item| match &item.entry {
+                TimelineEntry::Chat(message) => Some(message.as_ref()),
+                TimelineEntry::System(_) => None,
+            })
+            .collect();
+        for message in messages.iter().rev() {
             if !self
                 .chatter_colors
                 .borrow()
@@ -158,10 +157,9 @@ impl Room {
             {
                 self.note_color(&message.user_name, message.color.as_deref());
             }
-            if !message.display_name.is_empty() && !self.chatters.contains(&message.display_name) {
-                self.chatters.shift_insert(0, message.display_name.clone());
-            }
         }
+        self.chatters
+            .note_historical(messages.iter().map(|message| sighting(message)));
     }
 
     pub fn push_system(&mut self, message: SystemMessage, cx: &mut Context<Self>) {
