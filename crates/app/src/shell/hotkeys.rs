@@ -157,7 +157,9 @@ impl Workspace {
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleDoNotDisturb, _, cx| {
-                    workspace.toggle_do_not_disturb(cx)
+                    if workspace.surface().is_none() {
+                        workspace.toggle_do_not_disturb(cx);
+                    }
                 }));
         select_entries!(
             element,
@@ -266,10 +268,7 @@ impl Workspace {
         });
     }
 
-    fn toggle_do_not_disturb(&mut self, cx: &mut Context<Self>) {
-        if self.surface().is_some() {
-            return;
-        }
+    pub(super) fn toggle_do_not_disturb(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.config(cx).highlights.do_not_disturb_enabled;
         self.update_config(cx, |config| {
             let mut next = config.clone();

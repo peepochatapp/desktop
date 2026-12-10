@@ -690,7 +690,7 @@ impl Workspace {
         position: gpui_kit::Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.menu = if let Some(split_id) = key.strip_prefix(SPLIT_ORDER_PREFIX) {
+        let menu = if let Some(split_id) = key.strip_prefix(SPLIT_ORDER_PREFIX) {
             Some(WorkspaceMenu::Split {
                 split_id: split_id.to_owned(),
                 position,
@@ -702,7 +702,7 @@ impl Workspace {
                     position,
                 })
         };
-        cx.notify();
+        self.set_menu(menu, cx);
     }
 
     fn mark_read(&self, logins: &[String], cx: &mut App) {
@@ -722,10 +722,7 @@ impl Workspace {
         let dismiss = {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |workspace, cx| {
-                    workspace.menu = None;
-                    cx.notify();
-                });
+                let _ = weak.update(cx, |workspace, cx| workspace.close_menu(cx));
             }
         };
         let config = self.config(cx).clone();
@@ -736,7 +733,8 @@ impl Workspace {
                 .is_some_and(|room| room.read(cx).has_unread || room.read(cx).has_mention)
         };
         match menu {
-            WorkspaceMenu::Account { position } => self.render_account_menu(*position, cx),
+            WorkspaceMenu::Account => self.render_account_card(cx),
+            WorkspaceMenu::App => self.render_app_menu(cx),
             WorkspaceMenu::Channel { login, position } => {
                 let channel = config
                     .twitch

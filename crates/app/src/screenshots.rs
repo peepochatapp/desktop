@@ -182,6 +182,40 @@ fn render_screenshots() {
     });
     capture(&mut cx, window, &output, "workspace-dark");
 
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_menu(Some(crate::shell::WorkspaceMenu::App), cx)
+        });
+    });
+    capture(&mut cx, window, &output, "app-menu-dark");
+
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.close_menu(cx);
+            workspace.update_config(cx, |config| {
+                peepochat_config::ops::set_active_channel(config, "pokimane")
+            });
+        });
+        session.update(cx, |session, cx| {
+            let now = chrono::Utc::now();
+            let events = parse_recent_chat_messages(&fixture_lines("pokimane"), now)
+                .into_iter()
+                .map(|message| ChatEvent::Message(Box::new(message)))
+                .collect();
+            session.handle_read_events(events, cx);
+        });
+    });
+    capture(&mut cx, window, &output, "single-channel-dark");
+
+    cx.update(|cx| {
+        let split = session.read(cx).config().layout.splits[0].id.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.update_config(cx, |config| {
+                peepochat_config::ops::select_split(config, &split)
+            });
+        });
+    });
+
     let _ = cx.update_window(window, |_, window, cx| {
         if let Some(pane) = workspace.read(cx).pane_for("lirik") {
             let composer = pane.read(cx).composer().clone();

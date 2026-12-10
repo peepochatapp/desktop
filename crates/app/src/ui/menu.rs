@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
-    Anchor, AnyElement, App, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
+    Anchor, AnyElement, App, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
     RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
     prelude::FluentBuilder, px,
 };
@@ -70,6 +70,7 @@ pub struct Menu {
     entries: Vec<MenuEntry>,
     width: Pixels,
     on_dismiss: MenuAction,
+    trigger: Option<Bounds<Pixels>>,
 }
 
 impl Menu {
@@ -82,11 +83,17 @@ impl Menu {
             entries: Vec::new(),
             width: px(192.),
             on_dismiss: Rc::new(on_dismiss),
+            trigger: None,
         }
     }
 
     pub fn width(mut self, width: Pixels) -> Self {
         self.width = width;
+        self
+    }
+
+    pub fn trigger(mut self, bounds: Bounds<Pixels>) -> Self {
+        self.trigger = Some(bounds);
         self
     }
 
@@ -103,6 +110,7 @@ impl Menu {
     pub fn render(self, cx: &App) -> AnyElement {
         let palette = *cx.palette();
         let dismiss = self.on_dismiss.clone();
+        let trigger = self.trigger;
         let mut panel = div()
             .id(self.id.clone())
             .occlude()
@@ -118,7 +126,11 @@ impl Menu {
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
             .shadow_md()
-            .on_mouse_down_out(move |_, window, cx| dismiss(window, cx));
+            .on_mouse_down_out(move |event, window, cx| {
+                if !trigger.is_some_and(|bounds| bounds.contains(&event.position)) {
+                    dismiss(window, cx);
+                }
+            });
         for (index, entry) in self.entries.into_iter().enumerate() {
             let id = SharedString::from(format!("{}-{index}", self.id));
             panel = match entry {

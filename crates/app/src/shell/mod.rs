@@ -1,9 +1,10 @@
+mod account_menu;
 pub mod hotkeys;
 mod sidebar;
 mod split;
 mod title_bar;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -44,9 +45,8 @@ pub enum WorkspaceMenu {
         split_id: String,
         position: Point<Pixels>,
     },
-    Account {
-        position: Point<Pixels>,
-    },
+    Account,
+    App,
 }
 
 #[derive(Clone)]
@@ -108,6 +108,8 @@ pub struct Workspace {
     next_toast_id: u64,
     toast_tasks: HashMap<u64, Task<()>>,
     bounds_task: Option<Task<()>>,
+    account_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    logo_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -164,6 +166,8 @@ impl Workspace {
             next_toast_id: 0,
             toast_tasks: HashMap::new(),
             bounds_task: None,
+            account_bounds: Rc::default(),
+            logo_bounds: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -173,6 +177,15 @@ impl Workspace {
         let visible = self.sidebar_visible;
         UiPrefs::update(cx, |state| state.sidebar_visible = visible);
         cx.notify();
+    }
+
+    pub(crate) fn set_menu(&mut self, menu: Option<WorkspaceMenu>, cx: &mut Context<Self>) {
+        self.menu = menu;
+        cx.notify();
+    }
+
+    pub(crate) fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.set_menu(None, cx);
     }
 
     fn schedule_bounds_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -671,7 +684,7 @@ impl Render for Workspace {
         root.relative()
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .bg(palette.background)
             .text_color(palette.foreground)
             .font_family(UI_FONT_FAMILY)
@@ -679,15 +692,15 @@ impl Render for Workspace {
             .when_some(cursor, |this, cursor| this.cursor(cursor))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .children(sidebar)
+            .child(title_bar)
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(title_bar)
+                    .children(sidebar)
                     .child(
                         div()
                             .relative()

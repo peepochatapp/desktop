@@ -27,6 +27,7 @@ gpui_kit::assets::icon_assets!(
         Archive,
         ArrowRightLeft,
         AtSign,
+        BellOff,
         CalendarDays,
         CheckCheck,
         CircleDot,
