@@ -13,7 +13,7 @@ use crate::session::AuthState;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
 use crate::ui::menu::{capture_bounds, popover_at};
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 impl Workspace {
@@ -59,6 +59,7 @@ impl Workspace {
                 .absolute()
                 .inset_0()
                 .size_full()
+                .rounded_t(RADIUS_LG_INNER)
         });
         let card = div()
             .id("account-card")
@@ -76,6 +77,7 @@ impl Workspace {
                     .relative()
                     .h(px(104.))
                     .overflow_hidden()
+                    .rounded_t(RADIUS_LG_INNER)
                     .bg(linear_gradient(
                         135.,
                         linear_color_stop(palette.primary.opacity(0.45), 0.),

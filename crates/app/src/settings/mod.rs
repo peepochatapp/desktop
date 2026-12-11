@@ -488,6 +488,7 @@ impl SettingsDialog {
             .flex_col()
             .border_r_1()
             .border_color(palette.border)
+            .rounded_l(px(14.))
             .bg(palette.sidebar)
             .child(
                 div()

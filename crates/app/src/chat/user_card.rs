@@ -13,7 +13,7 @@ use super::presentation::format_timestamp;
 use super::row::{RowEnv, UserTarget, lucide};
 use crate::session::{Room, Session};
 use crate::theme::{ActivePalette, mono_font};
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 
 const RECENT_LIMIT: usize = 30;
 
@@ -238,6 +238,7 @@ impl UserCard {
             .gap_1()
             .border_t_1()
             .border_color(palette.border)
+            .rounded_b(RADIUS_LG_INNER)
             .bg(palette.muted.opacity(0.35))
             .px_3()
             .py_2()
@@ -380,6 +381,7 @@ impl Render for UserCard {
             .h(px(128.))
             .flex_shrink_0()
             .overflow_hidden()
+            .rounded_t(RADIUS_LG_INNER)
             .bg(linear_gradient(
                 160.,
                 linear_color_stop(palette.primary.opacity(0.4), 0.),

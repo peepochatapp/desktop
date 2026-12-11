@@ -1,4 +1,4 @@
-use gpui_kit::{Styled, px, relative, rems};
+use gpui_kit::{Pixels, Styled, px, relative, rems};
 
 pub trait TailwindText: Styled + Sized {
     fn tw_text_xs(self) -> Self {
@@ -21,6 +21,8 @@ pub trait TailwindText: Styled + Sized {
 }
 
 impl<T: Styled> TailwindText for T {}
+
+pub const RADIUS_LG_INNER: Pixels = px(9.);
 
 pub trait ShadcnRadius: Styled + Sized {
     fn tw_rounded_sm(self) -> Self {

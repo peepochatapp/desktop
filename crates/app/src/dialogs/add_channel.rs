@@ -254,12 +254,14 @@ impl AddChannelDialog {
             .iter()
             .map(|channel| channel.login.clone())
             .collect();
+        let is_last = index + 1 == self.rows.len();
         let row_shell = |id: String| {
             let hover_key = key.clone();
             div()
                 .id(SharedString::from(id))
                 .flex()
                 .w_full()
+                .when(is_last, |this| this.rounded_b(px(14.)))
                 .items_center()
                 .gap_3()
                 .px_4()

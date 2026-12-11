@@ -1,7 +1,7 @@
 use gpui_kit::{
     Anchor, AnyElement, AppContext, ClickEvent, Context, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px, svg,
+    div, prelude::FluentBuilder, px, svg,
 };
 use peepochat_config::quick_actions::move_message_quick_action;
 use peepochat_config::{
@@ -23,7 +23,7 @@ use crate::ui::button::Button;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::slider::Slider;
 use crate::ui::switch::Switch;
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 
 const DELETED_OPTIONS: [(DeletedMessagesBehavior, &str); 3] = [
     (DeletedMessagesBehavior::Remove, "Remove from list"),
@@ -254,12 +254,16 @@ impl SettingsDialog {
         let palette = *cx.palette();
         let (can_delete, can_moderate) = permissions(config);
         let actions = config.chat.message_quick_actions.clone();
+        let visible: Vec<_> = actions
+            .order
+            .iter()
+            .copied()
+            .filter(|id| is_visible(quick_action_meta(*id).2, can_delete, can_moderate))
+            .collect();
+        let count = visible.len();
         let mut rows = Vec::new();
-        for id in actions.order.iter().copied() {
-            let (title, icon, requirement) = quick_action_meta(id);
-            if !is_visible(requirement, can_delete, can_moderate) {
-                continue;
-            }
+        for (index, id) in visible.into_iter().enumerate() {
+            let (title, icon, _) = quick_action_meta(id);
             let session = self.session.clone();
             let drop_session = self.session.clone();
             rows.push(
@@ -274,7 +278,8 @@ impl SettingsDialog {
                     .py_2p5()
                     .pr_3()
                     .pl_1p5()
-                    .bg(palette.background)
+                    .when(index == 0, |this| this.rounded_t(RADIUS_LG_INNER))
+                    .when(index + 1 == count, |this| this.rounded_b(RADIUS_LG_INNER))
                     .drag_over::<QuickActionDrag>(move |style, _, _, _| {
                         style.bg(palette.primary.opacity(0.06))
                     })

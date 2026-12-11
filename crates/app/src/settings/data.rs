@@ -20,7 +20,7 @@ use crate::runtime;
 use crate::session::NoticeLevel;
 use crate::theme::{ActivePalette, apply_theme};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, surface};
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 use crate::ui_state::{UiPrefs, UiState};
 
 const BACKUP_EXTRAS_FILE_NAME: &str = "backup-extras.json";
@@ -467,6 +467,7 @@ impl SettingsDialog {
                     .border_t_1()
                     .border_color(palette.border)
                     .bg(palette.muted.opacity(0.2))
+                    .rounded_b(RADIUS_LG_INNER)
                     .p_3()
                     .child(summary_label("What's included", cx))
                     .child(included)
@@ -520,6 +521,7 @@ impl SettingsDialog {
                         .border_t_1()
                         .border_color(palette.border)
                         .bg(palette.muted.opacity(0.2))
+                        .rounded_b(RADIUS_LG_INNER)
                         .px_3()
                         .py_2p5()
                         .child(
@@ -672,6 +674,7 @@ impl SettingsDialog {
                         .border_t_1()
                         .border_color(palette.destructive.opacity(0.2))
                         .bg(palette.destructive.opacity(0.05))
+                        .rounded_b(RADIUS_LG_INNER)
                         .px_3()
                         .py_2p5()
                         .child(

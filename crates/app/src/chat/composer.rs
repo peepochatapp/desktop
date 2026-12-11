@@ -35,7 +35,7 @@ use crate::theme::ActivePalette;
 use crate::ui::button::{shine_surface, surface};
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::motion;
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 
 mod modes;
 
@@ -838,7 +838,11 @@ impl Composer {
                 )
             });
         suggestion_popup("emote-suggestions", &palette)
-            .child(suggestion_list("emote-suggestion-list", &self.suggestion_scroll).children(rows))
+            .child(suggestion_list(
+                "emote-suggestion-list",
+                &self.suggestion_scroll,
+                rows,
+            ))
             .into_any_element()
     }
 
@@ -888,9 +892,11 @@ impl Composer {
                 }))
             });
         suggestion_popup("chatter-suggestions", &palette)
-            .child(
-                suggestion_list("chatter-suggestion-list", &self.suggestion_scroll).children(rows),
-            )
+            .child(suggestion_list(
+                "chatter-suggestion-list",
+                &self.suggestion_scroll,
+                rows,
+            ))
             .into_any_element()
     }
 
@@ -955,10 +961,11 @@ impl Composer {
         suggestion_popup("command-suggestions", &palette)
             .children(hint)
             .when(!rows.is_empty(), |this| {
-                this.child(
-                    suggestion_list("command-suggestion-list", &self.suggestion_scroll)
-                        .children(rows),
-                )
+                this.child(suggestion_list(
+                    "command-suggestion-list",
+                    &self.suggestion_scroll,
+                    rows,
+                ))
             })
             .into_any_element()
     }
@@ -983,16 +990,22 @@ fn suggestion_popup(id: &'static str, palette: &crate::theme::Palette) -> Statef
         .shadow_md()
 }
 
-fn suggestion_list(id: &'static str, scroll: &ScrollHandle) -> Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .py_1()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
+fn suggestion_list(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    rows: impl IntoIterator<Item = impl IntoElement>,
+) -> gpui_kit::Div {
+    div().flex_1().min_h_0().flex().flex_col().py_1().child(
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .children(rows),
+    )
 }
 
 fn suggestion_row(
@@ -1039,7 +1052,7 @@ impl Composer {
                 div()
                     .absolute()
                     .inset_0()
-                    .tw_rounded_lg()
+                    .rounded(RADIUS_LG_INNER)
                     .bg(palette.input.opacity(0.3)),
             )
             .child(
