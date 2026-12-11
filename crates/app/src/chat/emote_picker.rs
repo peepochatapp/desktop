@@ -4,9 +4,9 @@ use std::sync::Arc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, list,
-    prelude::FluentBuilder, px, svg,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, list, prelude::FluentBuilder, px, svg,
 };
 use peepochat_emotes::picker::{
     EmotePickerPlatform, default_picker_selection, emote_picker_cell_width_px,
@@ -18,6 +18,7 @@ use crate::chat::row::lucide;
 use crate::images::remote_image;
 use crate::session::Room;
 use crate::theme::{ActivePalette, Palette};
+use crate::ui::menu::{self, TriggerBounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const PICKER_WIDTH: f32 = 376.;
@@ -48,6 +49,7 @@ pub struct EmotePicker {
     catalog_version: Option<u64>,
     rows: Vec<Vec<Arc<CatalogEmote>>>,
     list: ListState,
+    trigger: TriggerBounds,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -130,7 +132,12 @@ fn icon_image(
 }
 
 impl EmotePicker {
-    pub fn new(room: Entity<Room>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        room: Entity<Room>,
+        trigger: TriggerBounds,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
         search.update(cx, |input, cx| input.focus(window, cx));
         let subscriptions = vec![
@@ -157,6 +164,7 @@ impl EmotePicker {
             catalog_version: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
+            trigger,
             _subscriptions: subscriptions,
         };
         picker.rebuild(true, cx);
@@ -537,7 +545,11 @@ impl Render for EmotePicker {
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
             .shadow_md()
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(EmotePickerEvent::Dismiss)))
+            .on_mouse_down_out(cx.listener(|picker, event: &MouseDownEvent, _, cx| {
+                if !menu::contains(&picker.trigger, event.position) {
+                    cx.emit(EmotePickerEvent::Dismiss)
+                }
+            }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(body)
             .child(

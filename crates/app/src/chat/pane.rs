@@ -32,7 +32,9 @@ use crate::images::{ImageStore, remote_image};
 use crate::session::{Room, RoomStatus, Session, SessionEvent};
 use crate::theme::{ActivePalette, resolve_font_family};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, popover_at, popup_at};
+use crate::ui::menu::{
+    Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at, popup_at,
+};
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -121,6 +123,7 @@ enum PaneMenu {
     Timeout {
         message: Arc<ChatMessage>,
         position: Point<Pixels>,
+        trigger: Option<Bounds<Pixels>>,
     },
 }
 
@@ -163,6 +166,7 @@ pub struct ChatPane {
     row_ids: Vec<SharedString>,
     selection_pointer: Option<Point<Pixels>>,
     messages_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    options_trigger: TriggerBounds,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -249,6 +253,7 @@ impl ChatPane {
             row_ids: Vec::new(),
             selection_pointer: None,
             messages_bounds: Rc::default(),
+            options_trigger: TriggerBounds::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -288,7 +293,8 @@ impl ChatPane {
             return false;
         }
         let room = self.room.clone();
-        let picker = cx.new(|cx| EmotePicker::new(room, window, cx));
+        let trigger = self.composer.read(cx).emote_trigger();
+        let picker = cx.new(|cx| EmotePicker::new(room, trigger, window, cx));
         cx.subscribe_in(
             &picker,
             window,
@@ -361,10 +367,19 @@ impl ChatPane {
             let weak = weak.clone();
             move |message: Arc<ChatMessage>,
                   position: Point<Pixels>,
+                  trigger: Option<Bounds<Pixels>>,
                   _: &mut Window,
                   cx: &mut App| {
                 let _ = weak.update(cx, |pane, cx| {
-                    pane.menu = Some(PaneMenu::Timeout { message, position });
+                    let open = matches!(
+                        &pane.menu,
+                        Some(PaneMenu::Timeout { message: current, .. }) if current.id == message.id
+                    );
+                    pane.menu = (!open).then_some(PaneMenu::Timeout {
+                        message,
+                        position,
+                        trigger,
+                    });
                     cx.notify();
                 });
             }
@@ -1073,12 +1088,16 @@ impl ChatPane {
                         )
                     })
                     .child(
-                        icon_button("pane-options", "ellipsis").on_click(cx.listener(
-                            |pane, event: &gpui_kit::ClickEvent, _, cx| {
-                                pane.menu = Some(PaneMenu::Options(event.position()));
+                        icon_button("pane-options", "ellipsis")
+                            .relative()
+                            .child(capture_bounds(self.options_trigger.clone()))
+                            .on_click(cx.listener(|pane, event: &gpui_kit::ClickEvent, _, cx| {
+                                pane.menu = match pane.menu {
+                                    Some(PaneMenu::Options(_)) => None,
+                                    _ => Some(PaneMenu::Options(event.position())),
+                                };
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .when(self.removable, |this| {
                         this.child(icon_button("pane-remove", "x").on_click(cx.listener(
@@ -1194,6 +1213,7 @@ impl ChatPane {
                 let channel_url = format!("https://www.twitch.tv/{login}");
                 let logs_url = format!("{CHATLOGS_URL}/?channel={login}");
                 let menu = Menu::new("pane-options-menu", dismiss)
+                    .trigger(self.options_trigger.get())
                     .entry(MenuItem::new("Reload emotes", reload).icon("refresh-ccw"))
                     .separator()
                     .entry(
@@ -1207,8 +1227,13 @@ impl ChatPane {
                     .render(cx);
                 Some(popup_at(*position, Anchor::TopRight, menu))
             }
-            PaneMenu::Timeout { message, position } => {
+            PaneMenu::Timeout {
+                message,
+                position,
+                trigger,
+            } => {
                 let mut menu = Menu::new("timeout-menu", dismiss)
+                    .trigger(*trigger)
                     .width(px(160.))
                     .entry(MenuEntry::Label("Timeout".into()));
                 for (label, seconds) in TIMEOUT_PRESETS {

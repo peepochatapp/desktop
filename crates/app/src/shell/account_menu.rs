@@ -4,7 +4,7 @@ use gpui_kit::{
     linear_gradient, point, prelude::FluentBuilder, px,
 };
 
-use super::title_bar::{capture_bounds, icon_button};
+use super::title_bar::icon_button;
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
@@ -12,7 +12,7 @@ use crate::images::remote_image;
 use crate::session::AuthState;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
-use crate::ui::menu::popover_at;
+use crate::ui::menu::{capture_bounds, popover_at};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 impl Workspace {

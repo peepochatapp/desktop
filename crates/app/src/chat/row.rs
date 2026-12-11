@@ -36,6 +36,7 @@ use super::selection::ChatSelection;
 use crate::images::{ImageStore, remote_image};
 use crate::theme::{Palette, parse_hex_color};
 use crate::ui::button::surface;
+use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub fn lucide(name: &str) -> Icon {
@@ -53,8 +54,15 @@ pub type UserHandler = Box<dyn Fn(UserTarget, gpui_kit::Point<Pixels>, &mut Wind
 pub type MessageHandler = Box<dyn Fn(Arc<ChatMessage>, &mut Window, &mut App)>;
 pub type BanHandler = Box<dyn Fn(Arc<ChatMessage>, Option<u64>, &mut Window, &mut App)>;
 pub type AutomodHandler = Box<dyn Fn(Arc<AutomodHeldMessage>, bool, &mut Window, &mut App)>;
-pub type MessageMenuHandler =
-    Box<dyn Fn(Arc<ChatMessage>, gpui_kit::Point<Pixels>, &mut Window, &mut App)>;
+pub type MessageMenuHandler = Box<
+    dyn Fn(
+        Arc<ChatMessage>,
+        gpui_kit::Point<Pixels>,
+        Option<gpui_kit::Bounds<Pixels>>,
+        &mut Window,
+        &mut App,
+    ),
+>;
 
 const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 
@@ -906,14 +914,25 @@ impl RowEnv {
                             .into_any_element(),
                     )
                 }
-                MessageQuickActionId::Timeout if config.timeout_enabled && can_ban => buttons.push(
-                    button("clock", "timeout", false)
-                        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
-                            cx.stop_propagation();
-                            (callbacks.timeout_menu)(message.clone(), event.position, window, cx)
-                        })
-                        .into_any_element(),
-                ),
+                MessageQuickActionId::Timeout if config.timeout_enabled && can_ban => {
+                    let trigger = TriggerBounds::default();
+                    buttons.push(
+                        button("clock", "timeout", false)
+                            .relative()
+                            .child(capture_bounds(trigger.clone()))
+                            .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
+                                cx.stop_propagation();
+                                (callbacks.timeout_menu)(
+                                    message.clone(),
+                                    event.position,
+                                    trigger.get(),
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .into_any_element(),
+                    )
+                }
                 MessageQuickActionId::Ban if config.ban_enabled && can_ban => buttons.push(
                     button("ban", "ban", true)
                         .on_click(move |_, window, cx| {

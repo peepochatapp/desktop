@@ -1,18 +1,15 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClickEvent, Context, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div,
-    point, prelude::FluentBuilder, px, svg,
+    Anchor, AnyElement, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder, px, svg,
 };
 
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::text::ShadcnRadius;
 
 const TITLE_BAR_HEIGHT: Pixels = px(36.);
@@ -266,13 +263,4 @@ fn draws_end_window_controls(window: &Window, cx: &App) -> bool {
         let _ = (window, cx);
         true
     }
-}
-
-pub(super) fn capture_bounds(target: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
-    canvas(
-        move |bounds, _, _| target.set(Some(bounds)),
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_full()
 }

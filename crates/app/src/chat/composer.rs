@@ -31,6 +31,7 @@ use crate::images::remote_image;
 use crate::session::{AuthState, NoticeLevel, PendingSend, Room, RoomEvent, SendOutcome, Session};
 use crate::theme::ActivePalette;
 use crate::ui::button::{shine_surface, surface};
+use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -77,6 +78,7 @@ pub struct Composer {
     banner_timer: Option<BannerTimer>,
     banner_hovered: bool,
     modes: modes::ModesMenu,
+    emote_trigger: TriggerBounds,
     colon: ColonState,
     command: CommandCompleterState,
     chatter: ChatterState,
@@ -154,6 +156,7 @@ impl Composer {
             banner_timer: None,
             banner_hovered: false,
             modes: modes::ModesMenu::default(),
+            emote_trigger: TriggerBounds::default(),
             colon: ColonState::default(),
             command: CommandCompleterState::default(),
             chatter: ChatterState::default(),
@@ -207,6 +210,13 @@ impl Composer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_banner_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.modes.close();
+        self.banner_hovered = hovered;
+        cx.notify();
+    }
+
     fn dismiss_banner(&mut self, id: &str, cx: &mut Context<Self>) {
         self.banner_hovered = false;
         self.room
@@ -226,6 +236,10 @@ impl Composer {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn emote_trigger(&self) -> TriggerBounds {
+        self.emote_trigger.clone()
     }
 
     pub fn reply(&self) -> Option<&ChatReply> {
@@ -1045,9 +1059,11 @@ impl Composer {
                             .justify_center()
                             .tw_rounded_md()
                             .cursor_pointer()
+                            .relative()
                             .on_click(
                                 cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenEmotePicker)),
                             )
+                            .child(capture_bounds(self.emote_trigger.clone()))
                             .child(lucide("face-slightly-smiling").size(px(16.))),
                     ),
             )
@@ -1073,6 +1089,13 @@ impl Composer {
             BannerTick::Idle => {}
         }
         let palette = *cx.palette();
+        let lift = motion::value(
+            "composer-notice-lift",
+            if self.banner_hovered { 1. } else { 0. },
+            motion::colors(),
+            window,
+            cx,
+        );
         let weak = cx.weak_entity();
         let hover_weak = weak.clone();
         let id = notice.id.clone();
@@ -1082,6 +1105,7 @@ impl Composer {
                 queue_count,
                 progress: timer.progress(),
                 hovered: self.banner_hovered,
+                lift,
             },
             &palette,
             move |hovered, _, cx| {

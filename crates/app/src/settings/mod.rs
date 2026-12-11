@@ -26,6 +26,7 @@ use crate::runtime;
 use crate::session::{NoticeLevel, Session};
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, icon_button, surface};
+use crate::ui::menu::TriggerBounds;
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -84,10 +85,11 @@ impl Category {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SelectKind {
     DeletedMessages,
     GifMessages,
+    ChatModesVisibility,
 }
 
 struct OpenSelect {
@@ -118,6 +120,7 @@ pub struct SettingsDialog {
     category: Category,
     scroll: ScrollHandle,
     select: Option<OpenSelect>,
+    select_triggers: HashMap<SelectKind, TriggerBounds>,
     font_family: Entity<InputState>,
     max_messages: Entity<SliderState>,
     max_messages_preview: Option<u32>,
@@ -293,6 +296,7 @@ impl SettingsDialog {
             category: Category::Appearance,
             scroll: ScrollHandle::new(),
             select: None,
+            select_triggers: HashMap::new(),
             font_family,
             max_messages,
             max_messages_preview: None,

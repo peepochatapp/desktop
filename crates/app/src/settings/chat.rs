@@ -5,8 +5,8 @@ use gpui_kit::{
 };
 use peepochat_config::quick_actions::move_message_quick_action;
 use peepochat_config::{
-    AppConfig, DeletedMessagesBehavior, GifMessageAppearance, MessageQuickActionId,
-    MessageQuickActionsConfig,
+    AppConfig, ChatModesVisibility, DeletedMessagesBehavior, GifMessageAppearance,
+    MessageQuickActionId, MessageQuickActionsConfig,
 };
 use peepochat_twitch::moderation::{
     AccountContext, can_ban_or_timeout_users, can_delete_chat_messages,
@@ -19,7 +19,8 @@ use super::widgets::{
 use super::{OpenSelect, SelectKind, SettingsDialog, patch_config, toggle};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
+use crate::ui::button::Button;
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::slider::Slider;
 use crate::ui::switch::Switch;
 use crate::ui::text::{ShadcnRadius, TailwindText};
@@ -28,6 +29,15 @@ const DELETED_OPTIONS: [(DeletedMessagesBehavior, &str); 3] = [
     (DeletedMessagesBehavior::Remove, "Remove from list"),
     (DeletedMessagesBehavior::Strikethrough, "Strikethrough"),
     (DeletedMessagesBehavior::ShowOnHover, "Show on hover"),
+];
+
+const CHAT_MODES_OPTIONS: [(ChatModesVisibility, &str); 3] = [
+    (ChatModesVisibility::Always, "Always visible"),
+    (
+        ChatModesVisibility::WhenPermitted,
+        "When permissions allow changes",
+    ),
+    (ChatModesVisibility::Hidden, "Hidden"),
 ];
 
 const GIF_OPTIONS: [(GifMessageAppearance, &str); 3] = [
@@ -149,11 +159,28 @@ fn is_visible(requirement: Requirement, can_delete: bool, can_moderate: bool) ->
 
 impl SettingsDialog {
     fn open_select(&mut self, kind: SelectKind, event: &ClickEvent, cx: &mut Context<Self>) {
-        self.select = Some(OpenSelect {
-            kind,
-            position: event.position(),
-        });
+        self.select = match &self.select {
+            Some(open) if open.kind == kind => None,
+            _ => Some(OpenSelect {
+                kind,
+                position: event.position(),
+            }),
+        };
         cx.notify();
+    }
+
+    fn select_button(
+        &mut self,
+        id: &'static str,
+        kind: SelectKind,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let bounds = self.select_triggers.entry(kind).or_default().clone();
+        select_trigger(id, label.to_owned(), cx)
+            .relative()
+            .child(capture_bounds(bounds))
+            .on_click(cx.listener(move |dialog, event, _, cx| dialog.open_select(kind, event, cx)))
     }
 
     pub(super) fn render_select(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -169,7 +196,13 @@ impl SettingsDialog {
                 });
             }
         };
-        let mut menu = Menu::new("settings-select", dismiss).width(px(240.));
+        let trigger = self
+            .select_triggers
+            .get(&select.kind)
+            .and_then(|bounds| bounds.get());
+        let mut menu = Menu::new("settings-select", dismiss)
+            .width(px(240.))
+            .trigger(trigger);
         match select.kind {
             SelectKind::DeletedMessages => {
                 let current = config.chat.deleted_messages_behavior;
@@ -179,6 +212,20 @@ impl SettingsDialog {
                         MenuItem::new(label, move |_, cx| {
                             patch_config(&session, cx, |config| {
                                 config.chat.deleted_messages_behavior = value
+                            })
+                        }),
+                        value == current,
+                    ));
+                }
+            }
+            SelectKind::ChatModesVisibility => {
+                let current = config.chat.chat_modes_visibility;
+                for (value, label) in CHAT_MODES_OPTIONS {
+                    let session = self.session.clone();
+                    menu = menu.entry(MenuEntry::Checkbox(
+                        MenuItem::new(label, move |_, cx| {
+                            patch_config(&session, cx, |config| {
+                                config.chat.chat_modes_visibility = value
                             })
                         }),
                         value == current,
@@ -314,7 +361,7 @@ impl SettingsDialog {
 
     pub(super) fn render_chat(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let config = self.config(cx).clone();
-        let session = &self.session;
+        let session = &self.session.clone();
         let chat = &config.chat;
         let (can_delete, can_moderate) = permissions(&config);
 
@@ -400,23 +447,46 @@ impl SettingsDialog {
                 select_row(
                     "Deleted messages",
                     None,
-                    select_trigger("settings-deleted-select", deleted_label.to_owned(), cx)
-                        .on_click(cx.listener(|dialog, event, _, cx| {
-                            dialog.open_select(SelectKind::DeletedMessages, event, cx)
-                        })),
+                    self.select_button(
+                        "settings-deleted-select",
+                        SelectKind::DeletedMessages,
+                        deleted_label,
+                        cx,
+                    ),
                     cx,
                 ),
                 select_row(
                     "GIF messages",
                     Some("How Tier 2 and Tier 3 subscriber GIFs appear in chat."),
-                    select_trigger("settings-gif-select", gif_label.to_owned(), cx).on_click(
-                        cx.listener(|dialog, event, _, cx| {
-                            dialog.open_select(SelectKind::GifMessages, event, cx)
-                        }),
+                    self.select_button(
+                        "settings-gif-select",
+                        SelectKind::GifMessages,
+                        gif_label,
+                        cx,
                     ),
                     cx,
                 ),
             ],
+            cx,
+        );
+
+        let chat_modes_label = CHAT_MODES_OPTIONS
+            .iter()
+            .find(|(value, _)| *value == chat.chat_modes_visibility)
+            .map(|(_, label)| *label)
+            .unwrap_or_default();
+        let composer = group(
+            vec![select_row(
+                "Chat modes button",
+                None,
+                self.select_button(
+                    "settings-chat-modes-select",
+                    SelectKind::ChatModesVisibility,
+                    chat_modes_label,
+                    cx,
+                ),
+                cx,
+            )],
             cx,
         );
 
@@ -621,6 +691,7 @@ impl SettingsDialog {
                 cx,
             ),
             section("Message content", None, content, cx),
+            section("Composer", None, composer, cx),
             section(
                 "Message quick actions",
                 Some(quick_actions_description),

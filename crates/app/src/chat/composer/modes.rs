@@ -1,10 +1,7 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    Task, Window, canvas, div, point, prelude::FluentBuilder, px,
+    Anchor, AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    div, point, prelude::FluentBuilder, px,
 };
 use peepochat_config::ChatModesVisibility as ConfigVisibility;
 use peepochat_irc::modes::{
@@ -19,7 +16,9 @@ use super::Composer;
 use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::button::surface;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, popover_at, popup_at};
+use crate::ui::menu::{
+    self, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at, popup_at,
+};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const PANEL_WIDTH: f32 = 176.;
@@ -58,7 +57,9 @@ pub(super) struct ModesMenu {
     preferred_followers: u64,
     preferred_slow: u64,
     select: Option<OpenSelect>,
-    trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    trigger: TriggerBounds,
+    followers_trigger: TriggerBounds,
+    slow_trigger: TriggerBounds,
     task: Option<Task<()>>,
 }
 
@@ -70,16 +71,25 @@ impl Default for ModesMenu {
             preferred_followers: DEFAULT_FOLLOWERS_ONLY_MINUTES,
             preferred_slow: DEFAULT_SLOW_MODE_SECONDS,
             select: None,
-            trigger: Rc::new(Cell::new(None)),
+            trigger: TriggerBounds::default(),
+            followers_trigger: TriggerBounds::default(),
+            slow_trigger: TriggerBounds::default(),
             task: None,
         }
     }
 }
 
 impl ModesMenu {
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.open = false;
         self.select = None;
+    }
+
+    fn select_trigger(&self, kind: DurationKind) -> &TriggerBounds {
+        match kind {
+            DurationKind::Followers => &self.followers_trigger,
+            DurationKind::Slow => &self.slow_trigger,
+        }
     }
 }
 
@@ -270,14 +280,7 @@ impl Composer {
                 gpui_kit::component::tooltip::Tooltip::new("Chat modes").build(window, cx)
             })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_modes_menu(cx)))
-            .child(
-                canvas(
-                    move |bounds, _, _| trigger.set(Some(bounds)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(capture_bounds(trigger))
             .child(lucide("sword").size(px(16.)))
             .into_any_element()
     }
@@ -344,11 +347,7 @@ impl Composer {
             .shadow_md()
             .on_mouse_down_out(
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    if this.modes.select.is_some()
-                        || trigger
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&event.position))
-                    {
+                    if this.modes.select.is_some() || menu::contains(&trigger, event.position) {
                         return;
                     }
                     this.modes.close();
@@ -440,6 +439,8 @@ impl Composer {
             .border_color(if open { palette.ring } else { palette.input })
             .tw_text_sm()
             .text_color(palette.foreground)
+            .relative()
+            .child(capture_bounds(self.modes.select_trigger(kind).clone()))
             .when(!disabled, |this| {
                 this.cursor_pointer().on_click(cx.listener(
                     move |this, event: &ClickEvent, _, cx| {
@@ -522,7 +523,9 @@ impl Composer {
                 });
             }
         };
-        let mut menu = Menu::new("chat-modes-select", dismiss).width(px(PANEL_WIDTH - 20.));
+        let mut menu = Menu::new("chat-modes-select", dismiss)
+            .width(px(PANEL_WIDTH - 20.))
+            .trigger(self.modes.select_trigger(kind).get());
         for option in options {
             let Ok(value) = option.value.parse::<u64>() else {
                 continue;

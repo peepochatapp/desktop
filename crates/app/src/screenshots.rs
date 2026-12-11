@@ -268,6 +268,19 @@ fn render_screenshots() {
         }
     });
     capture(&mut cx, window, &output, "chat-modes-dark");
+    cx.update(|cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
+            let composer = pane.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| composer.set_banner_hovered(true, cx));
+        }
+    });
+    capture(&mut cx, window, &output, "banner-hover-dark");
+    cx.update(|cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
+            let composer = pane.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| composer.set_banner_hovered(false, cx));
+        }
+    });
 
     cx.update(|cx| {
         let split = session.read(cx).config().layout.splits[0].id.clone();

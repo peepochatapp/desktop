@@ -1,10 +1,11 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
-    prelude::FluentBuilder, px,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas,
+    deferred, div, prelude::FluentBuilder, px,
 };
 
 use crate::chat::row::lucide;
@@ -13,6 +14,22 @@ use crate::ui::motion::{self, SlideFrom};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type TriggerBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+pub fn capture_bounds(target: TriggerBounds) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| target.set(Some(bounds)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+pub fn contains(trigger: &TriggerBounds, position: Point<Pixels>) -> bool {
+    trigger
+        .get()
+        .is_some_and(|bounds| bounds.contains(&position))
+}
 
 pub struct MenuItem {
     icon: Option<&'static str>,
@@ -92,8 +109,8 @@ impl Menu {
         self
     }
 
-    pub fn trigger(mut self, bounds: Bounds<Pixels>) -> Self {
-        self.trigger = Some(bounds);
+    pub fn trigger(mut self, bounds: impl Into<Option<Bounds<Pixels>>>) -> Self {
+        self.trigger = bounds.into();
         self
     }
 

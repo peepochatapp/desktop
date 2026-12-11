@@ -11,9 +11,11 @@ use peepochat_irc::send::COMPOSER_NOTICE_AUTO_DISMISS_MS;
 use super::row::lucide;
 use crate::session::ComposerNotice;
 use crate::theme::Palette;
+use crate::ui::motion;
 
-pub const BANNER_OFFSET: f32 = 22.;
+pub const BANNER_OFFSET: f32 = 28.;
 const BANNER_OVERLAP: f32 = 12.;
+const BANNER_LIFT: f32 = 6.;
 const MAX_FRAME_STEP: Duration = Duration::from_millis(50);
 const RING_SEGMENTS: usize = 64;
 
@@ -81,6 +83,7 @@ pub struct BannerProps {
     pub queue_count: usize,
     pub progress: f32,
     pub hovered: bool,
+    pub lift: f32,
 }
 
 pub fn render_banner(
@@ -90,36 +93,43 @@ pub fn render_banner(
     on_dismiss: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     let hovered = props.hovered;
+    let lift = props.lift.clamp(0., 1.);
     let ring_size = if hovered { 18. } else { 14. };
     let stroke = if hovered { 1.5 } else { 1.25 };
     let remaining = 1. - props.progress;
     let track = palette.border;
     let fill = palette.muted_foreground;
-    div()
-        .id("composer-notice-banner")
+    let resting = palette
+        .background
+        .opacity(if palette.is_dark { 0.5 } else { 0.8 });
+    let card = div()
         .absolute()
         .left_0()
         .right_0()
-        .bottom_full()
-        .mb(px(-BANNER_OVERLAP))
-        .rounded_t(px(8.))
+        .top(px(BANNER_LIFT * (1. - lift)))
+        .h(px(BANNER_OFFSET + BANNER_OVERLAP * (1. - lift)))
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
         .border_1()
-        .border_b_0()
-        .border_color(palette.border.opacity(0.5))
-        .bg(palette
-            .background
-            .opacity(if palette.is_dark { 0.5 } else { 0.8 }))
-        .on_hover(on_hover)
+        .border_color(motion::mix(
+            palette.border.opacity(0.5),
+            palette.border,
+            lift,
+        ))
+        .bg(motion::mix(resting, palette.popover, lift))
+        .when(lift > 0.01, |this| this.shadow_md())
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .px_2()
-                .min_h(px(if hovered { 28. } else { BANNER_OFFSET }))
+                .gap_2()
+                .px_2p5()
+                .h(px(BANNER_OFFSET - 2.))
+                .flex_shrink_0()
                 .child(
                     lucide("info")
-                        .size(px(12.))
+                        .size(px(14.))
                         .flex_shrink_0()
                         .text_color(palette.muted_foreground.opacity(0.7)),
                 )
@@ -127,8 +137,9 @@ pub fn render_banner(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(11.))
-                        .line_height(px(13.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
                         .text_color(palette.muted_foreground)
                         .child(SharedString::from(props.message)),
                 )
@@ -136,7 +147,7 @@ pub fn render_banner(
                     this.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.))
+                            .text_size(px(11.))
                             .text_color(palette.muted_foreground.opacity(0.7))
                             .child(format!("1/{}", props.queue_count)),
                     )
@@ -163,8 +174,17 @@ pub fn render_banner(
                         )
                         .when(hovered, |this| this.child(lucide("x").size(px(10.)))),
                 ),
-        )
-        .child(div().h(px(BANNER_OVERLAP)))
+        );
+    div()
+        .id("composer-notice-banner")
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_full()
+        .mb(px(-BANNER_OVERLAP))
+        .h(px(BANNER_LIFT + BANNER_OFFSET + BANNER_OVERLAP))
+        .on_hover(on_hover)
+        .child(card)
         .into_any_element()
 }
 
