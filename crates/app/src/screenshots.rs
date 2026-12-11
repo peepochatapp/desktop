@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, HeadlessAppContext, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Modifiers, MouseExitEvent,
+    MouseMoveEvent, Pixels, PlatformInput, Point, point, px, size,
+};
 use peepochat_config::{AppConfig, TwitchChannel, create_chat_split, normalize_config};
 use peepochat_irc::recent::parse_recent_chat_messages;
 use peepochat_model::ChatEvent;
@@ -91,9 +94,14 @@ fn fixture_lines(channel: &str) -> Vec<String> {
         .map(|(index, (login, display, color, badges, text, reply))| {
             let reply = reply.replace("{channel}", channel);
             format!(
-                "@badge-info=;badges={badges};color={color};display-name={display};emotes=;id=fixture-{channel}-{index};{reply}room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
+                "@badge-info=;badges={badges};color={color};display-name={display};emotes={emotes};id=fixture-{channel}-{index};{reply}room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
                 ts = now - (chatters.len() - index) as i64 * 4000,
                 uid = 100 + index,
+                emotes = if text.starts_with("LUL ") {
+                    "425618:0-2"
+                } else {
+                    ""
+                },
             )
         })
         .collect()
@@ -106,6 +114,61 @@ fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
     }
     let _ = cx.update_window(window, |_, window, _| window.refresh());
     cx.run_until_parked();
+}
+
+fn dispatch(cx: &mut HeadlessAppContext, window: AnyWindowHandle, input: PlatformInput) {
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(input, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn hover(cx: &mut HeadlessAppContext, window: AnyWindowHandle, position: Point<Pixels>) {
+    dispatch(
+        cx,
+        window,
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }),
+    );
+}
+
+fn unhover(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
+    dispatch(
+        cx,
+        window,
+        PlatformInput::MouseExited(MouseExitEvent {
+            position: point(px(0.), px(0.)),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }),
+    );
+}
+
+fn tooltip_shown(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        crate::ui::tooltip::is_tooltip_shown(window, cx)
+    })
+    .unwrap_or(false)
+}
+
+fn hover_first_tooltip(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    xs: std::ops::Range<i32>,
+    ys: std::ops::Range<i32>,
+) -> bool {
+    for y in ys.step_by(4) {
+        for x in xs.clone().step_by(4) {
+            hover(cx, window, point(px(x as f32), px(y as f32)));
+            if tooltip_shown(cx, window) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn capture(cx: &mut HeadlessAppContext, window: AnyWindowHandle, dir: &Path, name: &str) {
@@ -261,6 +324,32 @@ fn render_screenshots() {
         });
     });
     capture(&mut cx, window, &output, "single-channel-dark");
+    settle(&mut cx, window);
+    if hover_first_tooltip(&mut cx, window, 150..400, 60..700) {
+        capture(&mut cx, window, &output, "emote-tooltip-dark");
+        cx.update(|cx| {
+            UiPrefs::update(cx, |state| {
+                state.emote_tooltip_preview = true;
+                state.emote_tooltip_details = true;
+            })
+        });
+        capture(&mut cx, window, &output, "emote-tooltip-expanded-dark");
+        cx.update(|cx| {
+            UiPrefs::update(cx, |state| {
+                state.emote_tooltip_preview = false;
+                state.emote_tooltip_details = false;
+            })
+        });
+    }
+    unhover(&mut cx, window);
+    for (name, y) in [
+        ("sidebar-tooltip-1-dark", 70.),
+        ("sidebar-tooltip-2-dark", 126.),
+    ] {
+        hover(&mut cx, window, point(px(35.), px(y)));
+        capture(&mut cx, window, &output, name);
+        unhover(&mut cx, window);
+    }
     cx.update(|cx| {
         if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
             let composer = pane.read(cx).composer().clone();

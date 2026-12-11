@@ -31,6 +31,7 @@ use peepochat_twitch::moderation::permissions::{
 };
 use peepochat_twitch::rcw::ResolvedMemberBadge;
 
+use super::emote_tooltip::EmoteTooltip;
 use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextSpan, inline_flow};
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
 use super::selection::ChatSelection;
@@ -39,6 +40,7 @@ use crate::theme::{Palette, parse_hex_color};
 use crate::ui::button::surface;
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 pub fn lucide(name: &str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -99,6 +101,7 @@ pub struct RowEnv {
     pub name_colors: std::cell::RefCell<HashMap<String, Option<Hsla>>>,
     pub selection: ChatSelection,
     pub hidden_users: Option<Arc<BlockedUsers>>,
+    pub catalog: Arc<EmoteCatalog>,
 }
 
 #[derive(Clone, Default)]
@@ -353,9 +356,7 @@ impl RowEnv {
             div()
                 .id(SharedString::from(format!("badge-{url}")))
                 .size(size)
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
-                })
+                .app_tooltip(Tooltip::text(title).chat_hover())
                 .child(remote_image(url.to_owned()).size(size)),
         )
         .margin_x(px(0.), px(2.))
@@ -451,15 +452,8 @@ impl RowEnv {
                     ),
             );
         }
-        let mut label = emote.code.clone();
-        for overlay in &emote.overlays {
-            label.push_str(&format!(", {}", overlay.code));
-        }
-        let provider = emote.provider.label();
-        let tooltip = SharedString::from(format!("{label}\n{provider} emote"));
-        let container = container.tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-        });
+        let container =
+            container.app_tooltip(EmoteTooltip::from_emote(emote, &self.catalog).into_tooltip());
         let mut copy = emote.code.clone();
         for overlay in &emote.overlays {
             copy.push(' ');

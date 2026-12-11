@@ -136,6 +136,7 @@ struct EnvKey {
     self_state: Option<peepochat_model::SelfChatState>,
     account: Option<String>,
     hidden_users: Option<usize>,
+    catalog: usize,
     scale_factor: u32,
 }
 
@@ -469,6 +470,7 @@ impl ChatPane {
             name_colors: RefCell::new(HashMap::new()),
             selection,
             hidden_users: session.hidden_users(),
+            catalog: room.catalog.clone(),
         }
     }
 
@@ -487,6 +489,7 @@ impl ChatPane {
             hidden_users: session
                 .hidden_users()
                 .map(|hidden| Arc::as_ptr(&hidden) as usize),
+            catalog: Arc::as_ptr(&room.catalog) as usize,
             scale_factor: window.scale_factor().to_bits(),
         }
     }

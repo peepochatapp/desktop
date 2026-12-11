@@ -11,6 +11,7 @@ use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::text::ShadcnRadius;
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 const TITLE_BAR_HEIGHT: Pixels = px(36.);
 const LOGO_BUTTON: Pixels = px(30.);
@@ -129,14 +130,11 @@ impl Workspace {
             dnd,
             cx,
         )
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(if dnd {
-                "Turn off do not disturb"
-            } else {
-                "Turn on do not disturb"
-            })
-            .build(window, cx)
-        })
+        .app_tooltip(Tooltip::text(if dnd {
+            "Turn off do not disturb"
+        } else {
+            "Turn on do not disturb"
+        }))
         .on_click(cx.listener(|workspace, _, _, cx| workspace.toggle_do_not_disturb(cx)));
 
         let end_controls = draws_end_window_controls(window, cx);

@@ -1,5 +1,7 @@
+use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::Placement;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
@@ -21,6 +23,7 @@ use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 const SIDEBAR_WIDTH: Pixels = px(70.);
 const TILE: Pixels = px(44.);
@@ -199,6 +202,90 @@ fn tile_content(
         );
     }
     cluster.into_any_element()
+}
+
+struct SplitTooltipRow {
+    login: String,
+    label: String,
+    profile_image_url: Option<String>,
+    ping: bool,
+    live: bool,
+}
+
+fn split_tooltip(rows: Vec<SplitTooltipRow>) -> Tooltip {
+    let rows = Rc::new(rows);
+    Tooltip::element(move |_, cx| {
+        let palette = *cx.palette();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .py_0p5()
+            .children(rows.iter().map(|row| split_tooltip_row(row, &palette)))
+    })
+    .placement(Placement::Right)
+    .padding(px(10.), px(8.))
+}
+
+fn split_tooltip_row(row: &SplitTooltipRow, palette: &Palette) -> AnyElement {
+    let avatar = px(20.);
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .relative()
+                .size(avatar)
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .size(avatar)
+                        .overflow_hidden()
+                        .rounded_full()
+                        .bg(palette.secondary)
+                        .child(avatar_fill(
+                            &row.login,
+                            row.profile_image_url.as_deref(),
+                            avatar,
+                            avatar / 2.,
+                            palette,
+                        )),
+                )
+                .when(row.ping, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(-4.5))
+                            .right(px(-4.5))
+                            .size(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(palette.foreground)
+                            .child(div().size(px(10.)).rounded_full().bg(rgb(0xf23f43))),
+                    )
+                }),
+        )
+        .child(div().min_w_0().truncate().child(row.label.clone()))
+        .when(row.live, |this| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .tw_rounded_sm()
+                    .bg(palette.live)
+                    .px_1()
+                    .py(px(1.))
+                    .text_size(px(8.))
+                    .line_height(px(8.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(gpui_kit::white())
+                    .child("LIVE"),
+            )
+        })
+        .into_any_element()
 }
 
 fn ping_badge(palette: &Palette) -> AnyElement {
@@ -393,7 +480,7 @@ impl Workspace {
             );
             let row_hovered = row_hover.hovered(cx);
             let tile_hovered = tile_hover.hovered(cx);
-            let (active, unread, ping, live, avatars, label, is_split) = match &entry {
+            let (active, unread, ping, live, avatars, tooltip, is_split) = match &entry {
                 SidebarEntry::Channel(channel) => {
                     let (unread, ping, live) = room_flags(&channel.login);
                     let unread =
@@ -404,7 +491,7 @@ impl Workspace {
                         ping,
                         live,
                         vec![(channel.login.clone(), channel.profile_image_url.clone())],
-                        channel_label(channel),
+                        Tooltip::text(channel_label(channel)).placement(Placement::Right),
                         false,
                     )
                 }
@@ -431,11 +518,21 @@ impl Workspace {
                                 (channel.login.clone(), channel.profile_image_url.clone())
                             })
                             .collect(),
-                        channels
-                            .iter()
-                            .map(channel_label)
-                            .collect::<Vec<_>>()
-                            .join(", "),
+                        split_tooltip(
+                            channels
+                                .iter()
+                                .map(|channel| {
+                                    let (_, ping, live) = room_flags(&channel.login);
+                                    SplitTooltipRow {
+                                        login: channel.login.clone(),
+                                        label: channel_label(channel),
+                                        profile_image_url: channel.profile_image_url.clone(),
+                                        ping,
+                                        live,
+                                    }
+                                })
+                                .collect(),
+                        ),
                         true,
                     )
                 }
@@ -481,7 +578,6 @@ impl Workspace {
             let select_key = key.clone();
             let menu_key = key.clone();
             let press_key = key.clone();
-            let tooltip = SharedString::from(label);
             let dragging = drag_view
                 .as_ref()
                 .is_some_and(|(drag_key, ..)| drag_key == &key);
@@ -506,12 +602,7 @@ impl Workspace {
                             }
                         })
                         .on_hover(tile_hover.listener())
-                        .when(drag_view.is_none(), |this| {
-                            this.tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
-                                    .build(window, cx)
-                            })
-                        })
+                        .when(drag_view.is_none(), |this| this.app_tooltip(tooltip))
                         .on_click(cx.listener(move |workspace, _, _, cx| {
                             if workspace
                                 .sidebar_drag
@@ -588,9 +679,7 @@ impl Workspace {
             .rounded_full()
             .border_1()
             .cursor_pointer()
-            .tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new("Add channel").build(window, cx)
-            })
+            .app_tooltip(Tooltip::text("Add channel").placement(Placement::Right))
             .on_click(
                 cx.listener(|workspace, _, window, cx| workspace.open_add_channel(window, cx)),
             )

@@ -20,6 +20,7 @@ use crate::ui::menu::{
     self, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at, popup_at,
 };
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 const PANEL_WIDTH: f32 = 176.;
 
@@ -276,9 +277,7 @@ impl Composer {
             .justify_center()
             .tw_rounded_md()
             .cursor_pointer()
-            .tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new("Chat modes").build(window, cx)
-            })
+            .app_tooltip(Tooltip::text("Chat modes"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_modes_menu(cx)))
             .child(capture_bounds(trigger))
             .child(lucide("sword").size(px(16.)))

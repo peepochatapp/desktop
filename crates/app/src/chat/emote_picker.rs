@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use gpui_kit::base::Placement;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -14,12 +15,14 @@ use peepochat_emotes::picker::{
 };
 use peepochat_model::{CatalogEmote, EmoteProvider};
 
+use crate::chat::emote_tooltip::{EmoteTooltip, provider_icon};
 use crate::chat::row::lucide;
 use crate::images::remote_image;
 use crate::session::Room;
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::menu::{self, TriggerBounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 const PICKER_WIDTH: f32 = 376.;
 const PICKER_HEIGHT: f32 = 312.;
@@ -58,15 +61,6 @@ impl EventEmitter<EmotePickerEvent> for EmotePicker {}
 impl Focusable for EmotePicker {
     fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-fn provider_icon(provider: EmoteProvider) -> &'static str {
-    match provider {
-        EmoteProvider::Twitch => "brand/twitch.svg",
-        EmoteProvider::SevenTv => "brand/7tv.svg",
-        EmoteProvider::Bttv => "brand/bttv.svg",
-        EmoteProvider::Ffz => "brand/ffz.svg",
     }
 }
 
@@ -307,13 +301,7 @@ impl EmotePicker {
                         })
                         .cursor_pointer()
                         .hover(move |style| style.bg(palette.muted.opacity(0.5)))
-                        .tooltip({
-                            let code = code.clone();
-                            move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(code.clone())
-                                    .build(window, cx)
-                            }
-                        })
+                        .app_tooltip(EmoteTooltip::from_catalog(emote).into_tooltip())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(EmotePickerEvent::Pick(code.clone()))
                         }))
@@ -437,9 +425,11 @@ impl EmotePicker {
                                 .hover(move |style| style.border_color(palette.border).opacity(1.))
                         }
                     })
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-                    })
+                    .app_tooltip(
+                        Tooltip::text(label)
+                            .placement(Placement::Right)
+                            .offset(px(8.)),
+                    )
                     .on_click(
                         cx.listener(move |picker, _, _, cx| picker.select_category(id.clone(), cx)),
                     )

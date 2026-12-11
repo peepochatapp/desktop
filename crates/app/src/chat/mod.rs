@@ -1,5 +1,6 @@
 pub mod composer;
 pub mod emote_picker;
+pub mod emote_tooltip;
 pub mod highlights;
 pub mod inline_flow;
 pub mod notice_banner;

@@ -14,6 +14,7 @@ use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
 use crate::ui::menu::{capture_bounds, popover_at};
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 impl Workspace {
     pub(super) fn render_account_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -26,14 +27,11 @@ impl Workspace {
             .relative()
             .when(open, |this| this.bg(palette.accent))
             .when(busy, |this| this.opacity(0.5))
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(if signed_in {
-                    "Account"
-                } else {
-                    "Sign in with Twitch"
-                })
-                .build(window, cx)
-            })
+            .app_tooltip(Tooltip::text(if signed_in {
+                "Account"
+            } else {
+                "Sign in with Twitch"
+            }))
             .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                 if workspace.config(cx).twitch.account.is_none() {
                     workspace.open_login(window, cx);

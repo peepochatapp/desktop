@@ -12,6 +12,7 @@ use crate::theme::{ActivePalette, ColorScheme, ThemeMode, apply_theme};
 use crate::ui::button::surface;
 use crate::ui::slider::Slider;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
 fn set_theme(mode: ThemeMode, scheme: ColorScheme, window: &mut Window, cx: &mut App) {
@@ -203,10 +204,7 @@ impl SettingsDialog {
                                         .text_color(palette.muted_foreground)
                                 }
                             })
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(link_label)
-                                    .build(window, cx)
-                            })
+                            .app_tooltip(Tooltip::text(link_label))
                             .on_click({
                                 let session = session.clone();
                                 move |_, _, cx| {
@@ -283,6 +281,38 @@ impl SettingsDialog {
             cx,
         );
 
+        let tooltips = group(
+            vec![
+                SwitchRow::new(
+                    "settings-emote-tooltip-preview",
+                    "Large emote preview",
+                    prefs.emote_tooltip_preview,
+                )
+                .description("Show a bigger version of the hovered emote.")
+                .render(
+                    |checked, window, cx| {
+                        UiPrefs::update(cx, |state| state.emote_tooltip_preview = checked);
+                        window.refresh();
+                    },
+                    cx,
+                ),
+                SwitchRow::new(
+                    "settings-emote-tooltip-details",
+                    "Emote details",
+                    prefs.emote_tooltip_details,
+                )
+                .description("Show the emote's provider, uploader and type.")
+                .render(
+                    |checked, window, cx| {
+                        UiPrefs::update(cx, |state| state.emote_tooltip_details = checked);
+                        window.refresh();
+                    },
+                    cx,
+                ),
+            ],
+            cx,
+        );
+
         tab(vec![
             section("Theme", None, theme, cx),
             section("Color scheme", None, schemes, cx),
@@ -293,6 +323,12 @@ impl SettingsDialog {
                 "Badges",
                 Some("Badge types that appear next to usernames in chat."),
                 badges,
+                cx,
+            ),
+            section(
+                "Tooltips",
+                Some("What appears when hovering an emote in chat or the emote picker."),
+                tooltips,
                 cx,
             ),
         ])

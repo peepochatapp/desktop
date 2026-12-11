@@ -4,6 +4,7 @@ mod sidebar;
 mod split;
 mod title_bar;
 
+use crate::ui::tooltip::TooltipLayer;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -110,6 +111,7 @@ pub struct Workspace {
     bounds_task: Option<Task<()>>,
     account_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     logo_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    tooltips: Entity<TooltipLayer>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -168,6 +170,7 @@ impl Workspace {
             bounds_task: None,
             account_bounds: Rc::default(),
             logo_bounds: Rc::default(),
+            tooltips: TooltipLayer::new(window, cx),
             _subscriptions: subscriptions,
         }
     }
@@ -717,5 +720,6 @@ impl Render for Workspace {
             .children(menu)
             .children(toasts.map(|toasts| deferred(toasts).with_priority(layers::TOAST)))
             .children(chip.map(|chip| deferred(chip).with_priority(layers::DRAG)))
+            .child(self.tooltips.clone())
     }
 }

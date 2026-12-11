@@ -5,3 +5,4 @@ pub mod motion;
 pub mod slider;
 pub mod switch;
 pub mod text;
+pub mod tooltip;
