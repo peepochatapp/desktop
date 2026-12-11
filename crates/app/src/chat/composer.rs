@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::{
@@ -16,6 +16,7 @@ use peepochat_emotes::completion::{
     prev_suggestion_index, tab_complete,
 };
 use peepochat_irc::chatters::{CHATTER_COMPLETION_MAX, ChatterSuggestion, chatter_suggestions};
+use peepochat_irc::send::SendBlockKind;
 use peepochat_model::{CatalogEmote, ChatReply};
 use peepochat_twitch::commands::completion::{
     CommandCompleterState, SuggestionDirection, apply_command_suggestion, find_command_suggestions,
@@ -23,10 +24,11 @@ use peepochat_twitch::commands::completion::{
     should_suppress_emote_completion,
 };
 
+use super::notice_banner::{BANNER_OFFSET, BannerProps, BannerTick, BannerTimer, render_banner};
 use super::row::lucide;
 use super::sent_history::SentHistory;
 use crate::images::remote_image;
-use crate::session::{AuthState, NoticeLevel, Room, SendOutcome, Session};
+use crate::session::{AuthState, NoticeLevel, PendingSend, Room, RoomEvent, SendOutcome, Session};
 use crate::theme::ActivePalette;
 use crate::ui::button::{shine_surface, surface};
 use crate::ui::motion;
@@ -34,11 +36,12 @@ use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const MESSAGE_LIMIT: usize = 500;
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
+const HINT_DURATION: Duration = Duration::from_secs(3);
 const TAB_MATCH_LIMIT: usize = 50;
 const SUGGESTIONS_MAX_HEIGHT: f32 = 224.;
 
 struct Notice {
-    level: NoticeLevel,
+    level: Option<NoticeLevel>,
     message: String,
 }
 
@@ -69,6 +72,8 @@ pub struct Composer {
     reply: Option<ChatReply>,
     notice: Option<Notice>,
     notice_task: Option<Task<()>>,
+    banner_timer: Option<BannerTimer>,
+    banner_hovered: bool,
     colon: ColonState,
     command: CommandCompleterState,
     chatter: ChatterState,
@@ -112,6 +117,17 @@ impl Composer {
                     }
                 }),
                 cx.observe(&session, |_, _, cx| cx.notify()),
+                cx.subscribe_in(
+                    &room,
+                    window,
+                    |this, _, event: &RoomEvent, window, cx| match event {
+                        RoomEvent::ComposerChanged => cx.notify(),
+                        RoomEvent::SendRejected { restore } => {
+                            this.restore_rejected((**restore).clone(), window, cx)
+                        }
+                        RoomEvent::MessageReceived { .. } | RoomEvent::RoomIdResolved => {}
+                    },
+                ),
             ];
         let input_focus = input.read(cx).focus_handle(cx);
         let weak = cx.weak_entity();
@@ -132,6 +148,8 @@ impl Composer {
             reply: None,
             notice: None,
             notice_task: None,
+            banner_timer: None,
+            banner_hovered: false,
             colon: ColonState::default(),
             command: CommandCompleterState::default(),
             chatter: ChatterState::default(),
@@ -147,6 +165,14 @@ impl Composer {
         composer
     }
 
+    fn ban_block(&self, cx: &App) -> Option<String> {
+        self.room
+            .read(cx)
+            .active_send_block()
+            .filter(|block| block.kind == SendBlockKind::Ban)
+            .map(|block| block.message.clone())
+    }
+
     fn placeholder(&self, cx: &App) -> String {
         let session = self.session.read(cx);
         match session.auth() {
@@ -154,8 +180,33 @@ impl Composer {
                 "Sign in with Twitch to send messages".into()
             }
             _ if !session.can_send() => format!("Connecting to #{}…", self.login),
-            _ => format!("Message #{}", self.login),
+            _ => self
+                .ban_block(cx)
+                .unwrap_or_else(|| format!("Message #{}", self.login)),
         }
+    }
+
+    fn restore_rejected(
+        &mut self,
+        pending: PendingSend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.input.read(cx).value().trim().is_empty() {
+            return;
+        }
+        self.tab = None;
+        let caret = pending.composed.len();
+        self.set_text(pending.composed, caret, window, cx);
+        if self.reply.is_none() {
+            self.replace_reply(pending.reply, cx);
+        }
+    }
+
+    fn dismiss_banner(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.banner_hovered = false;
+        self.room
+            .update(cx, |room, cx| room.dismiss_composer_notice(id, cx));
     }
 
     pub fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -620,12 +671,17 @@ impl Composer {
         }
         if text.chars().count() > MESSAGE_LIMIT {
             self.show_notice(
-                NoticeLevel::Error,
+                Some(NoticeLevel::Error),
                 format!("Messages can be at most {MESSAGE_LIMIT} characters."),
                 cx,
             );
             return;
         }
+        if let Some(message) = self.ban_block(cx) {
+            self.show_notice(Some(NoticeLevel::Error), message, cx);
+            return;
+        }
+        let reply_snapshot = self.reply.clone();
         let reply_id = self
             .reply
             .as_ref()
@@ -640,19 +696,28 @@ impl Composer {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = false;
                 match outcome {
-                    SendOutcome::Sent => {
-                        this.history.push(composed);
-                        this.replace_reply(None, cx);
-                        this.tab = None;
-                        this.set_text(String::new(), 0, window, cx);
+                    SendOutcome::Sent {
+                        sent_text,
+                        is_action,
+                    } => {
+                        this.room.update(cx, |room, _| {
+                            room.set_pending_send(Some(PendingSend {
+                                composed: composed.clone(),
+                                sent_text,
+                                is_action,
+                                reply: reply_snapshot,
+                                sent_at: Instant::now(),
+                            }))
+                        });
+                        this.clear_after_send(composed, window, cx);
                     }
+                    SendOutcome::Done => this.clear_after_send(composed, window, cx),
+                    SendOutcome::Hint { message } => this.show_notice(None, message, cx),
                     SendOutcome::Feedback { level, message } => {
                         if level != NoticeLevel::Error {
-                            this.history.push(composed);
-                            this.replace_reply(None, cx);
-                            this.set_text(String::new(), 0, window, cx);
+                            this.clear_after_send(composed, window, cx);
                         }
-                        this.show_notice(level, message, cx);
+                        this.show_notice(Some(level), message, cx);
                     }
                 }
                 cx.notify();
@@ -661,10 +726,27 @@ impl Composer {
         .detach();
     }
 
-    fn show_notice(&mut self, level: NoticeLevel, message: String, cx: &mut Context<Self>) {
+    fn clear_after_send(&mut self, composed: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.push(composed);
+        self.replace_reply(None, cx);
+        self.tab = None;
+        self.notice = None;
+        self.notice_task = None;
+        self.set_text(String::new(), 0, window, cx);
+    }
+
+    fn show_notice(&mut self, level: Option<NoticeLevel>, message: String, cx: &mut Context<Self>) {
+        if message.trim().is_empty() {
+            return;
+        }
+        let duration = if level.is_some() {
+            NOTICE_DURATION
+        } else {
+            HINT_DURATION
+        };
         self.notice = Some(Notice { level, message });
         self.notice_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTICE_DURATION).await;
+            cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |this, cx| {
                 this.notice = None;
                 cx.notify();
@@ -912,19 +994,113 @@ fn suggestion_row(
         })
 }
 
+impl Composer {
+    fn render_input_box(
+        &self,
+        can_send: bool,
+        palette: &crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .tw_rounded_lg()
+            .border_1()
+            .border_color(palette.border.opacity(0.5))
+            .bg(palette.background)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .tw_rounded_lg()
+                    .bg(palette.input.opacity(0.3)),
+            )
+            .child(
+                Textarea::new(&self.input)
+                    .appearance(false)
+                    .disabled(!can_send)
+                    .tw_text_sm()
+                    .pr(px(30.)),
+            )
+            .child(
+                div().absolute().right_1().bottom_1().child(
+                    surface("emote-picker-button")
+                        .colors(gpui_kit::transparent_black(), palette.accent)
+                        .foreground(palette.muted_foreground, palette.foreground)
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tw_rounded_md()
+                        .cursor_pointer()
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenEmotePicker)),
+                        )
+                        .child(lucide("face-slightly-smiling").size(px(16.))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let room = self.room.read(cx);
+        let blocked = room
+            .active_send_block()
+            .is_some_and(|block| block.kind == SendBlockKind::Ban);
+        let front = room.composer_notices.front().filter(|_| !blocked).cloned();
+        let queue_count = room.composer_notices.len();
+        BannerTimer::sync(&mut self.banner_timer, front.as_ref());
+        let notice = front?;
+        let timer = self.banner_timer.as_mut()?;
+        let active = window.is_window_active() && !self.banner_hovered;
+        match timer.tick(active, Instant::now()) {
+            BannerTick::Expired(id) => {
+                cx.defer_in(window, move |this, _, cx| this.dismiss_banner(&id, cx));
+            }
+            BannerTick::Running => window.request_animation_frame(),
+            BannerTick::Idle => {}
+        }
+        let palette = *cx.palette();
+        let weak = cx.weak_entity();
+        let hover_weak = weak.clone();
+        let id = notice.id.clone();
+        Some(render_banner(
+            BannerProps {
+                message: notice.message,
+                queue_count,
+                progress: timer.progress(),
+                hovered: self.banner_hovered,
+            },
+            &palette,
+            move |hovered, _, cx| {
+                let hovered = *hovered;
+                let _ = hover_weak.update(cx, |this, cx| {
+                    if this.banner_hovered != hovered {
+                        this.banner_hovered = hovered;
+                        cx.notify();
+                    }
+                });
+            },
+            move |_, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.dismiss_banner(&id, cx));
+            },
+        ))
+    }
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
         let palette = *cx.palette();
         let session = self.session.read(cx);
-        let can_send = session.can_send();
+        let can_send = session.can_send() && self.ban_block(cx).is_none();
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let suggestions = self.render_suggestions(cx);
+        let banner = self.render_banner(window, cx);
 
         let notice = self.notice.as_ref().map(|notice| {
             let color = match notice.level {
-                NoticeLevel::Error => palette.destructive,
-                NoticeLevel::Success => palette.muted_foreground,
+                Some(NoticeLevel::Error) => palette.destructive,
+                Some(NoticeLevel::Success) | None => palette.muted_foreground,
             };
             div()
                 .absolute()
@@ -961,37 +1137,9 @@ impl Render for Composer {
                         .child(
                             div()
                                 .relative()
-                                .tw_rounded_lg()
-                                .border_1()
-                                .border_color(palette.border.opacity(0.5))
-                                .bg(palette.input.opacity(0.3))
-                                .child(
-                                    Textarea::new(&self.input)
-                                        .appearance(false)
-                                        .disabled(!can_send)
-                                        .tw_text_sm()
-                                        .pr(px(30.)),
-                                )
-                                .child(
-                                    div().absolute().right_1().bottom_1().child(
-                                        surface("emote-picker-button")
-                                            .colors(gpui_kit::transparent_black(), palette.accent)
-                                            .foreground(
-                                                palette.muted_foreground,
-                                                palette.foreground,
-                                            )
-                                            .size(px(28.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .tw_rounded_md()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.emit(ComposerEvent::OpenEmotePicker)
-                                            }))
-                                            .child(lucide("face-slightly-smiling").size(px(16.))),
-                                    ),
-                                ),
+                                .when(banner.is_some(), |this| this.mt(px(BANNER_OFFSET)))
+                                .children(banner)
+                                .child(self.render_input_box(can_send, &palette, cx)),
                         ),
                 )
                 .child({

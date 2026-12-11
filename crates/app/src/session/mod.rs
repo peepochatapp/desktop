@@ -1,11 +1,12 @@
 mod auth;
 mod credentials;
+mod notices;
 mod picker;
 mod room;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Task, WeakEntity};
@@ -27,9 +28,14 @@ use peepochat_irc::recent::{
 };
 use peepochat_irc::send::{
     CHAT_RATE_LIMIT_TOO_FAST_MESSAGE, CHAT_RATE_LIMIT_TOO_MANY_MESSAGE, ChatRateLimitResult,
-    ChatRateLimiter, ChatSenderPrivileges, is_privileged_channel_sender,
+    ChatRateLimiter, ChatSenderPrivileges, SendBlockKind, classify_send_notice,
+    format_slow_mode_hint, is_automod_hold_notice_text, is_persistent_send_block_text,
+    is_privileged_channel_sender, is_send_rejection_notice, is_timeout_composer_notice_text,
+    slow_mode_remaining_seconds, timeout_composer_notice_id,
 };
-use peepochat_model::{ChatEvent, ConnectionRole, TimelineItem, TwitchUser, normalize_login};
+use peepochat_model::{
+    ChatEvent, ConnectionRole, SystemMessage, TimelineItem, TwitchUser, normalize_login,
+};
 use peepochat_twitch::badges::{
     BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
 };
@@ -45,6 +51,7 @@ use peepochat_twitch::rcw::{
 
 pub use auth::{AuthState, fetch_login_user};
 pub use credentials::{CredentialStore, StoredCredentials};
+pub use notices::{ComposerNotice, ComposerNoticeKind, PendingSend, SendBlock};
 pub use room::{Room, RoomEvent, RoomStatus};
 
 use crate::runtime;
@@ -72,7 +79,9 @@ pub struct FollowedChannels {
 }
 
 pub enum SendOutcome {
-    Sent,
+    Sent { sent_text: String, is_action: bool },
+    Done,
+    Hint { message: String },
     Feedback { level: NoticeLevel, message: String },
 }
 
@@ -144,6 +153,8 @@ pub struct Session {
     refresh_task: Option<Task<()>>,
     user_cache: HashMap<String, Arc<TwitchUser>>,
     visible_rooms: HashSet<String>,
+    last_sent_at: HashMap<String, chrono::DateTime<Utc>>,
+    send_block_tasks: HashMap<String, Task<()>>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -238,6 +249,8 @@ impl Session {
             refresh_task: None,
             user_cache: HashMap::new(),
             visible_rooms: HashSet::new(),
+            last_sent_at: HashMap::new(),
+            send_block_tasks: HashMap::new(),
         }
     }
 
@@ -461,6 +474,10 @@ impl Session {
         self.rooms.retain(|login, _| desired_set.contains(login));
         self.room_assets
             .retain(|login, _| desired_set.contains(login));
+        self.last_sent_at
+            .retain(|login, _| desired_set.contains(login));
+        self.send_block_tasks
+            .retain(|login, _| desired_set.contains(login));
         let limit = self.config.chat.max_live_messages_per_channel as usize;
         let mut added = Vec::new();
         for login in &desired {
@@ -500,6 +517,7 @@ impl Session {
     ) {
         match event {
             RoomEvent::RoomIdResolved => self.load_room_assets(login, cx),
+            RoomEvent::ComposerChanged | RoomEvent::SendRejected { .. } => {}
             RoomEvent::MessageReceived { mentions_self } => {
                 if self.visible_rooms.contains(login) {
                     return;
@@ -614,12 +632,7 @@ impl Session {
                         room.update(cx, |room, cx| room.apply_self_state(state, cx));
                     }
                 }
-                ChatEvent::System(message) => {
-                    let target = message.channel.as_deref().map(normalize_login);
-                    if let Some(room) = target.and_then(|login| self.rooms.get(&login)) {
-                        room.update(cx, |room, cx| room.push_system(*message, cx));
-                    }
-                }
+                ChatEvent::System(message) => self.handle_send_notice(*message, cx),
                 ChatEvent::AuthFailure => {
                     self.send_connected = false;
                     self.refresh_access_token(cx);
@@ -627,6 +640,117 @@ impl Session {
                 _ => {}
             }
         }
+    }
+
+    fn handle_send_notice(&mut self, message: SystemMessage, cx: &mut Context<Self>) {
+        let Some(login) = message.channel.as_deref().map(normalize_login) else {
+            return;
+        };
+        let Some(room) = self.rooms.get(&login).cloned() else {
+            return;
+        };
+        let now = Utc::now();
+        let instant = Instant::now();
+        if let Some(block) = classify_send_notice(&message, now) {
+            let block = SendBlock::from(block);
+            let is_timeout = block.kind == SendBlockKind::Timeout;
+            let notice = block.message.clone();
+            self.set_send_block(&login, block, cx);
+            let has_recent_pending = room
+                .read(cx)
+                .pending_send
+                .as_ref()
+                .is_some_and(|pending| pending.is_recent(instant));
+            if is_timeout
+                && !has_recent_pending
+                && let Some(id) = timeout_composer_notice_id(&login)
+            {
+                room.update(cx, |room, cx| {
+                    room.push_composer_notice(
+                        ComposerNotice::new(id, notice).kind(ComposerNoticeKind::Timeout),
+                        cx,
+                    )
+                });
+            }
+        }
+        if !is_send_rejection_notice(&message) {
+            room.update(cx, |room, cx| room.push_system(message, cx));
+            return;
+        }
+        let pending = room.update(cx, |room, _| room.take_recent_pending_send(instant));
+        if pending.is_some() {
+            self.forget_last_send(&login, now);
+        }
+        let text = message.text;
+        room.update(cx, |room, cx| {
+            let had_pending = pending.is_some();
+            if let Some(pending) = pending {
+                room.reject_pending_send(pending, cx);
+            }
+            if is_timeout_composer_notice_text(&text) {
+                if had_pending {
+                    room.push_local_composer_notice(
+                        "rejected-timeout",
+                        text,
+                        ComposerNoticeKind::Timeout,
+                        cx,
+                    );
+                }
+                return;
+            }
+            if is_persistent_send_block_text(&text) {
+                return;
+            }
+            if is_automod_hold_notice_text(&text) {
+                let id = room.composer_notices.next_local_id("rejected-automod");
+                room.push_composer_notice_unless_kind_present(
+                    ComposerNotice::new(id, text).kind(ComposerNoticeKind::AutomodHold),
+                    cx,
+                );
+                return;
+            }
+            room.push_local_composer_notice("rejected", text, ComposerNoticeKind::General, cx);
+        });
+    }
+
+    fn forget_last_send(&mut self, login: &str, now: chrono::DateTime<Utc>) {
+        self.rate_limiter.unrecord_last(login, now);
+        self.last_sent_at.remove(login);
+    }
+
+    fn set_send_block(&mut self, login: &str, block: SendBlock, cx: &mut Context<Self>) {
+        let Some(room) = self.rooms.get(login).cloned() else {
+            return;
+        };
+        let expires_at = block.expires_at;
+        room.update(cx, |room, cx| room.set_send_block(Some(block), cx));
+        let Some(expires_at) = expires_at else {
+            self.send_block_tasks.remove(login);
+            return;
+        };
+        let delay = (expires_at - Utc::now()).to_std().unwrap_or_default();
+        let login = login.to_owned();
+        let task_login = login.clone();
+        let task = cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |session, cx| {
+                session.send_block_tasks.remove(&task_login);
+                let Some(room) = session.rooms.get(&task_login).cloned() else {
+                    return;
+                };
+                room.update(cx, |room, cx| {
+                    if room
+                        .send_block
+                        .as_ref()
+                        .is_some_and(|block| block.expires_at == Some(expires_at))
+                    {
+                        room.set_send_block(None, cx);
+                        room.dismiss_composer_notice_kind(ComposerNoticeKind::Timeout, cx);
+                    }
+                });
+            });
+        });
+        self.send_block_tasks.insert(login, task);
     }
 
     fn start_send_connection(&mut self, cx: &mut Context<Self>) {
@@ -1389,22 +1513,38 @@ impl Session {
                 message: "Not connected to chat.".into(),
             };
         };
-        let self_state = self.rooms.get(login).and_then(|room| {
-            room.read(cx)
-                .self_state
-                .as_ref()
-                .map(ChatSenderPrivileges::from)
-        });
+        let room = self.rooms.get(login).map(|room| room.read(cx));
+        if let Some(block) = room
+            .and_then(Room::active_send_block)
+            .filter(|block| block.kind == SendBlockKind::Ban)
+        {
+            return SendOutcome::Feedback {
+                level: NoticeLevel::Error,
+                message: block.message.clone(),
+            };
+        }
+        let self_state =
+            room.and_then(|room| room.self_state.as_ref().map(ChatSenderPrivileges::from));
         let privileged = is_privileged_channel_sender(login, self.self_login(), self_state);
         let now = Utc::now();
+        if !privileged
+            && let Some(room) = room
+            && room.modes.slow_mode
+            && let Some(last_sent_at) = self.last_sent_at.get(login)
+            && let Some(remaining) =
+                slow_mode_remaining_seconds(*last_sent_at, room.modes.slow_mode_seconds, now)
+        {
+            return SendOutcome::Hint {
+                message: format_slow_mode_hint(remaining),
+            };
+        }
         let message = match self.rate_limiter.check(login, privileged, now) {
             ChatRateLimitResult::Ok => None,
             ChatRateLimitResult::TooFast => Some(CHAT_RATE_LIMIT_TOO_FAST_MESSAGE),
             ChatRateLimitResult::TooMany => Some(CHAT_RATE_LIMIT_TOO_MANY_MESSAGE),
         };
         if let Some(message) = message {
-            return SendOutcome::Feedback {
-                level: NoticeLevel::Error,
+            return SendOutcome::Hint {
                 message: message.into(),
             };
         }
@@ -1416,7 +1556,11 @@ impl Session {
         match result {
             Ok(()) => {
                 self.rate_limiter.record(login, now);
-                SendOutcome::Sent
+                self.last_sent_at.insert(login.to_owned(), now);
+                SendOutcome::Sent {
+                    sent_text: text.trim().to_owned(),
+                    is_action: action,
+                }
             }
             Err(SendError::EmptyMessage) => SendOutcome::Feedback {
                 level: NoticeLevel::Error,
@@ -1475,7 +1619,7 @@ impl Session {
                     .update(cx, |session, cx| {
                         session.send_privmsg(&login, &raw_input, None, false, cx)
                     })
-                    .unwrap_or(SendOutcome::Sent),
+                    .unwrap_or(SendOutcome::Done),
                 ChatCommandResult::Feedback { level, message } => SendOutcome::Feedback {
                     level: match level {
                         CommandFeedbackLevel::Info => NoticeLevel::Success,
@@ -1487,8 +1631,8 @@ impl Session {
                     .update(cx, |session, cx| {
                         session.send_privmsg(&login, &text, None, true, cx)
                     })
-                    .unwrap_or(SendOutcome::Sent),
-                ChatCommandResult::OpenUserCard { .. } => SendOutcome::Sent,
+                    .unwrap_or(SendOutcome::Done),
+                ChatCommandResult::OpenUserCard { .. } => SendOutcome::Done,
                 ChatCommandResult::BlockedUserChanged { message, .. } => SendOutcome::Feedback {
                     level: NoticeLevel::Success,
                     message,

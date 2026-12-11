@@ -198,10 +198,25 @@ fn render_screenshots() {
         });
         session.update(cx, |session, cx| {
             let now = chrono::Utc::now();
-            let events = parse_recent_chat_messages(&fixture_lines("pokimane"), now)
-                .into_iter()
-                .map(|message| ChatEvent::Message(Box::new(message)))
-                .collect();
+            let mut events: Vec<ChatEvent> =
+                parse_recent_chat_messages(&fixture_lines("pokimane"), now)
+                    .into_iter()
+                    .map(|message| ChatEvent::Message(Box::new(message)))
+                    .collect();
+            events.push(ChatEvent::RoomState(peepochat_model::RoomStateUpdate {
+                channel: "pokimane".to_owned(),
+                room_id: Some("44445592".to_owned()),
+                modes: peepochat_model::ChatModesPatch {
+                    emote_only: Some(false),
+                    subscribers_only: Some(false),
+                    followers_only: Some(true),
+                    followers_only_minutes: Some(0),
+                    slow_mode: Some(false),
+                    slow_mode_seconds: Some(0),
+                    unique_mode: Some(false),
+                },
+                is_complete: true,
+            }));
             session.handle_read_events(events, cx);
         });
     });

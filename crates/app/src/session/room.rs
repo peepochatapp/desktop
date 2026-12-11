@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use std::time::Instant;
+
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
 use indexmap::IndexMap;
@@ -9,6 +11,7 @@ use peepochat_config::AppConfig;
 use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_emotes::picker::EmotePickerPlatform;
 use peepochat_irc::chatters::{ChatterIndex, ChatterSighting};
+use peepochat_irc::modes::format_chat_modes_notice;
 use peepochat_irc::timeline::{
     ClearChatOptions, DeletedMessagesBehavior as TimelineDeletedBehavior, DisconnectTimelineAnchor,
     Timeline,
@@ -18,6 +21,8 @@ use peepochat_model::{
     SelfChatState, SystemMessage, TimelineItem,
 };
 use peepochat_twitch::badges::BadgeCatalog;
+
+use super::notices::{ComposerNotice, ComposerNoticeKind, ComposerNotices, PendingSend, SendBlock};
 
 const MAX_CHATTER_COLORS: usize = 5000;
 
@@ -32,6 +37,8 @@ pub enum RoomStatus {
 pub enum RoomEvent {
     MessageReceived { mentions_self: bool },
     RoomIdResolved,
+    ComposerChanged,
+    SendRejected { restore: Box<PendingSend> },
 }
 
 pub struct Room {
@@ -52,6 +59,10 @@ pub struct Room {
     pub has_mention: bool,
     pub chatters: ChatterIndex,
     pub chatter_colors: Rc<RefCell<IndexMap<String, String>>>,
+    pub composer_notices: ComposerNotices,
+    pub pending_send: Option<PendingSend>,
+    pub send_block: Option<SendBlock>,
+    modes_notice_pending: bool,
 }
 
 impl EventEmitter<RoomEvent> for Room {}
@@ -99,6 +110,10 @@ impl Room {
             has_mention: false,
             chatters: ChatterIndex::new(),
             chatter_colors: Rc::default(),
+            composer_notices: ComposerNotices::default(),
+            pending_send: None,
+            send_block: None,
+            modes_notice_pending: true,
         }
     }
 
@@ -115,6 +130,11 @@ impl Room {
         cx: &mut Context<Self>,
     ) {
         let mentions_self = self_login.is_some_and(|login| message_mentions(&message, login));
+        if let (Some(pending), Some(login)) = (&self.pending_send, self_login)
+            && pending.matches_echo(&message, login)
+        {
+            self.pending_send = None;
+        }
         self.chatters.note(sighting(&message));
         self.note_color(&message.user_name, message.color.as_deref());
         let result = self.timeline.push_live(TimelineItem::chat(message, false));
@@ -169,6 +189,14 @@ impl Room {
     pub fn apply_room_state(&mut self, update: &RoomStateUpdate, cx: &mut Context<Self>) {
         self.modes.apply(&update.modes);
         self.modes_known = true;
+        if self.modes_notice_pending && update.is_complete {
+            self.modes_notice_pending = false;
+            if let Some(text) = format_chat_modes_notice(&self.modes) {
+                let id = format!("{}:modes:{text}", self.login);
+                self.composer_notices.push(ComposerNotice::new(id, text));
+            }
+        }
+        cx.emit(RoomEvent::ComposerChanged);
         if let Some(room_id) = update.room_id.as_ref().filter(|id| !id.is_empty())
             && self.room_id.as_deref() != Some(room_id.as_str())
         {
@@ -255,7 +283,84 @@ impl Room {
     }
 
     pub fn apply_self_state(&mut self, state: SelfChatState, cx: &mut Context<Self>) {
+        if self.self_state.as_ref() == Some(&state) {
+            return;
+        }
         self.self_state = Some(state);
+        cx.emit(RoomEvent::ComposerChanged);
+        cx.notify();
+    }
+
+    pub fn push_composer_notice(&mut self, notice: ComposerNotice, cx: &mut Context<Self>) {
+        if self.composer_notices.push(notice) {
+            cx.emit(RoomEvent::ComposerChanged);
+        }
+    }
+
+    pub fn push_composer_notice_unless_kind_present(
+        &mut self,
+        notice: ComposerNotice,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_notices.push_unless_kind_present(notice) {
+            cx.emit(RoomEvent::ComposerChanged);
+        }
+    }
+
+    pub fn push_local_composer_notice(
+        &mut self,
+        prefix: &str,
+        message: impl Into<String>,
+        kind: ComposerNoticeKind,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.composer_notices.next_local_id(prefix);
+        self.push_composer_notice(ComposerNotice::new(id, message).kind(kind), cx);
+    }
+
+    pub fn dismiss_composer_notice(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.composer_notices.dismiss(id) {
+            cx.emit(RoomEvent::ComposerChanged);
+        }
+    }
+
+    pub fn dismiss_composer_notice_kind(
+        &mut self,
+        kind: ComposerNoticeKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_notices.dismiss_kind(kind) {
+            cx.emit(RoomEvent::ComposerChanged);
+        }
+    }
+
+    pub fn set_pending_send(&mut self, pending: Option<PendingSend>) {
+        self.pending_send = pending;
+    }
+
+    pub fn take_recent_pending_send(&mut self, now: Instant) -> Option<PendingSend> {
+        let pending = self.pending_send.take()?;
+        pending.is_recent(now).then_some(pending)
+    }
+
+    pub fn reject_pending_send(&mut self, pending: PendingSend, cx: &mut Context<Self>) {
+        cx.emit(RoomEvent::SendRejected {
+            restore: Box::new(pending),
+        });
+    }
+
+    pub fn active_send_block(&self) -> Option<&SendBlock> {
+        self.send_block
+            .as_ref()
+            .filter(|block| block.is_active(Utc::now()))
+    }
+
+    pub fn set_send_block(&mut self, block: Option<SendBlock>, cx: &mut Context<Self>) {
+        if self.send_block == block {
+            return;
+        }
+        self.send_block = block;
+        cx.emit(RoomEvent::ComposerChanged);
         cx.notify();
     }
 }

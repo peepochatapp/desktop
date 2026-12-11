@@ -216,6 +216,39 @@ pub enum SelfModerationRestriction {
     Clear,
 }
 
+pub fn is_automod_hold_notice_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("automod") || lower.contains("auto mod")
+}
+
+pub fn slow_mode_remaining_seconds(
+    last_sent_at: Timestamp,
+    slow_mode_seconds: u64,
+    now: Timestamp,
+) -> Option<u64> {
+    let window_ms = i64::try_from(slow_mode_seconds).ok()?.checked_mul(1_000)?;
+    let elapsed_ms = now
+        .timestamp_millis()
+        .saturating_sub(last_sent_at.timestamp_millis())
+        .max(0);
+    let remaining_ms = window_ms.saturating_sub(elapsed_ms);
+    if remaining_ms <= 0 {
+        return None;
+    }
+    u64::try_from((remaining_ms + 999) / 1_000).ok()
+}
+
+pub fn format_slow_mode_hint(remaining_seconds: u64) -> String {
+    let unit = if remaining_seconds == 1 {
+        "second"
+    } else {
+        "seconds"
+    };
+    format!(
+        "This room is in slow mode. You can send another message in {remaining_seconds} {unit}."
+    )
+}
+
 pub fn is_timeout_composer_notice_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("timed out") || lower.contains("timeout")
@@ -344,9 +377,10 @@ mod tests {
     use super::{
         ChannelSendBlock, ChatRateLimitResult, ChatRateLimiter, ChatSendFailureReason,
         ChatSenderPrivileges, SendBlockKind, classify_send_notice, format_self_ban_notice_message,
-        format_self_timeout_notice_message, is_persistent_send_block_text,
-        is_privileged_channel_sender, is_send_rejection_notice, is_timeout_composer_notice_text,
-        map_rate_limit_result, parse_timeout_remaining_seconds, timeout_composer_notice_id,
+        format_self_timeout_notice_message, format_slow_mode_hint, is_automod_hold_notice_text,
+        is_persistent_send_block_text, is_privileged_channel_sender, is_send_rejection_notice,
+        is_timeout_composer_notice_text, map_rate_limit_result, parse_timeout_remaining_seconds,
+        slow_mode_remaining_seconds, timeout_composer_notice_id,
     };
     use crate::parse::empty_system_message;
 
@@ -668,5 +702,46 @@ mod tests {
             format_self_ban_notice_message(),
             "You are permanently banned from talking in this channel."
         );
+    }
+
+    #[test]
+    fn slow_mode_remaining_rounds_up_and_expires() {
+        assert_eq!(slow_mode_remaining_seconds(ts(T0), 30, ts(T0)), Some(30));
+        assert_eq!(
+            slow_mode_remaining_seconds(ts(T0), 30, ts(T0 + 1)),
+            Some(30)
+        );
+        assert_eq!(
+            slow_mode_remaining_seconds(ts(T0), 30, ts(T0 + 29_001)),
+            Some(1)
+        );
+        assert_eq!(
+            slow_mode_remaining_seconds(ts(T0), 30, ts(T0 + 30_000)),
+            None
+        );
+        assert_eq!(slow_mode_remaining_seconds(ts(T0), 0, ts(T0)), None);
+        assert_eq!(
+            slow_mode_remaining_seconds(ts(T0 + 5_000), 3, ts(T0)),
+            Some(3)
+        );
+        assert_eq!(
+            format_slow_mode_hint(1),
+            "This room is in slow mode. You can send another message in 1 second."
+        );
+        assert_eq!(
+            format_slow_mode_hint(12),
+            "This room is in slow mode. You can send another message in 12 seconds."
+        );
+    }
+
+    #[test]
+    fn detects_automod_hold_notices() {
+        assert!(!is_automod_hold_notice_text(
+            "Your message is being checked by mods and has not been sent."
+        ));
+        assert!(is_automod_hold_notice_text(
+            "Your message was held for review by AutoMod."
+        ));
+        assert!(is_automod_hold_notice_text("Held by Auto Mod"));
     }
 }
