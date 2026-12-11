@@ -93,6 +93,9 @@ pub enum ModActionKind {
     Unban,
     AnonymousTimeout,
     AnonymousBan,
+    SuspiciousMonitored,
+    SuspiciousRestricted,
+    SuspiciousRemoved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,10 +125,50 @@ pub struct SystemMessage {
     pub announcement_theme: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomodHeldStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomodHeldMessage {
+    pub id: String,
+    pub message: ChatMessage,
+    pub held_at: Timestamp,
+    pub status: AutomodHeldStatus,
+}
+
+pub fn automod_held_timeline_id(channel: &str, message_id: &str) -> String {
+    format!(
+        "{}:automod:{}",
+        crate::normalize_login(channel),
+        message_id.trim()
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspiciousUserStatus {
+    Monitored,
+    Restricted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspiciousUserMessage {
+    pub message: ChatMessage,
+    pub status: SuspiciousUserStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineEntry {
     Chat(Arc<ChatMessage>),
     System(Arc<SystemMessage>),
+    Automod(Arc<AutomodHeldMessage>),
+    Suspicious(Arc<SuspiciousUserMessage>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,10 +192,26 @@ impl TimelineItem {
         }
     }
 
+    pub fn automod(message: AutomodHeldMessage, is_historical: bool) -> Self {
+        Self {
+            entry: TimelineEntry::Automod(Arc::new(message)),
+            is_historical,
+        }
+    }
+
+    pub fn suspicious(message: SuspiciousUserMessage, is_historical: bool) -> Self {
+        Self {
+            entry: TimelineEntry::Suspicious(Arc::new(message)),
+            is_historical,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match &self.entry {
             TimelineEntry::Chat(message) => &message.id,
             TimelineEntry::System(message) => &message.id,
+            TimelineEntry::Automod(message) => &message.id,
+            TimelineEntry::Suspicious(message) => &message.message.id,
         }
     }
 
@@ -160,13 +219,23 @@ impl TimelineItem {
         match &self.entry {
             TimelineEntry::Chat(message) => message.received_at,
             TimelineEntry::System(message) => message.received_at,
+            TimelineEntry::Automod(message) => message.message.received_at,
+            TimelineEntry::Suspicious(message) => message.message.received_at,
         }
     }
 
     pub fn as_chat(&self) -> Option<&Arc<ChatMessage>> {
         match &self.entry {
             TimelineEntry::Chat(message) => Some(message),
-            TimelineEntry::System(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn chat_like(&self) -> Option<&ChatMessage> {
+        match &self.entry {
+            TimelineEntry::Chat(message) => Some(message),
+            TimelineEntry::Suspicious(message) => Some(&message.message),
+            TimelineEntry::System(_) | TimelineEntry::Automod(_) => None,
         }
     }
 }

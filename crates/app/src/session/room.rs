@@ -15,7 +15,7 @@ use peepochat_irc::timeline::{
 };
 use peepochat_model::{
     ChatMessage, ChatModes, ClearChatEvent, ClearMessageEvent, LiveStream, RoomStateUpdate,
-    SelfChatState, SystemMessage, TimelineEntry, TimelineItem,
+    SelfChatState, SystemMessage, TimelineItem,
 };
 use peepochat_twitch::badges::BadgeCatalog;
 
@@ -142,13 +142,8 @@ impl Room {
     }
 
     pub fn note_historical_chatters(&mut self, items: &[TimelineItem]) {
-        let messages: Vec<&ChatMessage> = items
-            .iter()
-            .filter_map(|item| match &item.entry {
-                TimelineEntry::Chat(message) => Some(message.as_ref()),
-                TimelineEntry::System(_) => None,
-            })
-            .collect();
+        let messages: Vec<&ChatMessage> =
+            items.iter().filter_map(TimelineItem::chat_like).collect();
         for message in messages.iter().rev() {
             if !self
                 .chatter_colors

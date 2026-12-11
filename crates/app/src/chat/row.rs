@@ -19,8 +19,9 @@ use peepochat_emotes::hydrate::{
 };
 use peepochat_emotes::tokens::tokenize_body;
 use peepochat_model::{
-    BodyToken, ChatGif, ChatMessage, ChatReply, Emote, ModActionKind, NoticeActor, SelfChatState,
-    SystemEventKind, SystemMessage, TimelineEntry, TimelineItem,
+    AutomodHeldMessage, BodyToken, ChatGif, ChatMessage, ChatReply, Emote, ModActionKind,
+    NoticeActor, SelfChatState, SuspiciousUserMessage, SystemEventKind, SystemMessage,
+    TimelineEntry, TimelineItem,
 };
 use peepochat_twitch::badges::BadgeCatalog;
 use peepochat_twitch::moderation::permissions::{
@@ -696,6 +697,12 @@ impl RowEnv {
             TimelineEntry::System(message) => {
                 self.render_system(message, item.is_historical, body, state)
             }
+            TimelineEntry::Automod(held) => {
+                self.render_automod(held, item.is_historical, body, state)
+            }
+            TimelineEntry::Suspicious(suspicious) => {
+                self.render_suspicious(suspicious, item.is_historical, body, state)
+            }
         }
     }
 
@@ -1300,6 +1307,30 @@ impl RowEnv {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_automod(
+        &self,
+        held: &Arc<AutomodHeldMessage>,
+        historical: bool,
+        _body: Option<&BodyModel>,
+        state: &RowState,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("automod-{}", held.id));
+        self.row_shell(id, state, historical, false)
+            .into_any_element()
+    }
+
+    fn render_suspicious(
+        &self,
+        suspicious: &Arc<SuspiciousUserMessage>,
+        historical: bool,
+        _body: Option<&BodyModel>,
+        state: &RowState,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("suspicious-{}", suspicious.message.id));
+        self.row_shell(id, state, historical, false)
+            .into_any_element()
     }
 
     fn mod_action_items(&self, message: &SystemMessage, items: &mut Vec<FlowItem>) {

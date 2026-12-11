@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use peepochat_model::{
-    Badge, ChatMessage, ClearChatEvent, ClearMessageEvent, SelfChatState, SystemMessage,
-    TimelineEntry, TimelineItem, Timestamp, normalize_login,
+    AutomodHeldMessage, AutomodHeldStatus, Badge, ChatMessage, ClearChatEvent, ClearMessageEvent,
+    SelfChatState, SuspiciousUserMessage, SystemMessage, TimelineEntry, TimelineItem, Timestamp,
+    normalize_login,
 };
 
 use crate::parse::create_clear_chat_mod_action_message;
@@ -570,27 +571,34 @@ impl Timeline {
         let mut changed = false;
 
         for entry in std::mem::take(&mut self.items) {
-            if let TimelineEntry::Chat(ref message) = entry.entry
-                && matches(message)
-            {
-                deleted_message_ids.push(message.id.clone());
-                if message.deleted_at.is_some() {
-                    next.push(entry);
-                    continue;
-                }
-
-                changed = true;
-                if behavior == DeletedMessagesBehavior::Remove {
-                    continue;
-                }
-
-                let mut updated = (**message).clone();
-                updated.deleted_at = Some(deleted_at);
-                next.push(TimelineItem::chat(updated, entry.is_historical));
+            let Some(message) = entry.chat_like().filter(|message| matches(message)) else {
+                next.push(entry);
+                continue;
+            };
+            deleted_message_ids.push(message.id.clone());
+            if message.deleted_at.is_some() {
+                next.push(entry);
                 continue;
             }
 
-            next.push(entry);
+            changed = true;
+            if behavior == DeletedMessagesBehavior::Remove {
+                continue;
+            }
+
+            let updated = match &entry.entry {
+                TimelineEntry::Suspicious(suspicious) => {
+                    let mut updated = (**suspicious).clone();
+                    updated.message.deleted_at = Some(deleted_at);
+                    TimelineItem::suspicious(updated, entry.is_historical)
+                }
+                _ => {
+                    let mut updated = message.clone();
+                    updated.deleted_at = Some(deleted_at);
+                    TimelineItem::chat(updated, entry.is_historical)
+                }
+            };
+            next.push(updated);
         }
 
         self.items = next;
@@ -658,12 +666,12 @@ impl Timeline {
         }
 
         let mut cleared_ids = Vec::new();
-        self.items.retain(|entry| match &entry.entry {
-            TimelineEntry::Chat(message) => {
+        self.items.retain(|entry| match entry.chat_like() {
+            Some(message) => {
                 cleared_ids.push(message.id.clone());
                 false
             }
-            TimelineEntry::System(_) => true,
+            None => true,
         });
 
         if !cleared_ids.is_empty() {
@@ -679,9 +687,10 @@ impl Timeline {
 
     pub fn purge_deleted(&mut self) -> usize {
         let before = self.items.len();
-        self.items.retain(|entry| match &entry.entry {
-            TimelineEntry::Chat(message) => message.deleted_at.is_none(),
-            TimelineEntry::System(_) => true,
+        self.items.retain(|entry| {
+            entry
+                .chat_like()
+                .is_none_or(|message| message.deleted_at.is_none())
         });
         let removed = before - self.items.len();
         if removed > 0 {
@@ -696,10 +705,8 @@ impl Timeline {
         F: Fn(&ChatMessage) -> bool,
     {
         let before = self.items.len();
-        self.items.retain(|entry| match &entry.entry {
-            TimelineEntry::Chat(message) => !matches(message),
-            TimelineEntry::System(_) => true,
-        });
+        self.items
+            .retain(|entry| entry.chat_like().is_none_or(|message| !matches(message)));
         let removed = before - self.items.len();
         if removed > 0 {
             self.rebuild_index();
@@ -713,6 +720,91 @@ impl Timeline {
             (!user_id.is_empty() && message.user_id.as_deref() == Some(user_id))
                 || (!login.is_empty() && message.user_name.eq_ignore_ascii_case(login))
         })
+    }
+
+    pub fn replace_item(&mut self, id: &str, item: TimelineItem) -> bool {
+        if item.id() != id {
+            return false;
+        }
+        let Some(index) = self.items.iter().position(|entry| entry.id() == id) else {
+            return false;
+        };
+        let is_historical = self.items[index].is_historical;
+        self.items[index] = TimelineItem {
+            is_historical,
+            ..item
+        };
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn remove_id(&mut self, id: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|entry| entry.id() != id);
+        if self.items.len() == before {
+            return false;
+        }
+        self.rebuild_index();
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn upsert_automod(&mut self, message: AutomodHeldMessage) -> bool {
+        let id = message.id.clone();
+        if let Some(existing) = self.items.iter().find(|entry| entry.id() == id) {
+            let pending = matches!(
+                &existing.entry,
+                TimelineEntry::Automod(held) if held.status == AutomodHeldStatus::Pending
+            );
+            return pending && self.replace_item(&id, TimelineItem::automod(message, false));
+        }
+        self.push_live(TimelineItem::automod(message, false))
+            .added_count
+            > 0
+    }
+
+    pub fn resolve_automod(&mut self, id: &str, status: AutomodHeldStatus) -> bool {
+        let Some(TimelineEntry::Automod(held)) = self
+            .items
+            .iter()
+            .find(|entry| entry.id() == id)
+            .map(|entry| &entry.entry)
+        else {
+            return false;
+        };
+        if held.status != AutomodHeldStatus::Pending || status == AutomodHeldStatus::Pending {
+            return false;
+        }
+        let mut updated = (**held).clone();
+        updated.status = status;
+        self.replace_item(id, TimelineItem::automod(updated, false))
+    }
+
+    pub fn upsert_suspicious(&mut self, mut message: SuspiciousUserMessage) -> bool {
+        let id = message.message.id.clone();
+        if let Some(existing) = self
+            .items
+            .iter()
+            .find(|entry| entry.id() == id)
+            .and_then(TimelineItem::chat_like)
+        {
+            if message.message.color.is_none() {
+                message.message.color = existing.color.clone();
+            }
+            if existing.deleted_at.is_some() {
+                message.message.deleted_at = existing.deleted_at;
+            }
+            if message.message.reply.is_none() {
+                message.message.reply = existing.reply.clone();
+            }
+            return self.replace_item(&id, TimelineItem::suspicious(message, false));
+        }
+        if self.ids.contains(&id) {
+            return false;
+        }
+        self.push_live(TimelineItem::suspicious(message, false))
+            .added_count
+            > 0
     }
 
     fn rebuild_index(&mut self) {
@@ -732,7 +824,9 @@ impl Timeline {
 mod tests {
     use chrono::DateTime;
     use peepochat_model::{
-        Badge, ClearChatEvent, ClearMessageEvent, SelfChatState, TimelineItem, Timestamp,
+        AutomodHeldMessage, AutomodHeldStatus, Badge, ClearChatEvent, ClearMessageEvent,
+        SelfChatState, SuspiciousUserMessage, SuspiciousUserStatus, TimelineEntry, TimelineItem,
+        Timestamp, automod_held_timeline_id,
     };
     use pretty_assertions::assert_eq;
 
@@ -1208,5 +1302,92 @@ mod tests {
                 is_vip: false,
             }
         );
+    }
+
+    fn held(id: &str, status: AutomodHeldStatus) -> AutomodHeldMessage {
+        let TimelineEntry::Chat(message) = chat(id, "spammer", Some("9"), false, BASE_TS).entry
+        else {
+            unreachable!()
+        };
+        AutomodHeldMessage {
+            id: automod_held_timeline_id("chan", id),
+            message: (*message).clone(),
+            held_at: ts(BASE_TS),
+            status,
+        }
+    }
+
+    #[test]
+    fn automod_upsert_only_replaces_pending_entries_and_resolves_once() {
+        let mut timeline = Timeline::new(50);
+        assert!(timeline.upsert_automod(held("a", AutomodHeldStatus::Pending)));
+        let id = automod_held_timeline_id("chan", "a");
+        assert_eq!(id, "chan:automod:a");
+
+        assert!(timeline.upsert_automod(held("a", AutomodHeldStatus::Pending)));
+        assert_eq!(timeline.len(), 1);
+
+        assert!(!timeline.resolve_automod(&id, AutomodHeldStatus::Pending));
+        assert!(timeline.resolve_automod(&id, AutomodHeldStatus::Expired));
+        assert!(!timeline.resolve_automod(&id, AutomodHeldStatus::Approved));
+        assert!(!timeline.upsert_automod(held("a", AutomodHeldStatus::Pending)));
+        let TimelineEntry::Automod(stored) = &timeline.items()[0].entry else {
+            panic!("expected automod entry");
+        };
+        assert_eq!(stored.status, AutomodHeldStatus::Expired);
+
+        let revision = timeline.revision();
+        assert!(timeline.remove_id(&id));
+        assert!(timeline.is_empty());
+        assert!(!timeline.contains_id(&id));
+        assert!(timeline.revision() > revision);
+        assert!(!timeline.remove_id(&id));
+    }
+
+    #[test]
+    fn suspicious_upsert_replaces_chat_entry_and_keeps_deletion_state() {
+        let mut timeline = Timeline::new(50);
+        timeline.push_live(chat("m1", "sus", Some("7"), false, BASE_TS));
+        timeline.push_live(chat("m2", "other", Some("8"), false, BASE_TS + 1));
+        timeline.apply_deleted_behavior(
+            |message| message.id == "m1",
+            ts(BASE_TS + 5),
+            DeletedMessagesBehavior::Strikethrough,
+        );
+
+        let TimelineEntry::Chat(base) = chat("m1", "sus", Some("7"), false, BASE_TS).entry else {
+            unreachable!()
+        };
+        let mut message = (*base).clone();
+        message.color = None;
+        assert!(timeline.upsert_suspicious(SuspiciousUserMessage {
+            message,
+            status: SuspiciousUserStatus::Restricted,
+        }));
+        assert_eq!(ids(timeline.items()), vec!["m1", "m2"]);
+        let TimelineEntry::Suspicious(stored) = &timeline.items()[0].entry else {
+            panic!("expected suspicious entry");
+        };
+        assert_eq!(stored.message.deleted_at, Some(ts(BASE_TS + 5)));
+
+        assert_eq!(
+            timeline
+                .push_live(chat("m1", "sus", Some("7"), false, BASE_TS))
+                .added_count,
+            0
+        );
+
+        assert_eq!(timeline.purge_deleted(), 1);
+        assert_eq!(ids(timeline.items()), vec!["m2"]);
+
+        let TimelineEntry::Chat(fresh) = chat("m3", "sus", Some("7"), false, BASE_TS).entry else {
+            unreachable!()
+        };
+        assert!(timeline.upsert_suspicious(SuspiciousUserMessage {
+            message: (*fresh).clone(),
+            status: SuspiciousUserStatus::Monitored,
+        }));
+        assert_eq!(ids(timeline.items()), vec!["m2", "m3"]);
+        assert_eq!(timeline.purge_messages_from_user("7", "sus"), 1);
     }
 }

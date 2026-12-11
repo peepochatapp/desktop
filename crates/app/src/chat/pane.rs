@@ -84,16 +84,23 @@ struct Entry {
 
 impl Entry {
     fn new(item: TimelineItem, alternate: bool, pings: &PingMatcher) -> Self {
-        let ping = match &item.entry {
-            TimelineEntry::Chat(message) => pings.match_message(message).map(|ping| ping.range),
-            TimelineEntry::System(_) => None,
-        };
+        let ping = entry_ping(&item, pings);
         Self {
             item,
             body: None,
             ping,
             alternate,
         }
+    }
+}
+
+fn entry_ping(item: &TimelineItem, pings: &PingMatcher) -> Option<Option<std::ops::Range<usize>>> {
+    match &item.entry {
+        TimelineEntry::Chat(message) => pings.match_message(message).map(|ping| ping.range),
+        TimelineEntry::Suspicious(message) => {
+            pings.match_message(&message.message).map(|ping| ping.range)
+        }
+        TimelineEntry::System(_) | TimelineEntry::Automod(_) => None,
     }
 }
 
@@ -104,6 +111,8 @@ fn same_entry(left: &TimelineItem, right: &TimelineItem) -> bool {
     match (&left.entry, &right.entry) {
         (TimelineEntry::Chat(a), TimelineEntry::Chat(b)) => Arc::ptr_eq(a, b),
         (TimelineEntry::System(a), TimelineEntry::System(b)) => Arc::ptr_eq(a, b),
+        (TimelineEntry::Automod(a), TimelineEntry::Automod(b)) => Arc::ptr_eq(a, b),
+        (TimelineEntry::Suspicious(a), TimelineEntry::Suspicious(b)) => Arc::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -450,12 +459,7 @@ impl ChatPane {
         if config_changed {
             self.pings = Rc::new(PingMatcher::for_row_highlights(&config));
             for entry in &mut self.entries {
-                entry.ping = match &entry.item.entry {
-                    TimelineEntry::Chat(message) => {
-                        self.pings.match_message(message).map(|ping| ping.range)
-                    }
-                    TimelineEntry::System(_) => None,
-                };
+                entry.ping = entry_ping(&entry.item, &self.pings);
             }
         }
         let callbacks = self.env.callbacks.clone();
@@ -696,6 +700,16 @@ impl ChatPane {
                 TimelineEntry::System(message) => {
                     build_system_details(message, &room.catalog, zero_width).map(Rc::new)
                 }
+                TimelineEntry::Automod(held) => Some(Rc::new(build_chat_body(
+                    &held.message,
+                    &room.catalog,
+                    zero_width,
+                ))),
+                TimelineEntry::Suspicious(suspicious) => Some(Rc::new(build_chat_body(
+                    &suspicious.message,
+                    &room.catalog,
+                    zero_width,
+                ))),
             });
         }
         let body = entry.body.clone().flatten();
@@ -788,6 +802,13 @@ impl ChatPane {
                         format!("{}: {}", message.display_name, message.text)
                     }
                     TimelineEntry::System(message) => message.text.clone(),
+                    TimelineEntry::Automod(held) => {
+                        format!("{}: {}", held.message.display_name, held.message.text)
+                    }
+                    TimelineEntry::Suspicious(suspicious) => format!(
+                        "{}: {}",
+                        suspicious.message.display_name, suspicious.message.text
+                    ),
                 })
         });
         if !text.is_empty() {
