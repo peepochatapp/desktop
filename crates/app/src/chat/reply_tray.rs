@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -7,9 +8,10 @@ use gpui_kit::{
 };
 use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_irc::threads::{ReplyThread, ReplyThreadRoot, build_reply_thread, reply_in_thread};
-use peepochat_model::{ChatReply, TimelineItem};
+use peepochat_model::{BlockedUsers, ChatReply, TimelineItem};
 
 use super::composer::Composer;
+use super::pane::visible_items;
 use super::row::{BodyModel, RowEnv, ThreadLine, build_chat_body, lucide};
 use crate::ui::button::surface;
 use crate::ui::text::ShadcnRadius;
@@ -19,6 +21,7 @@ const TRAY_MAX_HEIGHT: f32 = 296.;
 #[derive(Clone, PartialEq, Eq)]
 struct TrayKey {
     revision: u64,
+    hidden: Option<usize>,
     reply: ChatReply,
     bodies: (u64, bool),
 }
@@ -34,12 +37,14 @@ impl ReplyTray {
         cached: Option<Self>,
         items: &[TimelineItem],
         revision: u64,
+        hidden: Option<&Arc<BlockedUsers>>,
         reply: &ChatReply,
         catalog: &EmoteCatalog,
         body_key: (u64, bool),
     ) -> Self {
         let key = TrayKey {
             revision,
+            hidden: hidden.map(|hidden| Arc::as_ptr(hidden) as usize),
             reply: reply.clone(),
             bodies: body_key,
         };
@@ -48,7 +53,10 @@ impl ReplyTray {
         {
             return cached;
         }
-        let thread = build_reply_thread(items, reply);
+        let thread = match hidden {
+            Some(hidden) => build_reply_thread(&visible_items(items, hidden), reply),
+            None => build_reply_thread(items, reply),
+        };
         let root = match &thread.root {
             ReplyThreadRoot::Message(message) => Some(message),
             ReplyThreadRoot::Snapshot(_) => None,

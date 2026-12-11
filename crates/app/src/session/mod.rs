@@ -419,9 +419,6 @@ impl Session {
                 });
             }
         }
-        if !previous.chat.hide_blocked_users && self.config.chat.hide_blocked_users {
-            self.purge_blocked_messages(cx);
-        }
         if previous.chat.show_suspicious_activity != self.config.chat.show_suspicious_activity {
             self.sync_eventsub(cx);
         }
@@ -623,15 +620,14 @@ impl Session {
                     }
                 }
                 ChatEvent::Message(message) => {
-                    if self
+                    let hidden = self
                         .hidden_users()
-                        .is_some_and(|hidden| hidden.matches_message(&message))
-                    {
-                        continue;
-                    }
+                        .is_some_and(|hidden| hidden.matches_message(&message));
                     if let Some(room) = self.rooms.get(&normalize_login(&message.channel)) {
                         let self_login = self_login.as_deref();
-                        room.update(cx, |room, cx| room.push_message(*message, self_login, cx));
+                        room.update(cx, |room, cx| {
+                            room.push_message(*message, self_login, !hidden, cx)
+                        });
                     }
                 }
                 ChatEvent::ClearMessage(event) => {
@@ -935,7 +931,7 @@ impl Session {
         }
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
-        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let http = runtime::http();
             let fetch_login = login.clone();
             let result =
@@ -943,16 +939,13 @@ impl Session {
                     async move { fetch_recent_messages(&http, &fetch_login, limit).await },
                 )
                 .await;
-            let mut outcome = match result {
+            let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(%error, "recent messages task failed");
                     return;
                 }
             };
-            if let Ok(items) = outcome.as_mut() {
-                let _ = this.update(cx, |session, _| session.retain_visible_items(items));
-            }
             room.update(cx, |room, cx| {
                 match outcome {
                     Ok(items) => {
@@ -1001,10 +994,10 @@ impl Session {
         }
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
-        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let http = runtime::http();
             let fetch_login = login.clone();
-            let mut fetched =
+            let fetched =
                 runtime::spawn(
                     async move { fetch_recent_messages(&http, &fetch_login, limit).await },
                 )
@@ -1012,7 +1005,6 @@ impl Session {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            let _ = this.update(cx, |session, _| session.retain_visible_items(&mut fetched));
             room.update(cx, |room, cx| {
                 let result = room.timeline.merge_reconnect_gap(
                     fetched,

@@ -189,11 +189,7 @@ impl Session {
                 }
             }
             EventSubUpdate::SuspiciousMessage { channel, message } => {
-                if !self.config.chat.show_suspicious_activity
-                    || self
-                        .hidden_users()
-                        .is_some_and(|hidden| hidden.matches_message(&message.message))
-                {
+                if !self.config.chat.show_suspicious_activity {
                     return;
                 }
                 if let Some(room) = self.rooms.get(&normalize_login(&channel)).cloned() {

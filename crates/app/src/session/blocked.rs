@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
-use peepochat_model::{BlockedUsers, TimelineItem};
+use peepochat_model::BlockedUsers;
 use peepochat_twitch::commands::scopes::{SCOPE_BLOCKED_USERS_MANAGE, SCOPE_BLOCKED_USERS_READ};
 
 use super::{NoticeLevel, Session};
@@ -24,25 +24,6 @@ impl Session {
                 .iter()
                 .any(|scope| scope == SCOPE_BLOCKED_USERS_MANAGE)
         })
-    }
-
-    pub(super) fn retain_visible_items(&self, items: &mut Vec<TimelineItem>) {
-        let Some(hidden) = self.hidden_users() else {
-            return;
-        };
-        items.retain(|item| {
-            item.chat_like()
-                .is_none_or(|message| !hidden.matches_message(message))
-        });
-    }
-
-    pub(super) fn purge_blocked_messages(&mut self, cx: &mut Context<Self>) {
-        let Some(hidden) = self.hidden_users() else {
-            return;
-        };
-        for room in self.rooms.values() {
-            room.update(cx, |room, cx| room.purge_blocked(&hidden, cx));
-        }
     }
 
     pub(super) fn clear_blocked_users(&mut self) {
@@ -84,7 +65,6 @@ impl Session {
                         .iter()
                         .map(|user| (user.user_id.as_str(), user.user_login.as_str())),
                 ));
-                session.purge_blocked_messages(cx);
                 cx.notify();
             });
         })
@@ -108,9 +88,6 @@ impl Session {
             return;
         }
         self.blocked_users = Arc::new(next);
-        if blocked {
-            self.purge_blocked_messages(cx);
-        }
         cx.notify();
     }
 

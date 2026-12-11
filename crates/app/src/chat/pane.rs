@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
-use peepochat_model::{AutomodHeldMessage, ChatMessage, TimelineEntry, TimelineItem};
+use peepochat_model::{AutomodHeldMessage, BlockedUsers, ChatMessage, TimelineEntry, TimelineItem};
 
 use super::composer::{Composer, ComposerEvent};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
@@ -66,6 +66,19 @@ type ConfigSnapshot = (
     peepochat_config::HighlightsConfig,
     Option<peepochat_config::TwitchAccount>,
 );
+
+fn is_hidden_item(item: &TimelineItem, hidden: &BlockedUsers) -> bool {
+    item.chat_like()
+        .is_some_and(|message| hidden.matches_message(message))
+}
+
+pub fn visible_items(items: &[TimelineItem], hidden: &BlockedUsers) -> Vec<TimelineItem> {
+    items
+        .iter()
+        .filter(|item| !is_hidden_item(item, hidden))
+        .cloned()
+        .collect()
+}
 
 fn config_snapshot(config: &AppConfig) -> ConfigSnapshot {
     (
@@ -148,6 +161,7 @@ pub struct ChatPane {
     list: ListState,
     entries: Vec<Entry>,
     seen_revision: Option<u64>,
+    seen_hidden: Option<usize>,
     env: Rc<RowEnv>,
     env_key: Option<EnvKey>,
     config_snapshot: ConfigSnapshot,
@@ -235,6 +249,7 @@ impl ChatPane {
             list,
             entries: Vec::new(),
             seen_revision: None,
+            seen_hidden: None,
             env,
             env_key: None,
             config_snapshot: config_snapshot(&config),
@@ -550,11 +565,14 @@ impl ChatPane {
 
     fn sync_entries(&mut self, cx: &App) {
         let revision = self.room.read(cx).timeline.revision();
-        if self.seen_revision == Some(revision) {
+        let hidden = self.session.read(cx).hidden_users();
+        let hidden_key = hidden.as_ref().map(|hidden| Arc::as_ptr(hidden) as usize);
+        if self.seen_revision == Some(revision) && self.seen_hidden == hidden_key {
             return;
         }
         self.seen_revision = Some(revision);
-        self.apply_timeline(cx);
+        self.seen_hidden = hidden_key;
+        self.apply_timeline(hidden.as_deref(), cx);
         self.row_ids = self
             .entries
             .iter()
@@ -563,9 +581,16 @@ impl ChatPane {
         self.selection.set_order(self.row_ids.iter().cloned());
     }
 
-    fn apply_timeline(&mut self, cx: &App) {
+    fn apply_timeline(&mut self, hidden: Option<&BlockedUsers>, cx: &App) {
         let room = self.room.read(cx);
-        let items = room.timeline.items();
+        let filtered;
+        let items = match hidden {
+            Some(hidden) => {
+                filtered = visible_items(room.timeline.items(), hidden);
+                filtered.as_slice()
+            }
+            None => room.timeline.items(),
+        };
         let new_ids: HashSet<&str> = items.iter().map(TimelineItem::id).collect();
         let old_ids: HashSet<String> = self
             .entries
@@ -715,11 +740,13 @@ impl ChatPane {
     fn render_reply_tray(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cached = self.reply_tray.take();
         let reply = self.composer.read(cx).reply()?.clone();
+        let hidden = self.session.read(cx).hidden_users();
         let room = self.room.read(cx);
         let tray = ReplyTray::sync(
             cached,
             room.timeline.items(),
             room.timeline.revision(),
+            hidden.as_ref(),
             &reply,
             &room.catalog,
             self.body_key,
@@ -1549,6 +1576,46 @@ pub fn copy_text(text: impl Into<String>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chat_item(id: &str, user_id: &str, login: &str) -> TimelineItem {
+        TimelineItem::chat(
+            ChatMessage {
+                id: id.to_owned(),
+                channel: "forsen".to_owned(),
+                room_id: None,
+                source_room_id: None,
+                user_id: Some(user_id.to_owned()),
+                user_name: login.to_owned(),
+                display_name: login.to_owned(),
+                text: "hi".to_owned(),
+                color: None,
+                received_at: chrono::Utc::now(),
+                badges: Vec::new(),
+                badge_info: Vec::new(),
+                emotes: Vec::new(),
+                gifs: Vec::new(),
+                reply: None,
+                bits: None,
+                deleted_at: None,
+                flags: Default::default(),
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn hidden_users_are_filtered_without_touching_the_timeline() {
+        let items = vec![
+            chat_item("1", "10", "alice"),
+            chat_item("2", "20", "nightbot"),
+            chat_item("3", "30", "bob"),
+        ];
+        let hidden = BlockedUsers::from_entries([("20", "nightbot")]);
+        let visible = visible_items(&items, &hidden);
+        let visible: Vec<&str> = visible.iter().map(TimelineItem::id).collect();
+        assert_eq!(visible, vec!["1", "3"]);
+        assert_eq!(items.len(), 3);
+    }
 
     #[test]
     fn headline_matches_web_rules() {
