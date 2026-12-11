@@ -12,13 +12,15 @@ use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_emotes::picker::EmotePickerPlatform;
 use peepochat_irc::chatters::{ChatterIndex, ChatterSighting};
 use peepochat_irc::modes::format_chat_modes_notice;
+use peepochat_irc::parse::is_anonymous_ban_timeout_system_message;
 use peepochat_irc::timeline::{
     ClearChatOptions, DeletedMessagesBehavior as TimelineDeletedBehavior, DisconnectTimelineAnchor,
     Timeline,
 };
 use peepochat_model::{
-    ChatMessage, ChatModes, ClearChatEvent, ClearMessageEvent, LiveStream, RoomStateUpdate,
-    SelfChatState, SystemMessage, TimelineItem,
+    AutomodHeldMessage, AutomodHeldStatus, ChatMessage, ChatModes, ClearChatEvent,
+    ClearMessageEvent, LiveStream, RoomStateUpdate, SelfChatState, SuspiciousUserMessage,
+    SystemMessage, TimelineEntry, TimelineItem,
 };
 use peepochat_twitch::badges::BadgeCatalog;
 
@@ -236,6 +238,52 @@ impl Room {
                 .push_live(TimelineItem::system(message, false));
         }
         cx.notify();
+    }
+
+    pub fn replace_anonymous_mod_actions(
+        &mut self,
+        targets: &[String],
+        message: SystemMessage,
+        cx: &mut Context<Self>,
+    ) {
+        let removed = !targets.is_empty()
+            && self.timeline.remove_matching(|item| {
+                matches!(&item.entry, TimelineEntry::System(system) if targets
+                    .iter()
+                    .any(|target| is_anonymous_ban_timeout_system_message(system, target)))
+            });
+        let added = self
+            .timeline
+            .push_live(TimelineItem::system(message, false))
+            .added_count
+            > 0;
+        if removed || added {
+            cx.notify();
+        }
+    }
+
+    pub fn upsert_automod(&mut self, message: AutomodHeldMessage, cx: &mut Context<Self>) {
+        if self.timeline.upsert_automod(message) {
+            cx.notify();
+        }
+    }
+
+    pub fn upsert_suspicious(&mut self, message: SuspiciousUserMessage, cx: &mut Context<Self>) {
+        if self.timeline.upsert_suspicious(message) {
+            cx.notify();
+        }
+    }
+
+    pub fn remove_timeline_entry(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.timeline.remove_id(id) {
+            cx.notify();
+        }
+    }
+
+    pub fn resolve_automod(&mut self, id: &str, status: AutomodHeldStatus, cx: &mut Context<Self>) {
+        if self.timeline.resolve_automod(id, status) {
+            cx.notify();
+        }
     }
 
     pub fn mark_deleted(&mut self, message_id: &str, config: &AppConfig, cx: &mut Context<Self>) {

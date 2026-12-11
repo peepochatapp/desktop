@@ -739,8 +739,12 @@ impl Timeline {
     }
 
     pub fn remove_id(&mut self, id: &str) -> bool {
+        self.remove_matching(|entry| entry.id() == id)
+    }
+
+    pub fn remove_matching(&mut self, predicate: impl Fn(&TimelineItem) -> bool) -> bool {
         let before = self.items.len();
-        self.items.retain(|entry| entry.id() != id);
+        self.items.retain(|entry| !predicate(entry));
         if self.items.len() == before {
             return false;
         }

@@ -1,5 +1,6 @@
 mod auth;
 mod credentials;
+mod eventsub;
 mod notices;
 mod picker;
 mod room;
@@ -34,7 +35,8 @@ use peepochat_irc::send::{
     slow_mode_remaining_seconds, timeout_composer_notice_id,
 };
 use peepochat_model::{
-    ChatEvent, ConnectionRole, SystemMessage, TimelineItem, TwitchUser, normalize_login,
+    AutomodHeldMessage, AutomodHeldStatus, ChatEvent, ConnectionRole, SystemMessage, TimelineItem,
+    TwitchUser, normalize_login,
 };
 use peepochat_twitch::badges::{
     BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
@@ -43,6 +45,7 @@ use peepochat_twitch::commands::scopes::SCOPE_CHAT_SETTINGS;
 use peepochat_twitch::commands::{
     ChatCommandContext, ChatCommandResult, CommandFeedbackLevel, execute_chat_command,
 };
+use peepochat_twitch::eventsub::{DesiredSubscription, EventSubHandle};
 use peepochat_twitch::helix::{ChatSettingsUpdate, HelixClient, TwitchEmote};
 use peepochat_twitch::moderation::permissions::{
     AccountContext, actor_can_moderate, has_moderation_scope,
@@ -59,6 +62,7 @@ pub use room::{Room, RoomEvent, RoomStatus};
 
 use crate::runtime;
 
+const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const EVENT_BATCH_LIMIT: usize = 512;
@@ -158,6 +162,9 @@ pub struct Session {
     visible_rooms: HashSet<String>,
     last_sent_at: HashMap<String, chrono::DateTime<Utc>>,
     send_block_tasks: HashMap<String, Task<()>>,
+    eventsub: Option<EventSubHandle>,
+    eventsub_generation: u64,
+    eventsub_desired: Option<Vec<DesiredSubscription>>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -254,6 +261,9 @@ impl Session {
             visible_rooms: HashSet::new(),
             last_sent_at: HashMap::new(),
             send_block_tasks: HashMap::new(),
+            eventsub: None,
+            eventsub_generation: 0,
+            eventsub_desired: None,
         }
     }
 
@@ -406,6 +416,9 @@ impl Session {
                 });
             }
         }
+        if previous.chat.show_suspicious_activity != self.config.chat.show_suspicious_activity {
+            self.sync_eventsub(cx);
+        }
         if previous.chat.emotes != self.config.chat.emotes {
             self.emote_service.clear_all_cache();
             self.global_emotes = None;
@@ -529,6 +542,7 @@ impl Session {
             self.rebuild_room_catalog(&login, cx);
             self.request_recent_messages(&login, cx);
         }
+        self.sync_eventsub(cx);
     }
 
     fn handle_room_event(
@@ -539,8 +553,12 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         match event {
-            RoomEvent::RoomIdResolved => self.load_room_assets(login, cx),
-            RoomEvent::ComposerChanged | RoomEvent::SendRejected { .. } => {}
+            RoomEvent::RoomIdResolved => {
+                self.load_room_assets(login, cx);
+                self.sync_eventsub(cx);
+            }
+            RoomEvent::ComposerChanged => self.sync_eventsub(cx),
+            RoomEvent::SendRejected { .. } => {}
             RoomEvent::MessageReceived { mentions_self } => {
                 if self.visible_rooms.contains(login) {
                     return;
@@ -1352,6 +1370,7 @@ impl Session {
         self.helix = Some(helix.clone());
         self.auth = AuthState::Active;
         self.start_send_connection(cx);
+        self.start_eventsub(cx);
         self.schedule_token_refresh(cx);
         self.start_polling(cx);
         cx.emit(SessionEvent::AuthChanged);
@@ -1768,6 +1787,59 @@ impl Session {
                 Err(_) => {
                     session.emit_notice(NoticeLevel::Error, "Could not update chat settings.", cx)
                 }
+            });
+        })
+    }
+
+    pub fn manage_automod(
+        &mut self,
+        login: &str,
+        held: &AutomodHeldMessage,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let (Some(helix), Some(account), Some(room)) = (
+            self.helix.clone(),
+            self.account_context(),
+            self.rooms.get(login).cloned(),
+        ) else {
+            return Task::ready(());
+        };
+        if !has_moderation_scope(Some(&account), SCOPE_MANAGE_AUTOMOD) {
+            self.emit_notice(
+                NoticeLevel::Error,
+                format!(
+                    "Missing permission ({SCOPE_MANAGE_AUTOMOD}). Sign out and sign back in to grant updated scopes."
+                ),
+                cx,
+            );
+            return Task::ready(());
+        }
+        let id = held.id.clone();
+        let message_id = held.message.id.clone();
+        let fallback = if allow {
+            "Could not approve AutoMod message."
+        } else {
+            "Could not deny AutoMod message."
+        };
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let result = runtime::spawn(async move {
+                helix
+                    .manage_held_automod_message(&account.id, &message_id, allow)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |session, cx| match result {
+                Ok(Ok(())) => {
+                    let status = if allow {
+                        AutomodHeldStatus::Approved
+                    } else {
+                        AutomodHeldStatus::Denied
+                    };
+                    room.update(cx, |room, cx| room.resolve_automod(&id, status, cx));
+                }
+                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
+                Err(_) => session.emit_notice(NoticeLevel::Error, fallback, cx),
             });
         })
     }

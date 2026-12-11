@@ -221,6 +221,45 @@ fn render_screenshots() {
             session.handle_read_events(events, cx);
         });
     });
+    cx.update(|cx| {
+        let room = session.read(cx).room("pokimane").expect("pokimane room");
+        room.update(cx, |room, cx| {
+            let samples: Vec<peepochat_model::ChatMessage> = room
+                .timeline
+                .items()
+                .iter()
+                .rev()
+                .filter_map(|item| item.as_chat().map(|message| (**message).clone()))
+                .take(3)
+                .collect();
+            let now = chrono::Utc::now();
+            for (index, status) in [
+                peepochat_model::AutomodHeldStatus::Pending,
+                peepochat_model::AutomodHeldStatus::Approved,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut message = samples[index].clone();
+                message.id = format!("fixture-held-{index}");
+                room.timeline
+                    .upsert_automod(peepochat_model::AutomodHeldMessage {
+                        id: peepochat_model::automod_held_timeline_id("pokimane", &message.id),
+                        message,
+                        held_at: now,
+                        status,
+                    });
+            }
+            let mut message = samples[2].clone();
+            message.id = "fixture-suspicious".to_owned();
+            room.timeline
+                .upsert_suspicious(peepochat_model::SuspiciousUserMessage {
+                    message,
+                    status: peepochat_model::SuspiciousUserStatus::Restricted,
+                });
+            cx.notify();
+        });
+    });
     capture(&mut cx, window, &output, "single-channel-dark");
     cx.update(|cx| {
         if let Some(pane) = workspace.read(cx).pane_for("pokimane") {

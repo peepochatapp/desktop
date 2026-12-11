@@ -132,6 +132,7 @@ impl Session {
     fn mark_expired(&mut self, cx: &mut Context<Self>) {
         self.auth = AuthState::Expired;
         self.stop_send_connection();
+        self.stop_eventsub();
         self.refresh_task = None;
         cx.emit(SessionEvent::AuthChanged);
         self.emit_notice(
@@ -190,6 +191,11 @@ impl Session {
                         session.apply_validated(&validated, Some(&tokens), cx);
                         if session.send.is_none() {
                             session.start_send_connection(cx);
+                        }
+                        if session.eventsub.is_none() {
+                            session.start_eventsub(cx);
+                        } else {
+                            session.sync_eventsub(cx);
                         }
                         session.auth = AuthState::Active;
                         session.schedule_token_refresh(cx);
@@ -263,6 +269,7 @@ impl Session {
     pub fn logout(&mut self, cx: &mut Context<Self>) {
         let account = self.account().cloned();
         self.stop_send_connection();
+        self.stop_eventsub();
         self.refresh_task = None;
         self._poll_task = None;
         self.helix = None;

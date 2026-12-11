@@ -19,13 +19,14 @@ use peepochat_emotes::hydrate::{
 };
 use peepochat_emotes::tokens::tokenize_body;
 use peepochat_model::{
-    AutomodHeldMessage, BodyToken, ChatGif, ChatMessage, ChatReply, Emote, ModActionKind,
-    NoticeActor, SelfChatState, SuspiciousUserMessage, SystemEventKind, SystemMessage,
-    TimelineEntry, TimelineItem,
+    AutomodHeldMessage, AutomodHeldStatus, BodyToken, ChatGif, ChatMessage, ChatReply, Emote,
+    ModActionKind, NoticeActor, SelfChatState, SuspiciousUserMessage, SuspiciousUserStatus,
+    SystemEventKind, SystemMessage, TimelineEntry, TimelineItem,
 };
 use peepochat_twitch::badges::BadgeCatalog;
 use peepochat_twitch::moderation::permissions::{
     AccountContext, ModerationTarget, can_delete_message_in_channel, can_moderate_target,
+    has_moderation_scope,
 };
 use peepochat_twitch::rcw::ResolvedMemberBadge;
 
@@ -34,6 +35,7 @@ use super::presentation::{ChatMetrics, format_timestamp, readable_username_color
 use super::selection::ChatSelection;
 use crate::images::{ImageStore, remote_image};
 use crate::theme::{Palette, parse_hex_color};
+use crate::ui::button::surface;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub fn lucide(name: &str) -> Icon {
@@ -50,8 +52,11 @@ pub struct UserTarget {
 pub type UserHandler = Box<dyn Fn(UserTarget, gpui_kit::Point<Pixels>, &mut Window, &mut App)>;
 pub type MessageHandler = Box<dyn Fn(Arc<ChatMessage>, &mut Window, &mut App)>;
 pub type BanHandler = Box<dyn Fn(Arc<ChatMessage>, Option<u64>, &mut Window, &mut App)>;
+pub type AutomodHandler = Box<dyn Fn(Arc<AutomodHeldMessage>, bool, &mut Window, &mut App)>;
 pub type MessageMenuHandler =
     Box<dyn Fn(Arc<ChatMessage>, gpui_kit::Point<Pixels>, &mut Window, &mut App)>;
+
+const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 
 pub struct RowCallbacks {
     pub open_user: UserHandler,
@@ -59,6 +64,8 @@ pub struct RowCallbacks {
     pub delete: MessageHandler,
     pub ban: BanHandler,
     pub timeout_menu: MessageMenuHandler,
+    pub automod: AutomodHandler,
+    pub automod_pending: Rc<std::cell::RefCell<HashMap<String, bool>>>,
 }
 
 pub struct RowEnv {
@@ -725,111 +732,13 @@ impl RowEnv {
             .flatten()
             .filter(|range| range.end > body_offset)
             .map(|range| range.start.saturating_sub(body_offset)..range.end - body_offset);
-        let name_color = self.name_color(&message.user_name, message.color.as_deref());
-        let name = self
-            .display_name(&message.user_name, &message.display_name)
-            .to_owned();
-        let action = message.flags.is_action;
-        let body_color = if action {
-            name_color.unwrap_or(palette.chat_message_foreground)
-        } else {
-            palette.chat_message_foreground
-        };
-        let strikethrough =
-            deleted && self.deleted_behavior == DeletedMessagesBehavior::Strikethrough;
-
-        let prefix = |items: &mut Vec<FlowItem>| {
-            self.timestamp_items(message.received_at, items);
-            self.badge_items(message, items);
-            items.push(
-                TextSpan::new(
-                    name.clone(),
-                    name_color.unwrap_or(palette.chat_message_foreground),
-                )
-                .weight(FontWeight::SEMIBOLD)
-                .hover_underline()
-                .on_click(self.user_click(UserTarget {
-                    user_id: message.user_id.clone(),
-                    login: message.user_name.clone(),
-                    display_name: message.display_name.clone(),
-                }))
-                .into(),
-            );
-            if action {
-                items.push(TextSpan::new(" ", palette.chat_colon).into());
-            } else {
-                items.push(TextSpan::new(": ", palette.chat_colon).into());
-            }
-        };
 
         let id = SharedString::from(format!("msg-{}", message.id));
         let mut content = div().w_full().flex().flex_col();
         if let Some(reply) = &message.reply {
             content = content.child(self.reply_preview(message, reply));
         }
-
-        let show_on_hover =
-            deleted && self.deleted_behavior == DeletedMessagesBehavior::ShowOnHover;
-        let mut items = Vec::new();
-        prefix(&mut items);
-        if show_on_hover {
-            let mut hidden_items = Vec::new();
-            prefix(&mut hidden_items);
-            hidden_items.push(
-                TextSpan::new("Message was deleted.", palette.muted_foreground)
-                    .italic(true)
-                    .into(),
-            );
-            if let Some(body) = body {
-                self.body_items(
-                    body,
-                    body_color,
-                    action,
-                    false,
-                    ping_range.as_ref(),
-                    &mut items,
-                );
-            }
-            content = content
-                .child(
-                    div()
-                        .group_hover("chat-row", |style| style.hidden())
-                        .child(self.flow(
-                            SharedString::from(format!("{id}-deleted")),
-                            &message.id,
-                            0,
-                            hidden_items,
-                        )),
-                )
-                .child(
-                    div()
-                        .hidden()
-                        .group_hover("chat-row", |style| style.block())
-                        .child(self.flow(
-                            SharedString::from(format!("{id}-body")),
-                            &message.id,
-                            0,
-                            items,
-                        )),
-                );
-        } else {
-            if let Some(body) = body {
-                self.body_items(
-                    body,
-                    body_color,
-                    action,
-                    strikethrough,
-                    ping_range.as_ref(),
-                    &mut items,
-                );
-            }
-            content = content.child(self.flow(
-                SharedString::from(format!("{id}-body")),
-                &message.id,
-                0,
-                items,
-            ));
-        }
+        content = content.children(self.message_flows(message, &id, body, ping_range.as_ref()));
 
         let content: AnyElement = if message.flags.is_first {
             div()
@@ -1309,15 +1218,259 @@ impl RowEnv {
         }
     }
 
+    fn message_flows(
+        &self,
+        message: &ChatMessage,
+        id: &SharedString,
+        body: Option<&BodyModel>,
+        ping_range: Option<&Range<usize>>,
+    ) -> Vec<AnyElement> {
+        let palette = &self.palette;
+        let deleted = message.deleted_at.is_some();
+        let name_color = self.name_color(&message.user_name, message.color.as_deref());
+        let name = self
+            .display_name(&message.user_name, &message.display_name)
+            .to_owned();
+        let action = message.flags.is_action;
+        let body_color = if action {
+            name_color.unwrap_or(palette.chat_message_foreground)
+        } else {
+            palette.chat_message_foreground
+        };
+        let strikethrough =
+            deleted && self.deleted_behavior == DeletedMessagesBehavior::Strikethrough;
+
+        let prefix = |items: &mut Vec<FlowItem>| {
+            self.timestamp_items(message.received_at, items);
+            self.badge_items(message, items);
+            items.push(
+                TextSpan::new(
+                    name.clone(),
+                    name_color.unwrap_or(palette.chat_message_foreground),
+                )
+                .weight(FontWeight::SEMIBOLD)
+                .hover_underline()
+                .on_click(self.user_click(UserTarget {
+                    user_id: message.user_id.clone(),
+                    login: message.user_name.clone(),
+                    display_name: message.display_name.clone(),
+                }))
+                .into(),
+            );
+            if action {
+                items.push(TextSpan::new(" ", palette.chat_colon).into());
+            } else {
+                items.push(TextSpan::new(": ", palette.chat_colon).into());
+            }
+        };
+
+        let show_on_hover =
+            deleted && self.deleted_behavior == DeletedMessagesBehavior::ShowOnHover;
+        let mut items = Vec::new();
+        prefix(&mut items);
+        if !show_on_hover {
+            if let Some(body) = body {
+                self.body_items(
+                    body,
+                    body_color,
+                    action,
+                    strikethrough,
+                    ping_range,
+                    &mut items,
+                );
+            }
+            return vec![self.flow(
+                SharedString::from(format!("{id}-body")),
+                &message.id,
+                0,
+                items,
+            )];
+        }
+        let mut hidden_items = Vec::new();
+        prefix(&mut hidden_items);
+        hidden_items.push(
+            TextSpan::new("Message was deleted.", palette.muted_foreground)
+                .italic(true)
+                .into(),
+        );
+        if let Some(body) = body {
+            self.body_items(body, body_color, action, false, ping_range, &mut items);
+        }
+        vec![
+            div()
+                .group_hover("chat-row", |style| style.hidden())
+                .child(self.flow(
+                    SharedString::from(format!("{id}-deleted")),
+                    &message.id,
+                    0,
+                    hidden_items,
+                ))
+                .into_any_element(),
+            div()
+                .hidden()
+                .group_hover("chat-row", |style| style.block())
+                .child(self.flow(
+                    SharedString::from(format!("{id}-body")),
+                    &message.id,
+                    0,
+                    items,
+                ))
+                .into_any_element(),
+        ]
+    }
+
+    fn moderation_banner(
+        &self,
+        title: &'static str,
+        trailing: Option<AnyElement>,
+        content: impl IntoElement,
+    ) -> Div {
+        let palette = &self.palette;
+        div()
+            .mx_neg_3()
+            .border_l_4()
+            .border_color(palette.chat_automod_border)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(palette.chat_notice_background)
+                    .tw_text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.chat_message_foreground)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .child(
+                                lucide("shield-alert")
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .mr_2()
+                                    .text_color(palette.chat_automod_border),
+                            )
+                            .child(title),
+                    )
+                    .children(trailing),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .bg(palette.chat_announcement_background)
+                    .child(content),
+            )
+    }
+
+    fn automod_trailing(
+        &self,
+        held: &Arc<AutomodHeldMessage>,
+        historical: bool,
+    ) -> Option<AnyElement> {
+        let palette = &self.palette;
+        let can_act = held.status == AutomodHeldStatus::Pending
+            && !historical
+            && has_moderation_scope(self.moderation.account.as_ref(), SCOPE_MANAGE_AUTOMOD);
+        if !can_act {
+            let label = match held.status {
+                AutomodHeldStatus::Approved => "Approved",
+                AutomodHeldStatus::Denied => "Denied",
+                AutomodHeldStatus::Expired => "Expired",
+                AutomodHeldStatus::Pending => return None,
+            };
+            return Some(
+                div()
+                    .ml_auto()
+                    .flex_shrink_0()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(palette.muted_foreground)
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        let pending = self
+            .callbacks
+            .automod_pending
+            .borrow()
+            .get(&held.id)
+            .copied();
+        let action_button = |allow: bool| {
+            let (label, background, hover, foreground) = if allow {
+                (
+                    "Approve",
+                    palette.secondary,
+                    palette.secondary.opacity(0.8),
+                    palette.secondary_foreground,
+                )
+            } else {
+                let (rest, over) = if palette.is_dark {
+                    (0.2, 0.3)
+                } else {
+                    (0.1, 0.2)
+                };
+                (
+                    "Deny",
+                    palette.destructive.opacity(rest),
+                    palette.destructive.opacity(over),
+                    palette.destructive,
+                )
+            };
+            let callbacks = self.callbacks.clone();
+            let held = held.clone();
+            surface(SharedString::from(format!("automod-{label}-{}", held.id)))
+                .colors(background, hover)
+                .foreground(foreground, foreground)
+                .disabled(pending.is_some())
+                .h(px(20.))
+                .px_1p5()
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(pending.is_none(), |this| {
+                    this.cursor_pointer().on_click(move |_, window, cx| {
+                        (callbacks.automod)(held.clone(), allow, window, cx)
+                    })
+                })
+                .child(if pending == Some(allow) { "…" } else { label })
+        };
+        Some(
+            div()
+                .ml_auto()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(action_button(true))
+                .child(action_button(false))
+                .into_any_element(),
+        )
+    }
+
     fn render_automod(
         &self,
         held: &Arc<AutomodHeldMessage>,
         historical: bool,
-        _body: Option<&BodyModel>,
+        body: Option<&BodyModel>,
         state: &RowState,
     ) -> AnyElement {
         let id = SharedString::from(format!("automod-{}", held.id));
+        let flows = self.message_flows(&held.message, &id, body, None);
+        let banner = self.moderation_banner(
+            "AutoMod",
+            self.automod_trailing(held, historical),
+            div().flex().flex_col().children(flows),
+        );
         self.row_shell(id, state, historical, false)
+            .child(banner)
             .into_any_element()
     }
 
@@ -1325,11 +1478,30 @@ impl RowEnv {
         &self,
         suspicious: &Arc<SuspiciousUserMessage>,
         historical: bool,
-        _body: Option<&BodyModel>,
+        body: Option<&BodyModel>,
         state: &RowState,
     ) -> AnyElement {
-        let id = SharedString::from(format!("suspicious-{}", suspicious.message.id));
-        self.row_shell(id, state, historical, false)
+        let message = &suspicious.message;
+        let deleted = message.deleted_at.is_some();
+        let dimmed =
+            historical || (deleted && self.deleted_behavior != DeletedMessagesBehavior::Remove);
+        let title = match suspicious.status {
+            SuspiciousUserStatus::Monitored => "Monitored User",
+            SuspiciousUserStatus::Restricted => "Restricted User",
+        };
+        let pinged = state.ping_range.is_some();
+        let body_offset = body.map_or(0, |body| body.offset);
+        let ping_range = state
+            .ping_range
+            .clone()
+            .flatten()
+            .filter(|range| range.end > body_offset)
+            .map(|range| range.start.saturating_sub(body_offset)..range.end - body_offset);
+        let id = SharedString::from(format!("suspicious-{}", message.id));
+        let flows = self.message_flows(message, &id, body, ping_range.as_ref());
+        let banner = self.moderation_banner(title, None, div().flex().flex_col().children(flows));
+        self.row_shell(id, state, dimmed, pinged)
+            .child(banner)
             .into_any_element()
     }
 
@@ -1370,6 +1542,29 @@ impl RowEnv {
                 text(items, " unbanned ".into());
                 self.actor_items(target, FontWeight::NORMAL, items);
                 text(items, ".".into());
+            }
+            (
+                Some(
+                    kind @ (ModActionKind::SuspiciousMonitored
+                    | ModActionKind::SuspiciousRestricted
+                    | ModActionKind::SuspiciousRemoved),
+                ),
+                Some(actor),
+                Some(target),
+            ) => {
+                let (verb, suffix) = match kind {
+                    ModActionKind::SuspiciousMonitored => {
+                        (" added ", " as a monitored suspicious chatter.")
+                    }
+                    ModActionKind::SuspiciousRestricted => {
+                        (" added ", " as a restricted suspicious chatter.")
+                    }
+                    _ => (" removed ", " from the suspicious user list."),
+                };
+                self.actor_items(actor, FontWeight::NORMAL, items);
+                text(items, verb.into());
+                self.actor_items(target, FontWeight::NORMAL, items);
+                text(items, suffix.into());
             }
             (Some(ModActionKind::AnonymousTimeout), _, Some(target)) => {
                 self.actor_items(target, FontWeight::NORMAL, items);

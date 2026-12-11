@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
-use peepochat_model::{ChatMessage, TimelineEntry, TimelineItem};
+use peepochat_model::{AutomodHeldMessage, ChatMessage, TimelineEntry, TimelineItem};
 
 use super::composer::{Composer, ComposerEvent};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
@@ -369,12 +369,42 @@ impl ChatPane {
                 });
             }
         };
+        let automod_pending: Rc<RefCell<HashMap<String, bool>>> = Rc::default();
+        let automod = {
+            let weak = weak.clone();
+            let session = session.downgrade();
+            let login = login.to_owned();
+            let pending = automod_pending.clone();
+            move |held: Arc<AutomodHeldMessage>, allow: bool, _: &mut Window, cx: &mut App| {
+                if pending.borrow().contains_key(&held.id) {
+                    return;
+                }
+                let Ok(request) = session.update(cx, |session, cx| {
+                    session.manage_automod(&login, &held, allow, cx)
+                }) else {
+                    return;
+                };
+                pending.borrow_mut().insert(held.id.clone(), allow);
+                let pending = pending.clone();
+                let _ = weak.update(cx, |_, cx| {
+                    cx.notify();
+                    cx.spawn(async move |pane, cx| {
+                        request.await;
+                        pending.borrow_mut().remove(&held.id);
+                        let _ = pane.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                });
+            }
+        };
         Rc::new(RowCallbacks {
             open_user: Box::new(open_user),
             reply: Box::new(reply),
             delete: Box::new(delete),
             ban: Box::new(ban),
             timeout_menu: Box::new(timeout_menu),
+            automod: Box::new(automod),
+            automod_pending,
         })
     }
 
