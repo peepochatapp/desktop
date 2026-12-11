@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use futures::future::try_join_all;
 use peepochat_model::{CatalogEmote, LiveStream, TwitchUser};
@@ -269,6 +269,11 @@ struct HelixChannelFollowerPayload {
     followed_at: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct HelixEventSubSubscriptionPayload {
+    id: String,
+}
+
 pub fn build_users_by_id_batches(ids: &[&str]) -> Vec<Vec<(String, String)>> {
     normalize_id_list(ids)
         .chunks(BATCH_SIZE)
@@ -381,6 +386,53 @@ pub fn build_stream_marker_body(user_id: &str, description: Option<&str>) -> Val
         body.insert("description".to_string(), Value::String(truncated));
     }
     Value::Object(body)
+}
+
+pub fn build_create_eventsub_subscription_body(
+    kind: &str,
+    version: &str,
+    condition: &BTreeMap<String, String>,
+    session_id: &str,
+) -> Value {
+    json!({
+        "type": kind,
+        "version": version,
+        "condition": condition,
+        "transport": {
+            "method": "websocket",
+            "session_id": session_id,
+        },
+    })
+}
+
+pub fn build_manage_held_automod_message_body(
+    moderator_user_id: &str,
+    msg_id: &str,
+    allow: bool,
+) -> Value {
+    json!({
+        "user_id": moderator_user_id,
+        "msg_id": msg_id,
+        "action": if allow { "ALLOW" } else { "DENY" },
+    })
+}
+
+pub fn parse_create_eventsub_subscription_response(
+    body: &[u8],
+    kind: &str,
+) -> Result<String, HelixError> {
+    let parsed: DataResponse<HelixEventSubSubscriptionPayload> =
+        serde_json::from_slice(body).map_err(|err| HelixError::Decode(err.to_string()))?;
+    parsed
+        .data
+        .into_iter()
+        .next()
+        .map(|entry| entry.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| HelixError::Status {
+            code: 500,
+            message: format!("EventSub subscription response was empty ({kind})."),
+        })
 }
 
 pub fn parse_users_response(body: &[u8]) -> Result<Vec<TwitchUser>, HelixError> {
@@ -1709,6 +1761,67 @@ impl HelixClient {
             .await?;
         parse_channel_followers_page(&body)
     }
+
+    pub async fn create_eventsub_subscription(
+        &self,
+        kind: &str,
+        version: &str,
+        condition: &BTreeMap<String, String>,
+        session_id: &str,
+    ) -> Result<String, HelixError> {
+        let body = build_create_eventsub_subscription_body(kind, version, condition, session_id);
+        let fallback = format!("Could not create EventSub subscription ({kind}).");
+        let (_, _, raw) = self
+            .send_json_request(
+                Method::POST,
+                "/eventsub/subscriptions",
+                &[],
+                Some(&body),
+                &fallback,
+            )
+            .await?;
+        parse_create_eventsub_subscription_response(&raw, kind)
+    }
+
+    pub async fn delete_eventsub_subscription(&self, id: &str) -> Result<(), HelixError> {
+        let query = vec![("id".to_string(), id.to_string())];
+        match self
+            .send_json_request(
+                Method::DELETE,
+                "/eventsub/subscriptions",
+                &query,
+                None,
+                "Could not delete EventSub subscription.",
+            )
+            .await
+        {
+            Ok(_) | Err(HelixError::NotFound { .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn manage_held_automod_message(
+        &self,
+        moderator_user_id: &str,
+        msg_id: &str,
+        allow: bool,
+    ) -> Result<(), HelixError> {
+        let body = build_manage_held_automod_message_body(moderator_user_id, msg_id, allow);
+        let fallback = if allow {
+            "Could not approve AutoMod message."
+        } else {
+            "Could not deny AutoMod message."
+        };
+        self.send_json_request(
+            Method::POST,
+            "/moderation/automod/message",
+            &[],
+            Some(&body),
+            fallback,
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2031,5 +2144,78 @@ mod tests {
         let fallback_commercial = parse_commercial_response(br#"{"data":[]}"#, 30).unwrap();
         assert_eq!(fallback_commercial.length, 30);
         assert_eq!(fallback_commercial.retry_after, 0);
+    }
+
+    #[test]
+    fn builds_and_parses_eventsub_and_automod_bodies() {
+        let condition = BTreeMap::from([
+            ("broadcaster_user_id".to_string(), "100".to_string()),
+            ("moderator_user_id".to_string(), "200".to_string()),
+        ]);
+        assert_eq!(
+            build_create_eventsub_subscription_body(
+                "automod.message.hold",
+                "2",
+                &condition,
+                "sess-1"
+            ),
+            json!({
+                "type": "automod.message.hold",
+                "version": "2",
+                "condition": {
+                    "broadcaster_user_id": "100",
+                    "moderator_user_id": "200",
+                },
+                "transport": {
+                    "method": "websocket",
+                    "session_id": "sess-1",
+                },
+            })
+        );
+
+        assert_eq!(
+            parse_create_eventsub_subscription_response(
+                br#"{"data":[{"id":" sub-123 ","status":"enabled"}]}"#,
+                "automod.message.hold",
+            )
+            .unwrap(),
+            "sub-123"
+        );
+        assert_eq!(
+            parse_create_eventsub_subscription_response(br#"{"data":[]}"#, "automod.message.hold",)
+                .unwrap_err()
+                .status_code(),
+            Some(500)
+        );
+        assert_eq!(
+            parse_create_eventsub_subscription_response(
+                br#"{"data":[{"id":"   "}]}"#,
+                "automod.message.hold",
+            )
+            .unwrap_err()
+            .status_code(),
+            Some(500)
+        );
+        assert!(matches!(
+            parse_create_eventsub_subscription_response(b"invalid", "automod.message.hold"),
+            Err(HelixError::Decode(_))
+        ));
+
+        assert_eq!(
+            build_manage_held_automod_message_body("mod-1", "msg-1", true),
+            json!({
+                "user_id": "mod-1",
+                "msg_id": "msg-1",
+                "action": "ALLOW",
+            })
+        );
+        assert_eq!(
+            build_manage_held_automod_message_body("mod-1", "msg-2", false),
+            json!({
+                "user_id": "mod-1",
+                "msg_id": "msg-2",
+                "action": "DENY",
+            })
+        );
     }
 }
