@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod assets;
 mod chat;
 mod dialogs;
@@ -60,6 +62,7 @@ fn main() -> anyhow::Result<()> {
         };
         let sidebar_visible = ui_state.sidebar_visible;
         let options = WindowOptions {
+            icon: assets::window_icon(),
             window_bounds: Some(window_bounds),
             window_min_size: Some(size(px(480.), px(360.))),
             app_id: Some("lol.rcw.peepochat".into()),

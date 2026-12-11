@@ -2,7 +2,11 @@
 name = "peepochat"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "A fully-featured Twitch chat client."
 publish.workspace = true
 
 [[bin]]
@@ -36,7 +40,40 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
 tempfile.workspace = true
+
+[package.metadata.packager]
+product-name = "Peepochat"
+identifier = "lol.rcw.peepochat"
+publisher = "rcw.lol"
+homepage = "https://rcw.lol/project/peepochat"
+copyright = "Copyright © 2026 Riley Wilson"
+category = "SocialNetworking"
+long-description = """
+Peepochat is a native desktop Twitch chat client with customizable split layouts, \
+pings, message history and support for BetterTTV, FrankerFaceZ and 7TV emotes."""
+license-file = "../../LICENSE"
+before-packaging-command = "cargo build --release --package peepochat"
+icons = [
+    "packaging/icons/icon.icns",
+    "packaging/icons/icon.ico",
+    "packaging/icons/512x512.png",
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.nsis]
+installer-icon = "packaging/icons/icon.ico"
+
+[package.metadata.packager.deb]
+desktop-template = "packaging/linux/peepochat.desktop"
+
+[package.metadata.packager.appimage.files]
+"packaging/linux/lol.rcw.peepochat.metainfo.xml" = "usr/share/metainfo/lol.rcw.peepochat.metainfo.xml"

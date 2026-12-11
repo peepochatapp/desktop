@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Peepochat
+GenericName=Twitch Chat Client
+Comment={{comment}}
+Exec={{exec}}{{#if exec_arg}} {{exec_arg}}{{/if}}
+Icon={{icon}}
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=twitch;chat;irc;stream;emotes;
+StartupNotify=true
+StartupWMClass=lol.rcw.peepochat
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}

@@ -13,7 +13,22 @@ You can view more of the history behind Peepochat and how it came to be over on 
 
 ## How do I modify this?
 
-This project runs off of Rust and [gpui](https://gpui.rs) to be truly cross-platform and performant. To get this branch up and running, make sure you've created a **public client type** app via the [Twitch developer console](https://dev.twitch.tv/console) in order to get a client ID. Make sure you add the necessary OAuth redirect URLs for your deployment.
+This project runs off of Rust and [gpui](https://gpui.rs) to be truly cross-platform and performant. To get it running:
+
+1. Install Rust with [rustup](https://rustup.rs).
+2. Create a **public client type** app in the [Twitch developer console](https://dev.twitch.tv/console) (any redirect URL works, e.g. `http://localhost`).
+3. Copy `.env.example` to `.env` and paste in your client ID.
+4. Run `cargo run`.
+
+On Linux you'll also need the xcb and xkbcommon dev packages (`libxcb1-dev libxkbcommon-x11-dev` on Debian/Ubuntu).
+
+## How do I package this?
+
+Supported targets are Windows x64, macOS arm64 and Linux x64. Bundles are built with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) (`cargo install cargo-packager --locked`), natively on each platform:
+
+- **Windows x64** (NSIS installer): `cargo packager --release --formats nsis`
+- **macOS arm64** (`.app` and `.dmg`): `cargo packager --release --formats app,dmg`
+- **Linux x64** (AppImage): `crates/app/packaging/linux/build-appimage.sh`
 
 ## Responsible disclosure!
 

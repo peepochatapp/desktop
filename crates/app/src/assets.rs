@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
@@ -99,6 +100,17 @@ impl AppAssets {
     }
 }
 
+pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    let bytes = AppAssets::get("brand/appicon.png")?;
+    match image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+        Ok(icon) => Some(Arc::new(icon.into_rgba8())),
+        Err(error) => {
+            tracing::warn!(%error, "failed to decode window icon");
+            None
+        }
+    }
+}
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some(bytes) = Self::get(path) {
@@ -119,5 +131,16 @@ impl AssetSource for AppAssets {
         entries.extend(ExtraIcons.list(path)?);
         entries.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_icon_decodes_bundled_app_icon() {
+        let icon = window_icon().expect("bundled app icon should decode");
+        assert_eq!(icon.dimensions(), (256, 256));
     }
 }

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>lol.rcw.peepochat</id>
+  <name>Peepochat</name>
+  <summary>A fully-featured Twitch chat client</summary>
+  <developer id="lol.rcw">
+    <name>Riley Wilson</name>
+  </developer>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Peepochat is a native desktop Twitch chat client with customizable split layouts,
+      pings, message history and support for BetterTTV, FrankerFaceZ and 7TV emotes.
+    </p>
+  </description>
+  <launchable type="desktop-id">peepochat.desktop</launchable>
+  <icon type="stock">peepochat</icon>
+  <url type="homepage">https://rcw.lol/project/peepochat</url>
+  <url type="vcs-browser">https://github.com/rcwowo/peepochat</url>
+  <url type="bugtracker">https://github.com/rcwowo/peepochat/issues</url>
+  <categories>
+    <category>Network</category>
+    <category>Chat</category>
+  </categories>
+  <keywords>
+    <keyword>twitch</keyword>
+    <keyword>chat</keyword>
+    <keyword>irc</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>peepochat</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-09"/>
+  </releases>
+</component>

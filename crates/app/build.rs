@@ -13,10 +13,35 @@ fn read_env_file(path: &Path, keys: &[&str]) -> Option<String> {
     })
 }
 
+fn embed_windows_resources(manifest_dir: &Path) {
+    let icon = manifest_dir.join("packaging/icons/icon.ico");
+    let manifest = manifest_dir.join("packaging/windows/peepochat.manifest");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let mut resource = winresource::WindowsResource::new();
+    resource
+        .set_icon(&icon.to_string_lossy())
+        .set_manifest_file(&manifest.to_string_lossy())
+        .set("ProductName", "Peepochat")
+        .set("FileDescription", "Peepochat")
+        .set("CompanyName", "rcw.lol")
+        .set("LegalCopyright", "Copyright © 2026 Riley Wilson")
+        .set("InternalName", "peepochat")
+        .set("OriginalFilename", "peepochat.exe");
+    if let Err(error) = resource.compile() {
+        panic!("failed to embed Windows resources: {error}");
+    }
+}
+
 fn main() {
     let keys = ["PEEPOCHAT_TWITCH_CLIENT_ID", "VITE_TWITCH_CLIENT_ID"];
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let workspace_env = Path::new(&manifest_dir).join("../../.env");
+    let manifest_dir = Path::new(&manifest_dir);
+    embed_windows_resources(manifest_dir);
+    let workspace_env = manifest_dir.join("../../.env");
     println!("cargo:rerun-if-env-changed=PEEPOCHAT_TWITCH_CLIENT_ID");
     println!("cargo:rerun-if-changed={}", workspace_env.display());
     let client_id = std::env::var("PEEPOCHAT_TWITCH_CLIENT_ID")
