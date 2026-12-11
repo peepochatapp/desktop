@@ -19,9 +19,10 @@ use peepochat_emotes::hydrate::{
 };
 use peepochat_emotes::tokens::tokenize_body;
 use peepochat_model::{
-    AutomodHeldMessage, AutomodHeldStatus, BodyToken, ChatGif, ChatMessage, ChatReply, Emote,
-    ModActionKind, NoticeActor, SelfChatState, SuspiciousUserMessage, SuspiciousUserStatus,
-    SystemEventKind, SystemMessage, TimelineEntry, TimelineItem,
+    AutomodHeldMessage, AutomodHeldStatus, BLOCKED_USER_DISPLAY_NAME, BlockedUsers, BodyToken,
+    ChatGif, ChatMessage, ChatReply, Emote, ModActionKind, NoticeActor, SelfChatState,
+    SuspiciousUserMessage, SuspiciousUserStatus, SystemEventKind, SystemMessage, TimelineEntry,
+    TimelineItem,
 };
 use peepochat_twitch::badges::BadgeCatalog;
 use peepochat_twitch::moderation::permissions::{
@@ -97,6 +98,7 @@ pub struct RowEnv {
     pub callbacks: Rc<RowCallbacks>,
     pub name_colors: std::cell::RefCell<HashMap<String, Option<Hsla>>>,
     pub selection: ChatSelection,
+    pub hidden_users: Option<Arc<BlockedUsers>>,
 }
 
 #[derive(Clone, Default)]
@@ -299,6 +301,27 @@ impl RowEnv {
         let value = readable_username_color(&resolved, background).map(Hsla::from);
         self.name_colors.borrow_mut().insert(resolved, value);
         value
+    }
+
+    fn is_hidden_user(&self, login: &str) -> bool {
+        self.hidden_users
+            .as_ref()
+            .is_some_and(|hidden| hidden.contains_login(login))
+    }
+
+    fn visible_identity(
+        &self,
+        login: &str,
+        display_name: &str,
+        color: Option<&str>,
+    ) -> (String, Option<Hsla>) {
+        if self.is_hidden_user(login) {
+            return (BLOCKED_USER_DISPLAY_NAME.to_owned(), None);
+        }
+        (
+            self.display_name(login, display_name).to_owned(),
+            self.name_color(login, color),
+        )
     }
 
     fn display_name<'a>(&'a self, login: &str, display_name: &'a str) -> &'a str {
@@ -611,21 +634,17 @@ impl RowEnv {
 
     pub fn thread_line(&self, id: SharedString, line: ThreadLine<'_>) -> AnyElement {
         let palette = &self.palette;
-        let name_color = self
-            .name_color(line.login, line.color)
-            .unwrap_or(palette.chat_message_foreground);
+        let (name, name_color) = self.visible_identity(line.login, line.display_name, line.color);
+        let name_color = name_color.unwrap_or(palette.chat_message_foreground);
         let action = line.message.is_some_and(|message| message.flags.is_action);
         let mut items = Vec::new();
         if let Some(message) = line.message {
             self.badge_items(message, &mut items);
         }
         items.push(
-            TextSpan::new(
-                self.display_name(line.login, line.display_name).to_owned(),
-                name_color,
-            )
-            .weight(FontWeight::SEMIBOLD)
-            .into(),
+            TextSpan::new(name, name_color)
+                .weight(FontWeight::SEMIBOLD)
+                .into(),
         );
         if action {
             items.push(TextSpan::new(" ", palette.chat_colon).into());
@@ -652,11 +671,8 @@ impl RowEnv {
     }
 
     pub fn username(&self, login: &str, display_name: &str, color: Option<&str>) -> (String, Hsla) {
-        (
-            self.display_name(login, display_name).to_owned(),
-            self.name_color(login, color)
-                .unwrap_or(self.palette.chat_message_foreground),
-        )
+        let (name, color) = self.visible_identity(login, display_name, color);
+        (name, color.unwrap_or(self.palette.chat_message_foreground))
     }
 
     fn row_shell(
@@ -793,10 +809,11 @@ impl RowEnv {
 
     fn reply_preview(&self, message: &ChatMessage, reply: &ChatReply) -> AnyElement {
         let palette = &self.palette;
-        let color = self.name_color(&reply.parent_user_name, reply.parent_color.as_deref());
-        let name = self
-            .display_name(&reply.parent_user_name, &reply.parent_display_name)
-            .to_owned();
+        let (name, color) = self.visible_identity(
+            &reply.parent_user_name,
+            &reply.parent_display_name,
+            reply.parent_color.as_deref(),
+        );
         let reply_message = Arc::new(message.clone());
         let callbacks = self.callbacks.clone();
         let can_reply = self.quick_actions.reply_enabled && message.deleted_at.is_none();

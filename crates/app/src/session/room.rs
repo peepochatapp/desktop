@@ -18,7 +18,7 @@ use peepochat_irc::timeline::{
     Timeline,
 };
 use peepochat_model::{
-    AutomodHeldMessage, AutomodHeldStatus, ChatMessage, ChatModes, ClearChatEvent,
+    AutomodHeldMessage, AutomodHeldStatus, BlockedUsers, ChatMessage, ChatModes, ClearChatEvent,
     ClearMessageEvent, LiveStream, RoomStateUpdate, SelfChatState, SuspiciousUserMessage,
     SystemMessage, TimelineEntry, TimelineItem,
 };
@@ -282,6 +282,19 @@ impl Room {
 
     pub fn resolve_automod(&mut self, id: &str, status: AutomodHeldStatus, cx: &mut Context<Self>) {
         if self.timeline.resolve_automod(id, status) {
+            cx.notify();
+        }
+    }
+
+    pub fn purge_blocked(&mut self, blocked: &BlockedUsers, cx: &mut Context<Self>) {
+        if blocked.is_empty() {
+            return;
+        }
+        if self
+            .timeline
+            .purge_messages_matching(|message| blocked.matches_message(message))
+            > 0
+        {
             cx.notify();
         }
     }

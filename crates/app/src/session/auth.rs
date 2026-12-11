@@ -282,6 +282,7 @@ impl Session {
         self.broadcaster_profiles.clear();
         self.resolved_profile_ids.clear();
         self.inflight_profile_ids.clear();
+        self.clear_blocked_users();
         for assets in self.room_assets.values_mut() {
             assets.channel_badges = None;
             assets.twitch_channel_emotes.clear();

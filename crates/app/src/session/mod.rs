@@ -1,4 +1,5 @@
 mod auth;
+mod blocked;
 mod credentials;
 mod eventsub;
 mod notices;
@@ -35,8 +36,8 @@ use peepochat_irc::send::{
     slow_mode_remaining_seconds, timeout_composer_notice_id,
 };
 use peepochat_model::{
-    AutomodHeldMessage, AutomodHeldStatus, ChatEvent, ConnectionRole, SystemMessage, TimelineItem,
-    TwitchUser, normalize_login,
+    AutomodHeldMessage, AutomodHeldStatus, BlockedUsers, ChatEvent, ConnectionRole, SystemMessage,
+    TimelineItem, TwitchUser, normalize_login,
 };
 use peepochat_twitch::badges::{
     BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
@@ -165,6 +166,7 @@ pub struct Session {
     eventsub: Option<EventSubHandle>,
     eventsub_generation: u64,
     eventsub_desired: Option<Vec<DesiredSubscription>>,
+    blocked_users: Arc<BlockedUsers>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -264,6 +266,7 @@ impl Session {
             eventsub: None,
             eventsub_generation: 0,
             eventsub_desired: None,
+            blocked_users: Arc::new(BlockedUsers::new()),
         }
     }
 
@@ -415,6 +418,9 @@ impl Session {
                     cx.notify();
                 });
             }
+        }
+        if !previous.chat.hide_blocked_users && self.config.chat.hide_blocked_users {
+            self.purge_blocked_messages(cx);
         }
         if previous.chat.show_suspicious_activity != self.config.chat.show_suspicious_activity {
             self.sync_eventsub(cx);
@@ -617,6 +623,12 @@ impl Session {
                     }
                 }
                 ChatEvent::Message(message) => {
+                    if self
+                        .hidden_users()
+                        .is_some_and(|hidden| hidden.matches_message(&message))
+                    {
+                        continue;
+                    }
                     if let Some(room) = self.rooms.get(&normalize_login(&message.channel)) {
                         let self_login = self_login.as_deref();
                         room.update(cx, |room, cx| room.push_message(*message, self_login, cx));
@@ -923,7 +935,7 @@ impl Session {
         }
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
-        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let http = runtime::http();
             let fetch_login = login.clone();
             let result =
@@ -931,13 +943,16 @@ impl Session {
                     async move { fetch_recent_messages(&http, &fetch_login, limit).await },
                 )
                 .await;
-            let outcome = match result {
+            let mut outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(%error, "recent messages task failed");
                     return;
                 }
             };
+            if let Ok(items) = outcome.as_mut() {
+                let _ = this.update(cx, |session, _| session.retain_visible_items(items));
+            }
             room.update(cx, |room, cx| {
                 match outcome {
                     Ok(items) => {
@@ -986,10 +1001,10 @@ impl Session {
         }
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
-        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let http = runtime::http();
             let fetch_login = login.clone();
-            let fetched =
+            let mut fetched =
                 runtime::spawn(
                     async move { fetch_recent_messages(&http, &fetch_login, limit).await },
                 )
@@ -997,6 +1012,7 @@ impl Session {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+            let _ = this.update(cx, |session, _| session.retain_visible_items(&mut fetched));
             room.update(cx, |room, cx| {
                 let result = room.timeline.merge_reconnect_gap(
                     fetched,
@@ -1369,6 +1385,8 @@ impl Session {
         }
         self.helix = Some(helix.clone());
         self.auth = AuthState::Active;
+        self.clear_blocked_users();
+        self.load_blocked_users(cx);
         self.start_send_connection(cx);
         self.start_eventsub(cx);
         self.schedule_token_refresh(cx);
@@ -1671,10 +1689,20 @@ impl Session {
                     })
                     .unwrap_or(SendOutcome::Done),
                 ChatCommandResult::OpenUserCard { .. } => SendOutcome::Done,
-                ChatCommandResult::BlockedUserChanged { message, .. } => SendOutcome::Feedback {
-                    level: NoticeLevel::Success,
+                ChatCommandResult::BlockedUserChanged {
+                    user_id,
+                    login,
+                    blocked,
                     message,
-                },
+                } => {
+                    let _ = this.update(cx, |session, cx| {
+                        session.apply_blocked_change(&user_id, &login, blocked, cx)
+                    });
+                    SendOutcome::Feedback {
+                        level: NoticeLevel::Success,
+                        message,
+                    }
+                }
             }
         })
     }

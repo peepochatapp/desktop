@@ -135,6 +135,7 @@ struct EnvKey {
     room_id: Option<String>,
     self_state: Option<peepochat_model::SelfChatState>,
     account: Option<String>,
+    hidden_users: Option<usize>,
     scale_factor: u32,
 }
 
@@ -467,6 +468,7 @@ impl ChatPane {
             callbacks,
             name_colors: RefCell::new(HashMap::new()),
             selection,
+            hidden_users: session.hidden_users(),
         }
     }
 
@@ -482,6 +484,9 @@ impl ChatPane {
             account: session
                 .account()
                 .map(|account| format!("{}:{}", account.id, account.scopes.join(" "))),
+            hidden_users: session
+                .hidden_users()
+                .map(|hidden| Arc::as_ptr(&hidden) as usize),
             scale_factor: window.scale_factor().to_bits(),
         }
     }

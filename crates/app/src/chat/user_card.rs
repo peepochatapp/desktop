@@ -30,6 +30,7 @@ pub struct UserCard {
     env: Rc<RowEnv>,
     user: Option<Arc<TwitchUser>>,
     loading: bool,
+    block_pending: bool,
 }
 
 impl EventEmitter<UserCardEvent> for UserCard {}
@@ -62,6 +63,7 @@ impl UserCard {
             env,
             user: None,
             loading: true,
+            block_pending: false,
         }
     }
 
@@ -102,6 +104,47 @@ impl UserCard {
             .map(|user| user.display_name.clone())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| self.target.display_name.clone())
+    }
+
+    fn toggle_block(&mut self, cx: &mut Context<Self>) {
+        let Some(user_id) = self.user_id() else {
+            return;
+        };
+        if self.block_pending {
+            return;
+        }
+        let login = self.target.login.to_lowercase();
+        let name = self.display_name();
+        let blocked = !self
+            .session
+            .read(cx)
+            .is_user_blocked(Some(&user_id), &login);
+        let task = self.session.update(cx, |session, cx| {
+            session.set_user_blocked(&user_id, &login, &name, blocked, cx)
+        });
+        self.block_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |card, cx| {
+                card.block_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn block_action(&self, cx: &App) -> Option<bool> {
+        let session = self.session.read(cx);
+        let user_id = self.user_id()?;
+        let account = session.account()?;
+        if !session.can_manage_blocked_users()
+            || account.id == user_id
+            || account.login.eq_ignore_ascii_case(&self.target.login)
+        {
+            return None;
+        }
+        Some(session.is_user_blocked(Some(&user_id), &self.target.login))
     }
 
     fn moderation_flags(&self, cx: &App) -> (bool, bool) {
@@ -219,7 +262,27 @@ impl UserCard {
                                     cx.emit(UserCardEvent::Dismiss);
                                 })
                             }),
-                    ),
+                    )
+                    .when_some(self.block_action(cx), |row, blocked| {
+                        let pending = self.block_pending;
+                        row.child(
+                            pill(
+                                "card-block".into(),
+                                if blocked { "Unblock" } else { "Block" }.into(),
+                                true,
+                            )
+                            .flex_1()
+                            .child(
+                                lucide("user-x")
+                                    .size(px(12.))
+                                    .text_color(palette.destructive),
+                            )
+                            .when(pending, |this| this.opacity(0.5))
+                            .when(!pending, |this| {
+                                this.on_click(cx.listener(|card, _, _, cx| card.toggle_block(cx)))
+                            }),
+                        )
+                    }),
             );
         if can_moderate && let Some(user_id) = user_id {
             let mut timeouts = div().flex().gap_1();

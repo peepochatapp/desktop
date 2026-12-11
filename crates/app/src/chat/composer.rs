@@ -15,7 +15,9 @@ use peepochat_emotes::completion::{
     get_word_at_cursor, insert_emote_at_end, is_tab_state_current, next_suggestion_index,
     prev_suggestion_index, tab_complete,
 };
-use peepochat_irc::chatters::{CHATTER_COMPLETION_MAX, ChatterSuggestion, chatter_suggestions};
+use peepochat_irc::chatters::{
+    CHATTER_COMPLETION_MAX, Chatter, ChatterSuggestion, chatter_suggestions,
+};
 use peepochat_irc::send::SendBlockKind;
 use peepochat_model::{CatalogEmote, ChatReply};
 use peepochat_twitch::commands::completion::{
@@ -97,6 +99,10 @@ impl Focusable for Composer {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
     }
+}
+
+fn is_hidden_chatter(hidden: Option<&peepochat_model::BlockedUsers>, chatter: &Chatter) -> bool {
+    hidden.is_some_and(|hidden| hidden.contains(chatter.user_id.as_deref(), &chatter.login))
 }
 
 impl Composer {
@@ -399,11 +405,12 @@ impl Composer {
         };
         let query = word.word[1..].trim_end_matches(' ');
         let nicknames = self.nicknames(cx);
+        let hidden = self.session.read(cx).hidden_users();
         let suggestions = chatter_suggestions(
             &self.room.read(cx).chatters,
             query,
             &nicknames,
-            |_| false,
+            |chatter| is_hidden_chatter(hidden.as_deref(), chatter),
             CHATTER_COMPLETION_MAX,
         );
         let previous = self
@@ -522,11 +529,12 @@ impl Composer {
             return Vec::new();
         }
         let nicknames = self.nicknames(cx);
+        let hidden = self.session.read(cx).hidden_users();
         chatter_suggestions(
             &self.room.read(cx).chatters,
             query,
             &nicknames,
-            |_| false,
+            |chatter| is_hidden_chatter(hidden.as_deref(), chatter),
             TAB_MATCH_LIMIT,
         )
         .into_iter()
