@@ -29,6 +29,7 @@ fn fixture_config() -> AppConfig {
     config.layout.active_split_id = Some(split.id.clone());
     config.layout.splits.push(split);
     config.twitch.active_channel_login = "pokimane".to_owned();
+    config.chat.chat_modes_visibility = peepochat_config::ChatModesVisibility::Always;
     normalize_config(config)
 }
 
@@ -221,6 +222,13 @@ fn render_screenshots() {
         });
     });
     capture(&mut cx, window, &output, "single-channel-dark");
+    cx.update(|cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
+            let composer = pane.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| composer.open_modes_menu(cx));
+        }
+    });
+    capture(&mut cx, window, &output, "chat-modes-dark");
 
     cx.update(|cx| {
         let split = session.read(cx).config().layout.splits[0].id.clone();

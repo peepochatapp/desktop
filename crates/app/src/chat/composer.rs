@@ -34,6 +34,8 @@ use crate::ui::button::{shine_surface, surface};
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
+mod modes;
+
 const MESSAGE_LIMIT: usize = 500;
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
 const HINT_DURATION: Duration = Duration::from_secs(3);
@@ -74,6 +76,7 @@ pub struct Composer {
     notice_task: Option<Task<()>>,
     banner_timer: Option<BannerTimer>,
     banner_hovered: bool,
+    modes: modes::ModesMenu,
     colon: ColonState,
     command: CommandCompleterState,
     chatter: ChatterState,
@@ -121,11 +124,11 @@ impl Composer {
                     &room,
                     window,
                     |this, _, event: &RoomEvent, window, cx| match event {
-                        RoomEvent::ComposerChanged => cx.notify(),
+                        RoomEvent::ComposerChanged | RoomEvent::RoomIdResolved => cx.notify(),
                         RoomEvent::SendRejected { restore } => {
                             this.restore_rejected((**restore).clone(), window, cx)
                         }
-                        RoomEvent::MessageReceived { .. } | RoomEvent::RoomIdResolved => {}
+                        RoomEvent::MessageReceived { .. } => {}
                     },
                 ),
             ];
@@ -150,6 +153,7 @@ impl Composer {
             notice_task: None,
             banner_timer: None,
             banner_hovered: false,
+            modes: modes::ModesMenu::default(),
             colon: ColonState::default(),
             command: CommandCompleterState::default(),
             chatter: ChatterState::default(),
@@ -1001,6 +1005,8 @@ impl Composer {
         palette: &crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let show_modes = self.show_modes_button(cx);
+        let modes_button = show_modes.then(|| self.render_modes_button(palette, cx));
         div()
             .relative()
             .tw_rounded_lg()
@@ -1019,24 +1025,31 @@ impl Composer {
                     .appearance(false)
                     .disabled(!can_send)
                     .tw_text_sm()
-                    .pr(px(30.)),
+                    .pr(px(if show_modes { 58. } else { 30. })),
             )
             .child(
-                div().absolute().right_1().bottom_1().child(
-                    surface("emote-picker-button")
-                        .colors(gpui_kit::transparent_black(), palette.accent)
-                        .foreground(palette.muted_foreground, palette.foreground)
-                        .size(px(28.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tw_rounded_md()
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenEmotePicker)),
-                        )
-                        .child(lucide("face-slightly-smiling").size(px(16.))),
-                ),
+                div()
+                    .absolute()
+                    .right_1()
+                    .bottom_1()
+                    .flex()
+                    .items_center()
+                    .children(modes_button)
+                    .child(
+                        surface("emote-picker-button")
+                            .colors(gpui_kit::transparent_black(), palette.accent)
+                            .foreground(palette.muted_foreground, palette.foreground)
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tw_rounded_md()
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenEmotePicker)),
+                            )
+                            .child(lucide("face-slightly-smiling").size(px(16.))),
+                    ),
             )
             .into_any_element()
     }
@@ -1096,6 +1109,8 @@ impl Render for Composer {
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let suggestions = self.render_suggestions(cx);
         let banner = self.render_banner(window, cx);
+        let modes_popover = self.render_modes_popover(cx);
+        let modes_select = self.render_modes_select(cx);
 
         let notice = self.notice.as_ref().map(|notice| {
             let color = match notice.level {
@@ -1120,54 +1135,60 @@ impl Render for Composer {
                 .child(notice.message.clone())
         });
 
-        div().flex_shrink_0().flex().flex_col().child(
-            div()
-                .relative()
-                .flex()
-                .items_end()
-                .gap_1()
-                .p_2()
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .children(notice)
-                        .children(suggestions)
-                        .child(
-                            div()
-                                .relative()
-                                .when(banner.is_some(), |this| this.mt(px(BANNER_OFFSET)))
-                                .children(banner)
-                                .child(self.render_input_box(can_send, &palette, cx)),
-                        ),
-                )
-                .child({
-                    let enabled = can_send && has_text;
-                    let hover = motion::hover("send-button", motion::colors(), window, cx);
-                    let brightness = if enabled {
-                        1. + 0.1 * hover.progress
-                    } else {
-                        1.
-                    };
-                    div()
-                        .id("send-button")
-                        .relative()
-                        .size(px(38.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(palette.shine_foreground)
-                        .on_hover(hover.listener())
-                        .when(!enabled, |this| this.opacity(0.5))
-                        .when(enabled, |this| {
-                            this.cursor_pointer().active(|style| style.top(px(1.)))
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                        .child(shine_surface(px(10.), px(2.), brightness, &palette))
-                        .child(lucide("send-horizontal").size(px(16.)).relative())
-                }),
-        )
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .children(modes_popover)
+            .children(modes_select)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_end()
+                    .gap_1()
+                    .p_2()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .children(notice)
+                            .children(suggestions)
+                            .child(
+                                div()
+                                    .relative()
+                                    .when(banner.is_some(), |this| this.mt(px(BANNER_OFFSET)))
+                                    .children(banner)
+                                    .child(self.render_input_box(can_send, &palette, cx)),
+                            ),
+                    )
+                    .child({
+                        let enabled = can_send && has_text;
+                        let hover = motion::hover("send-button", motion::colors(), window, cx);
+                        let brightness = if enabled {
+                            1. + 0.1 * hover.progress
+                        } else {
+                            1.
+                        };
+                        div()
+                            .id("send-button")
+                            .relative()
+                            .size(px(38.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.shine_foreground)
+                            .on_hover(hover.listener())
+                            .when(!enabled, |this| this.opacity(0.5))
+                            .when(enabled, |this| {
+                                this.cursor_pointer().active(|style| style.top(px(1.)))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                            .child(shine_surface(px(10.), px(2.), brightness, &palette))
+                            .child(lucide("send-horizontal").size(px(16.)).relative())
+                    }),
+            )
     }
 }

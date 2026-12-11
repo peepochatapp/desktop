@@ -16,7 +16,6 @@ use gpui_kit::{
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{ChatMessage, TimelineEntry, TimelineItem};
-use peepochat_twitch::moderation::permissions::AccountContext;
 
 use super::composer::{Composer, ComposerEvent};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
@@ -390,11 +389,7 @@ impl ChatPane {
     ) -> RowEnv {
         let session = session.read(cx);
         let room = room.read(cx);
-        let account = session.account().map(|account| AccountContext {
-            id: account.id.clone(),
-            login: account.login.clone(),
-            scopes: account.scopes.clone(),
-        });
+        let account = session.account_context();
         let nicknames: HashMap<String, String> = config
             .nicknames
             .entries

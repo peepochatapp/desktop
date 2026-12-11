@@ -39,11 +39,14 @@ use peepochat_model::{
 use peepochat_twitch::badges::{
     BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
 };
+use peepochat_twitch::commands::scopes::SCOPE_CHAT_SETTINGS;
 use peepochat_twitch::commands::{
     ChatCommandContext, ChatCommandResult, CommandFeedbackLevel, execute_chat_command,
 };
-use peepochat_twitch::helix::{HelixClient, TwitchEmote};
-use peepochat_twitch::moderation::permissions::AccountContext;
+use peepochat_twitch::helix::{ChatSettingsUpdate, HelixClient, TwitchEmote};
+use peepochat_twitch::moderation::permissions::{
+    AccountContext, actor_can_moderate, has_moderation_scope,
+};
 use peepochat_twitch::rcw::{
     ResolvedMemberBadge, build_member_badge_catalog, build_member_badge_index,
     fetch_member_assignments, fetch_member_badge_definitions,
@@ -275,6 +278,26 @@ impl Session {
 
     pub fn self_login(&self) -> Option<&str> {
         self.account().map(|account| account.login.as_str())
+    }
+
+    pub fn account_context(&self) -> Option<AccountContext> {
+        self.account().map(|account| AccountContext {
+            id: account.id.clone(),
+            login: account.login.clone(),
+            scopes: account.scopes.clone(),
+        })
+    }
+
+    pub fn can_manage_chat_modes(&self, login: &str, cx: &App) -> bool {
+        let Some(room) = self.rooms.get(login).map(|room| room.read(cx)) else {
+            return false;
+        };
+        actor_can_moderate(
+            self.account_context().as_ref(),
+            room.room_id.as_deref(),
+            room.self_state.as_ref(),
+            Some(login),
+        )
     }
 
     pub fn can_send(&self) -> bool {
@@ -1579,11 +1602,7 @@ impl Session {
         input: String,
         cx: &mut Context<Self>,
     ) -> Task<SendOutcome> {
-        let account = self.account().map(|account| AccountContext {
-            id: account.id.clone(),
-            login: account.login.clone(),
-            scopes: account.scopes.clone(),
-        });
+        let account = self.account_context();
         let room = self.rooms.get(login).map(|room| room.read(cx));
         let broadcaster_id = room.and_then(|room| room.room_id.clone());
         let self_state = room.and_then(|room| room.self_state.clone());
@@ -1708,6 +1727,49 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    pub fn update_chat_settings(
+        &mut self,
+        login: &str,
+        settings: ChatSettingsUpdate,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let account = self.account_context();
+        let room_id = self
+            .rooms
+            .get(login)
+            .and_then(|room| room.read(cx).room_id.clone());
+        let (Some(helix), Some(account), Some(room_id)) = (self.helix.clone(), account, room_id)
+        else {
+            self.emit_notice(NoticeLevel::Error, "Channel is still connecting.", cx);
+            return Task::ready(());
+        };
+        if !has_moderation_scope(Some(&account), SCOPE_CHAT_SETTINGS) {
+            self.emit_notice(
+                NoticeLevel::Error,
+                format!(
+                    "Missing permission ({SCOPE_CHAT_SETTINGS}). Sign out and sign back in to grant updated scopes."
+                ),
+                cx,
+            );
+            return Task::ready(());
+        }
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let result = runtime::spawn(async move {
+                helix
+                    .update_chat_settings(&room_id, &account.id, &settings)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |session, cx| match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
+                Err(_) => {
+                    session.emit_notice(NoticeLevel::Error, "Could not update chat settings.", cx)
+                }
+            });
+        })
     }
 
     pub fn fetch_user(
