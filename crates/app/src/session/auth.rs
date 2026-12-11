@@ -198,6 +198,7 @@ impl Session {
                             session.sync_eventsub(cx);
                         }
                         session.auth = AuthState::Active;
+                        session.load_blocked_users(cx);
                         session.schedule_token_refresh(cx);
                         cx.notify();
                     }

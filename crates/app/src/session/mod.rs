@@ -167,6 +167,7 @@ pub struct Session {
     eventsub_generation: u64,
     eventsub_desired: Option<Vec<DesiredSubscription>>,
     blocked_users: Arc<BlockedUsers>,
+    blocked_users_load: Option<Task<()>>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -267,6 +268,7 @@ impl Session {
             eventsub_generation: 0,
             eventsub_desired: None,
             blocked_users: Arc::new(BlockedUsers::new()),
+            blocked_users_load: None,
         }
     }
 

@@ -179,6 +179,16 @@ struct HelixUserRolePayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct HelixBlockedUserPayload {
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    user_login: String,
+    #[serde(default, alias = "user_name")]
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct HelixFollowedChannelPayload {
     broadcaster_id: String,
     broadcaster_login: String,
@@ -633,15 +643,16 @@ pub fn parse_vip_status_response(body: &[u8]) -> Result<Option<VipStatus>, Helix
 pub fn parse_blocked_users_page(
     body: &[u8],
 ) -> Result<(Vec<BlockedUser>, Option<String>), HelixError> {
-    let parsed: DataResponse<HelixUserRolePayload> =
+    let parsed: DataResponse<HelixBlockedUserPayload> =
         serde_json::from_slice(body).map_err(|err| HelixError::Decode(err.to_string()))?;
     let users = parsed
         .data
         .into_iter()
+        .filter(|entry| !entry.user_id.is_empty() || !entry.user_login.is_empty())
         .map(|entry| BlockedUser {
             user_id: entry.user_id,
             user_login: entry.user_login,
-            user_name: entry.user_name,
+            user_name: entry.display_name,
         })
         .collect();
     let cursor = parsed
@@ -2125,7 +2136,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].user_name, "Troll");
         assert_eq!(cursor.as_deref(), Some("b1"));
+
+        let (blocked, cursor) = parse_blocked_users_page(
+            br#"{"data":[{"user_id":"135093069","user_login":"bluelava","display_name":"BlueLava"},{"user_id":"","user_login":""}],"pagination":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].user_id, "135093069");
+        assert_eq!(blocked[0].user_login, "bluelava");
+        assert_eq!(blocked[0].user_name, "BlueLava");
+        assert_eq!(cursor, None);
 
         let channels = parse_channels_info_response(
             br#"{"data":[{"broadcaster_id":"1","broadcaster_login":"Forsen","title":"Hi","game_name":"Minecraft","game_id":"27471"}]}"#,

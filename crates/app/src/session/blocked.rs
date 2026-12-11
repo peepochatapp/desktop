@@ -28,6 +28,7 @@ impl Session {
 
     pub(super) fn clear_blocked_users(&mut self) {
         self.blocked_users = Arc::new(BlockedUsers::new());
+        self.blocked_users_load = None;
     }
 
     pub(super) fn load_blocked_users(&mut self, cx: &mut Context<Self>) {
@@ -42,33 +43,34 @@ impl Session {
             return;
         }
         let generation = self.auth_generation;
-        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
-            let result =
-                runtime::spawn(async move { helix.get_blocked_users(&account.id).await }).await;
-            let users = match result {
-                Ok(Ok(users)) => users,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "failed to load blocked users");
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "blocked users task failed");
-                    return;
-                }
-            };
-            let _ = this.update(cx, |session, cx| {
-                if session.auth_generation != generation {
-                    return;
-                }
-                session.blocked_users = Arc::new(BlockedUsers::from_entries(
-                    users
-                        .iter()
-                        .map(|user| (user.user_id.as_str(), user.user_login.as_str())),
-                ));
-                cx.notify();
-            });
-        })
-        .detach();
+        self.blocked_users_load = Some(cx.spawn(
+            async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+                let result =
+                    runtime::spawn(async move { helix.get_blocked_users(&account.id).await }).await;
+                let users = match result {
+                    Ok(Ok(users)) => users,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "failed to load blocked users");
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "blocked users task failed");
+                        return;
+                    }
+                };
+                let _ = this.update(cx, |session, cx| {
+                    if session.auth_generation != generation {
+                        return;
+                    }
+                    session.blocked_users = Arc::new(BlockedUsers::from_entries(
+                        users
+                            .iter()
+                            .map(|user| (user.user_id.as_str(), user.user_login.as_str())),
+                    ));
+                    cx.notify();
+                });
+            },
+        ));
     }
 
     pub(super) fn apply_blocked_change(
