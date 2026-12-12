@@ -90,12 +90,17 @@ pub struct IvrSubage {
     pub meta: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IvrUserProfile {
     pub id: String,
     pub login: String,
     pub display_name: String,
     pub banner_image_url: String,
+    pub profile_image_url: String,
+    pub bio: String,
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub broadcaster_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,11 +203,31 @@ pub fn parse_user_profile_response(
     )
     .unwrap_or_default();
 
+    let roles = record.get("roles");
+    let broadcaster_type = [
+        ("isStaff", "Staff"),
+        ("isPartner", "Partner"),
+        ("isAffiliate", "Affiliate"),
+    ]
+    .into_iter()
+    .find(|(key, _)| {
+        roles
+            .and_then(|roles| roles.get(key))
+            .and_then(Value::as_bool)
+            == Some(true)
+    })
+    .map_or("", |(_, label)| label);
     Ok(Some(IvrUserProfile {
         id: read_string(&record, &["id"]).unwrap_or_default(),
         login,
         display_name,
         banner_image_url,
+        profile_image_url: read_string(&record, &["logo", "profileImageUrl", "profile_image_url"])
+            .unwrap_or_default(),
+        bio: read_string(&record, &["bio", "description"]).unwrap_or_default(),
+        created_at: read_string(&record, &["createdAt", "created_at"])
+            .and_then(|value| value.parse().ok()),
+        broadcaster_type: broadcaster_type.to_owned(),
     }))
 }
 
@@ -397,6 +422,10 @@ mod tests {
                 "id": "42",
                 "login": "someone",
                 "display_name": "SomeOne",
+                "logo": "https://example.com/avatar.png",
+                "bio": "Hello!",
+                "roles": {"isAffiliate": true, "isPartner": true, "isStaff": null},
+                "createdAt": "2018-02-04T21:28:03.562729Z",
                 "profile_banner_url": "https://example.com/banner.png"
             },
             {"id": "43"}
@@ -408,6 +437,10 @@ mod tests {
                 login: "someone".to_string(),
                 display_name: "SomeOne".to_string(),
                 banner_image_url: "https://example.com/banner.png".to_string(),
+                profile_image_url: "https://example.com/avatar.png".into(),
+                bio: "Hello!".into(),
+                created_at: Some("2018-02-04T21:28:03.562729Z".parse().unwrap()),
+                broadcaster_type: "Partner".into(),
             })
         );
 
@@ -418,7 +451,7 @@ mod tests {
                 id: String::new(),
                 login: "target".to_string(),
                 display_name: "target".to_string(),
-                banner_image_url: String::new(),
+                ..Default::default()
             })
         );
 

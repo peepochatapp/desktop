@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    div, img, prelude::FluentBuilder, px, size,
+    div, img, prelude::FluentBuilder, px,
 };
 use peepochat_config::{
     AppConfig, CHAT_EMOTE_SCALE_MAX, CHAT_EMOTE_SCALE_MIN, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN,
@@ -21,18 +21,16 @@ use peepochat_config::{
 };
 
 use crate::chat::row::lucide;
-use crate::dialogs::RING_WIDTH;
 use crate::runtime;
 use crate::session::{NoticeLevel, Session};
+use crate::shell::{Workspace, hotkeys::ToggleSettings};
 use crate::theme::{ActivePalette, mono_font};
-use crate::ui::button::{ButtonSize, ButtonVariant, icon_button, surface};
+use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
-
-pub enum SettingsEvent {
-    Dismiss,
-}
+use crate::ui::toast::ToastLayer;
+use crate::windows::WindowFrame;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -114,7 +112,9 @@ struct PendingImport {
     preview: peepochat_config::BackupPreview,
 }
 
-pub struct SettingsDialog {
+pub struct Settings {
+    frame: WindowFrame,
+    toasts: Entity<ToastLayer>,
     session: Entity<Session>,
     focus: FocusHandle,
     category: Category,
@@ -141,9 +141,7 @@ pub struct SettingsDialog {
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<SettingsEvent> for SettingsDialog {}
-
-impl Focusable for SettingsDialog {
+impl Focusable for Settings {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
@@ -153,8 +151,13 @@ fn slider_value(value: SliderValue) -> u32 {
     value.start().round().max(0.0) as u32
 }
 
-impl SettingsDialog {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl Settings {
+    pub fn new(
+        owner: &Entity<Workspace>,
+        session: Entity<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let config = session.read(cx).config().clone();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -291,6 +294,8 @@ impl SettingsDialog {
         ];
 
         Self {
+            frame: WindowFrame::new(owner, "Settings", window, cx),
+            toasts: cx.new(|_| ToastLayer::default()),
             session,
             focus,
             category: Category::Appearance,
@@ -328,8 +333,8 @@ impl SettingsDialog {
 
     fn notice(&self, level: NoticeLevel, message: impl Into<String>, cx: &mut App) {
         let message = message.into();
-        self.session
-            .update(cx, |session, cx| session.notice(level, message, cx));
+        self.toasts
+            .update(cx, |layer, cx| layer.push(level, message, cx));
     }
 
     fn sync_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -437,7 +442,7 @@ impl SettingsDialog {
             window.focus(&self.focus, cx);
             return;
         }
-        cx.emit(SettingsEvent::Dismiss);
+        window.remove_window();
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -488,7 +493,6 @@ impl SettingsDialog {
             .flex_col()
             .border_r_1()
             .border_color(palette.border)
-            .rounded_l(px(14.))
             .bg(palette.sidebar)
             .child(
                 div()
@@ -561,14 +565,9 @@ impl SettingsDialog {
     }
 }
 
-impl Render for SettingsDialog {
+impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
-        let viewport = window.viewport_size();
-        let dialog_size = size(
-            (viewport.width - px(64.)).clamp(px(320.), px(1088.)),
-            (viewport.height - px(64.)).clamp(px(320.), px(832.)),
-        );
         let category = self.category;
         let tab = self.render_tab(window, cx);
         let select = self.render_select(cx);
@@ -583,94 +582,77 @@ impl Render for SettingsDialog {
             Some(motion::SlideFrom::Bottom),
             px(4.),
         );
-        div()
-            .id("settings-dialog")
-            .key_context("SettingsDialog")
+        self.frame
+            .render(None, cx)
+            .id("settings-window")
+            .key_context("Settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .occlude()
-            .w(dialog_size.width + px(RING_WIDTH * 2.))
-            .h(dialog_size.height + px(RING_WIDTH * 2.))
-            .flex()
-            .overflow_hidden()
-            .rounded(px(14. + RING_WIDTH))
-            .border(px(RING_WIDTH))
-            .border_color(palette.foreground.opacity(0.1))
-            .bg(palette.popover)
-            .text_color(palette.popover_foreground)
-            .shadow_2xl()
-            .child(self.render_nav(cx))
+            .on_action(|_: &ToggleSettings, window, _| window.remove_window())
             .child(
                 div()
-                    .relative()
                     .flex()
-                    .flex_col()
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
-                    .child(
-                        icon_button(
-                            "settings-close",
-                            "x",
-                            ButtonVariant::Ghost,
-                            ButtonSize::IconSm,
-                            cx,
-                        )
-                        .absolute()
-                        .top_3()
-                        .right_3()
-                        .colors(palette.background.opacity(0.7), palette.background)
-                        .shadow_xs()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismiss))),
-                    )
+                    .size_full()
+                    .child(self.render_nav(cx))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(palette.border)
-                            .py_4()
-                            .pr_12()
-                            .pl_6()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
                             .child(
                                 div()
-                                    .tw_text_lg()
-                                    .line_height(px(22.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.foreground)
-                                    .child(category.label()),
+                                    .flex_shrink_0()
+                                    .border_b_1()
+                                    .border_color(palette.border)
+                                    .py_4()
+                                    .px_6()
+                                    .child(
+                                        div()
+                                            .tw_text_lg()
+                                            .line_height(px(22.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.foreground)
+                                            .child(category.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(2.))
+                                            .max_w(px(672.))
+                                            .text_size(px(13.))
+                                            .line_height(px(17.9))
+                                            .text_color(palette.muted_foreground)
+                                            .child(category.description()),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .mt(px(2.))
-                                    .max_w(px(672.))
-                                    .text_size(px(13.))
-                                    .line_height(px(17.9))
-                                    .text_color(palette.muted_foreground)
-                                    .child(category.description()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .px_6()
-                            .py_5()
-                            .child(
-                                div()
-                                    .mx_auto()
-                                    .w_full()
-                                    .max_w(px(896.))
-                                    .relative()
-                                    .top(entrance.offset_y)
-                                    .opacity(entrance.opacity)
-                                    .child(tab),
+                                    .id("settings-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .px_6()
+                                    .py_5()
+                                    .child(
+                                        div()
+                                            .mx_auto()
+                                            .w_full()
+                                            .max_w(px(896.))
+                                            .relative()
+                                            .top(entrance.offset_y)
+                                            .opacity(entrance.opacity)
+                                            .child(tab),
+                                    ),
                             ),
                     ),
             )
             .children(select)
+            .child(self.toasts.clone())
     }
 }
 

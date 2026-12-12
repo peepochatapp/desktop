@@ -27,7 +27,7 @@ use peepochat_twitch::commands::completion::{
 };
 
 use super::notice_banner::{BANNER_OFFSET, BannerProps, BannerTick, BannerTimer, render_banner};
-use super::row::lucide;
+use super::row::{UserTarget, lucide};
 use super::sent_history::SentHistory;
 use crate::images::remote_image;
 use crate::session::{AuthState, NoticeLevel, PendingSend, Room, RoomEvent, SendOutcome, Session};
@@ -66,6 +66,7 @@ struct ChatterState {
 
 pub enum ComposerEvent {
     OpenEmotePicker,
+    OpenUserCard(UserTarget),
     ReplyChanged,
 }
 
@@ -736,6 +737,14 @@ impl Composer {
                             }))
                         });
                         this.clear_after_send(composed, window, cx);
+                    }
+                    SendOutcome::OpenUserCard(target) => {
+                        this.clear_after_send(composed, window, cx);
+                        cx.emit(ComposerEvent::OpenUserCard(UserTarget {
+                            user_id: target.user_id,
+                            login: target.user_name,
+                            display_name: target.display_name,
+                        }));
                     }
                     SendOutcome::Done => this.clear_after_send(composed, window, cx),
                     SendOutcome::Hint { message } => this.show_notice(None, message, cx),

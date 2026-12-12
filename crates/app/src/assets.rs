@@ -10,6 +10,7 @@ macro_rules! embedded {
 }
 
 const EMBEDDED: &[(&str, &[u8])] = embedded![
+    "icons/pin-filled.svg",
     "brand/7tv.svg",
     "brand/bttv.svg",
     "brand/ffz.svg",
@@ -43,6 +44,7 @@ gpui_kit::assets::icon_assets!(
         Eye,
         FaceSlightlySmiling,
         FileBraces,
+        Flag,
         Gamepad2,
         Gift,
         GripVertical,
@@ -60,11 +62,13 @@ gpui_kit::assets::icon_assets!(
         MessagesSquare,
         Monitor,
         Paintbrush,
+        PinOff,
         Radio,
         RefreshCcw,
         Reply,
         RotateCcwClock,
         Save,
+        ScrollText,
         SendHorizontal,
         Shield,
         ShieldAlert,
@@ -102,14 +106,18 @@ impl AppAssets {
 }
 
 pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
-    let bytes = AppAssets::get("brand/appicon.png")?;
-    match image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
-        Ok(icon) => Some(Arc::new(icon.into_rgba8())),
-        Err(error) => {
-            tracing::warn!(%error, "failed to decode window icon");
-            None
+    static ICON: std::sync::OnceLock<Option<Arc<image::RgbaImage>>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let bytes = AppAssets::get("brand/appicon.png")?;
+        match image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+            Ok(icon) => Some(Arc::new(icon.into_rgba8())),
+            Err(error) => {
+                tracing::warn!(%error, "failed to decode window icon");
+                None
+            }
         }
-    }
+    })
+    .clone()
 }
 
 impl AssetSource for AppAssets {

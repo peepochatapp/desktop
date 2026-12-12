@@ -7,7 +7,7 @@ use peepochat_config::nicknames::{NICKNAME_MAX_LENGTH, is_valid_nickname, is_val
 use peepochat_config::{AppConfig, NicknameEntry};
 
 use super::widgets::{group, section, tab};
-use super::{NicknameEdit, SettingsDialog};
+use super::{NicknameEdit, Settings};
 use crate::chat::row::lucide;
 use crate::session::NoticeLevel;
 use crate::theme::ActivePalette;
@@ -68,7 +68,7 @@ fn filter_entries(entries: &[NicknameEntry], query: &str) -> Vec<NicknameEntry> 
     rows
 }
 
-impl SettingsDialog {
+impl Settings {
     fn set_nickname(&self, login: &str, nickname: &str, cx: &mut Context<Self>) -> bool {
         if !nickname.is_empty()
             && let Err(message) =

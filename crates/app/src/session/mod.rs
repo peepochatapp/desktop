@@ -1,5 +1,6 @@
 mod auth;
 mod blocked;
+mod cards;
 mod credentials;
 mod eventsub;
 mod notices;
@@ -23,7 +24,10 @@ use peepochat_emotes::picker::{EmotePickerPlatform, PickerBuildInput, build_pick
 use peepochat_emotes::providers::{
     GlobalEmotes, RoomEmotes, ThirdPartyEmoteFetchOptions, ThirdPartyEmoteService,
 };
-use peepochat_irc::client::{Credentials, IrcClient, IrcClientOptions, IrcHandle, SendError};
+use peepochat_irc::client::{
+    Credentials, IrcClient, IrcClientOptions, IrcHandle, IrcTransportFactory, SendError,
+    WebSocketTransport,
+};
 use peepochat_irc::recent::{
     RECENT_MESSAGES_ERROR_TEXT, RECENT_MESSAGES_UNAVAILABLE_TEXT, RecentMessagesError,
     create_recent_messages_status_message, fetch_recent_messages,
@@ -57,6 +61,7 @@ use peepochat_twitch::rcw::{
 };
 
 pub use auth::{AuthState, fetch_login_user};
+pub(crate) use cards::FollowKey;
 pub use credentials::{CredentialStore, StoredCredentials};
 pub use notices::{ComposerNotice, ComposerNoticeKind, PendingSend, SendBlock};
 pub use room::{Room, RoomEvent, RoomStatus};
@@ -86,9 +91,17 @@ pub struct FollowedChannels {
     pub avatars: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModerationAction {
+    Ban,
+    Timeout(u64),
+    Pardon,
+}
+
 pub enum SendOutcome {
     Sent { sent_text: String, is_action: bool },
     Done,
+    OpenUserCard(peepochat_twitch::user_card::UserCardTarget),
     Hint { message: String },
     Feedback { level: NoticeLevel, message: String },
 }
@@ -160,6 +173,7 @@ pub struct Session {
     _poll_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
     user_cache: HashMap<String, Arc<TwitchUser>>,
+    card_cache: Option<cards::CardCache>,
     visible_rooms: HashSet<String>,
     last_sent_at: HashMap<String, chrono::DateTime<Utc>>,
     send_block_tasks: HashMap<String, Task<()>>,
@@ -182,7 +196,8 @@ impl Session {
         let credentials = Arc::new(CredentialStore::new(dir));
         let config = store.load();
         let writer = Arc::new(ConfigWriter::new(store));
-        let session = cx.new(|cx| Session::new(writer, credentials, config, cx));
+        let session =
+            cx.new(|cx| Session::new(writer, credentials, config, WebSocketTransport, cx));
         session.update(cx, |session, cx| session.start(cx));
         cx.on_app_quit({
             let session = session.downgrade();
@@ -205,14 +220,19 @@ impl Session {
         writer: Arc<ConfigWriter>,
         credentials: Arc<CredentialStore>,
         config: AppConfig,
+        transport: impl IrcTransportFactory,
         cx: &mut Context<Self>,
     ) -> Self {
         let (read, events) = {
             let _guard = runtime::handle().enter();
-            IrcClient::spawn(IrcClientOptions {
-                role: ConnectionRole::Read,
-                credentials: None,
-            })
+            IrcClient::spawn_with_transport(
+                IrcClientOptions {
+                    role: ConnectionRole::Read,
+                    credentials: None,
+                },
+                Default::default(),
+                transport,
+            )
         };
         let read_task = cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             while let Ok(first) = events.recv().await {
@@ -261,6 +281,7 @@ impl Session {
             _poll_task: None,
             refresh_task: None,
             user_cache: HashMap::new(),
+            card_cache: None,
             visible_rooms: HashSet::new(),
             last_sent_at: HashMap::new(),
             send_block_tasks: HashMap::new(),
@@ -272,7 +293,61 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn offline(
+        dir: std::path::PathBuf,
+        config: AppConfig,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        use peepochat_irc::client::{BoxFuture, ConnectResult, WsSink, WsStream};
+
+        struct Offline;
+        impl IrcTransportFactory for Offline {
+            type Sink = WsSink;
+            type Stream = WsStream;
+
+            fn connect(&self, _: String) -> BoxFuture<'_, ConnectResult<WsSink, WsStream>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        cx.new(|cx| {
+            let writer = Arc::new(ConfigWriter::new(ConfigStore::new(dir.clone())));
+            let credentials = Arc::new(CredentialStore::new(dir));
+            let mut session = Self::new(writer, credentials, config, Offline, cx);
+            for channel in &session.config.twitch.channels {
+                let login = channel.login.clone();
+                session
+                    .rooms
+                    .insert(login.clone(), cx.new(|_| Room::new(login, 100)));
+            }
+            session
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_broadcaster(&mut self, login: &str, cx: &mut Context<Self>) {
+        let room = self.room(login).expect("fixture room");
+        let id = room.update(cx, |room, cx| {
+            cx.notify();
+            room.room_id.get_or_insert_with(|| "1".into()).clone()
+        });
+        self.config.twitch.account = Some(TwitchAccount {
+            id,
+            login: login.into(),
+            display_name: login.into(),
+            profile_image_url: String::new(),
+            banner_image_url: String::new(),
+            client_id: String::new(),
+            access_token: String::new(),
+            access_token_expires_at: None,
+            scopes: vec![peepochat_twitch::commands::scopes::SCOPE_BANNED_USERS.into()],
+        });
+        cx.notify();
+    }
+
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.card_cache = Some(cards::CardCache::default());
         self.sync_rooms(cx);
         self.load_global_emotes(cx);
         self.load_member_badges(cx);
@@ -368,6 +443,9 @@ impl Session {
             self.logout(cx);
         }
         self.user_cache.clear();
+        if let Some(cache) = self.card_cache.as_mut() {
+            *cache = cards::CardCache::default();
+        }
         self.broadcaster_profiles.clear();
         self.resolved_profile_ids.clear();
         self.inflight_profile_ids.clear();
@@ -1682,7 +1760,7 @@ impl Session {
                         session.send_privmsg(&login, &text, None, true, cx)
                     })
                     .unwrap_or(SendOutcome::Done),
-                ChatCommandResult::OpenUserCard { .. } => SendOutcome::Done,
+                ChatCommandResult::OpenUserCard { target } => SendOutcome::OpenUserCard(target),
                 ChatCommandResult::BlockedUserChanged {
                     user_id,
                     login,
@@ -1731,34 +1809,53 @@ impl Session {
         .detach();
     }
 
-    pub fn ban_user(
+    pub fn moderate_user(
         &mut self,
         login: &str,
         user_id: &str,
         display_name: &str,
-        duration_seconds: Option<u64>,
+        action: ModerationAction,
         cx: &mut Context<Self>,
-    ) {
-        let (Some(helix), Some(account)) = (self.helix.clone(), self.account().cloned()) else {
-            return;
+    ) -> Task<()> {
+        let (Some(helix), Some(account)) = (self.helix.clone(), self.account_context()) else {
+            self.emit_notice(
+                NoticeLevel::Error,
+                "Sign in with Twitch to moderate users.",
+                cx,
+            );
+            return Task::ready(());
         };
         let Some(room_id) = self
             .rooms
             .get(login)
             .and_then(|room| room.read(cx).room_id.clone())
         else {
-            return;
+            self.emit_notice(NoticeLevel::Error, "Channel is still connecting.", cx);
+            return Task::ready(());
         };
         let user_id = user_id.to_owned();
-        let success = match duration_seconds {
-            Some(_) => format!("Timed out {display_name}."),
-            None => format!("Banned {display_name}."),
+        let success = match action {
+            ModerationAction::Timeout(_) => format!("Timed out {display_name}."),
+            ModerationAction::Ban => format!("Banned {display_name}."),
+            ModerationAction::Pardon => format!("Pardoned {display_name}."),
         };
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let result = runtime::spawn(async move {
-                helix
-                    .ban_user(&room_id, &account.id, &user_id, duration_seconds, None)
-                    .await
+                match action {
+                    ModerationAction::Pardon => {
+                        helix.unban_user(&room_id, &account.id, &user_id).await
+                    }
+                    ModerationAction::Ban => {
+                        helix
+                            .ban_user(&room_id, &account.id, &user_id, None, None)
+                            .await
+                    }
+                    ModerationAction::Timeout(seconds) => {
+                        helix
+                            .ban_user(&room_id, &account.id, &user_id, Some(seconds), None)
+                            .await
+                    }
+                }
             })
             .await;
             let _ = this.update(cx, |session, cx| match result {
@@ -1767,7 +1864,6 @@ impl Session {
                 Err(_) => session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx),
             });
         })
-        .detach();
     }
 
     pub fn update_chat_settings(

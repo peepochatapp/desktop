@@ -16,7 +16,7 @@ use super::widgets::{
     SWITCH_LINE_BOX, SwitchRow, group, row_text, section, select_row, select_trigger, slider_row,
     tab,
 };
-use super::{OpenSelect, SelectKind, SettingsDialog, patch_config, toggle};
+use super::{OpenSelect, SelectKind, Settings, patch_config, toggle};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::Button;
@@ -157,7 +157,7 @@ fn is_visible(requirement: Requirement, can_delete: bool, can_moderate: bool) ->
     }
 }
 
-impl SettingsDialog {
+impl Settings {
     fn open_select(&mut self, kind: SelectKind, event: &ClickEvent, cx: &mut Context<Self>) {
         self.select = match &self.select {
             Some(open) if open.kind == kind => None,

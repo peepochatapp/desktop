@@ -13,8 +13,8 @@ mod shell;
 mod theme;
 mod ui;
 mod ui_state;
+mod windows;
 
-use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use crate::assets::AppAssets;
@@ -61,14 +61,7 @@ fn main() -> anyhow::Result<()> {
             _ => WindowBounds::centered(None, size(px(1280.), px(800.)), cx),
         };
         let sidebar_visible = ui_state.sidebar_visible;
-        let options = WindowOptions {
-            icon: assets::window_icon(),
-            window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(480.), px(360.))),
-            app_id: Some("lol.rcw.peepochat".into()),
-            window_decorations: Some(WindowDecorations::Client),
-            ..TitleBar::window_options()
-        };
+        let options = windows::options(window_bounds, size(px(480.), px(360.)));
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| Workspace::new(session, sidebar_visible, window, cx))
         })

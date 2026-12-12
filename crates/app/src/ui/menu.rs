@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
     RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas,
@@ -191,6 +192,7 @@ fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App)
     let dismiss = dismiss.clone();
     div()
         .id(id)
+        .test_support()
         .flex()
         .items_center()
         .gap_1p5()

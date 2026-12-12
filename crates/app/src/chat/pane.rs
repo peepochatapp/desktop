@@ -11,7 +11,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, list,
-    point, prelude::FluentBuilder, px,
+    point, prelude::FluentBuilder, px, size,
 };
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
@@ -27,16 +27,15 @@ use super::row::{
     build_system_details, lucide,
 };
 use super::selection::{ChatSelection, Granularity};
-use super::user_card::{UserCard, UserCardEvent};
+use super::user_card::UserCard;
 use crate::images::{ImageStore, remote_image};
-use crate::session::{Room, RoomStatus, Session, SessionEvent};
+use crate::session::{ModerationAction, NoticeLevel, Room, RoomStatus, Session, SessionEvent};
 use crate::theme::{ActivePalette, resolve_font_family};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
-use crate::ui::menu::{
-    Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at, popup_at,
-};
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popup_at};
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::windows;
 
 pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
     ("30s", 30),
@@ -171,7 +170,6 @@ pub struct ChatPane {
     stream_info_expanded: bool,
     removable: bool,
     menu: Option<PaneMenu>,
-    user_card: Option<(Entity<UserCard>, Point<Pixels>)>,
     emote_picker: Option<Entity<EmotePicker>>,
     reply_tray: Option<ReplyTray>,
     following: bool,
@@ -221,6 +219,9 @@ impl ChatPane {
                     ComposerEvent::OpenEmotePicker => {
                         pane.toggle_emote_picker(window, cx);
                     }
+                    ComposerEvent::OpenUserCard(target) => {
+                        pane.open_user_card(target.clone(), None, window, cx);
+                    }
                     ComposerEvent::ReplyChanged => cx.notify(),
                 },
             ),
@@ -259,7 +260,6 @@ impl ChatPane {
             stream_info_expanded: false,
             removable,
             menu: None,
-            user_card: None,
             emote_picker: None,
             reply_tray: None,
             following: true,
@@ -345,7 +345,7 @@ impl ChatPane {
             let weak = weak.clone();
             move |target: UserTarget, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |pane, cx| {
-                    pane.open_user_card(target, position, window, cx)
+                    pane.open_user_card(target, Some(position), window, cx)
                 });
             }
         };
@@ -376,7 +376,10 @@ impl ChatPane {
                     return;
                 };
                 let _ = session.update(cx, |session, cx| {
-                    session.ban_user(&login, &user_id, &message.display_name, duration, cx);
+                    let action = duration.map_or(ModerationAction::Ban, ModerationAction::Timeout);
+                    session
+                        .moderate_user(&login, &user_id, &message.display_name, action, cx)
+                        .detach();
                 });
             }
         };
@@ -451,7 +454,6 @@ impl ChatPane {
     ) -> RowEnv {
         let session = session.read(cx);
         let room = room.read(cx);
-        let account = session.account_context();
         let nicknames: HashMap<String, String> = config
             .nicknames
             .entries
@@ -472,12 +474,7 @@ impl ChatPane {
             show_twitch_badges: config.chat.badges.twitch_enabled,
             show_member_badges: config.chat.badges.owo_member_enabled,
             quick_actions: config.chat.message_quick_actions.clone(),
-            moderation: ModerationContext {
-                account,
-                broadcaster_id: room.room_id.clone(),
-                channel_login: room.login.clone(),
-                self_state: room.self_state.clone(),
-            },
+            moderation: ModerationContext::new(session, room),
             nicknames: Arc::new(nicknames),
             chatter_colors: room.chatter_colors.clone(),
             scale_factor: window.scale_factor(),
@@ -698,43 +695,36 @@ impl ChatPane {
     fn open_user_card(
         &mut self,
         target: UserTarget,
-        position: Point<Pixels>,
+        position: Option<Point<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
-        let card = cx.new(|cx| {
-            UserCard::new(
-                target,
-                self.login.clone(),
-                self.session.clone(),
-                self.room.clone(),
-                self.env.clone(),
-                window,
-                cx,
-            )
-        });
-        cx.subscribe_in(
-            &card,
-            window,
-            |pane, _, event: &UserCardEvent, window, cx| match event {
-                UserCardEvent::Dismiss => {
-                    pane.user_card = None;
-                    cx.notify();
-                }
-                UserCardEvent::Mention(name) => {
-                    pane.user_card = None;
-                    let mention = format!("@{name}");
-                    pane.composer.update(cx, |composer, cx| {
-                        composer.insert_emote(&mention, window, cx)
-                    });
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-        self.user_card = Some((card, position));
         cx.notify();
+        let options = windows::secondary_options(
+            window,
+            position,
+            size(px(400.), px(560.)),
+            size(px(352.), px(352.)),
+            cx,
+        );
+        let owner = cx.entity();
+        let session = self.session.clone();
+        let room = self.room.clone();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| UserCard::new(&owner, target, session, room, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opening.await {
+                tracing::error!(%error, "failed to open user card");
+                let _ = this.update(cx, |pane, cx| {
+                    pane.session.update(cx, |session, cx| {
+                        session.notice(NoticeLevel::Error, "Could not open user card.", cx)
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_reply_tray(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1280,13 +1270,15 @@ impl ChatPane {
                             return;
                         };
                         let _ = session.update(cx, |session, cx| {
-                            session.ban_user(
-                                &login,
-                                &user_id,
-                                &message.display_name,
-                                Some(seconds),
-                                cx,
-                            );
+                            session
+                                .moderate_user(
+                                    &login,
+                                    &user_id,
+                                    &message.display_name,
+                                    ModerationAction::Timeout(seconds),
+                                    cx,
+                                )
+                                .detach();
                         });
                     }));
                 }
@@ -1380,10 +1372,6 @@ impl Render for ChatPane {
             self.render_empty(cx)
         };
 
-        let user_card = self.user_card.as_ref().map(|(card, position)| {
-            popover_at(*position, Anchor::TopLeft, card.clone().into_any_element())
-        });
-
         div()
             .id(SharedString::from(format!("pane-{}", self.login)))
             .track_focus(&self.focus_handle)
@@ -1461,7 +1449,6 @@ impl Render for ChatPane {
                     .child(picker)
             }))
             .children(self.render_menu(cx))
-            .children(user_card)
     }
 }
 

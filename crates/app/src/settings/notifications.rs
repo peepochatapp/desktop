@@ -7,7 +7,7 @@ use gpui_kit::{
 use peepochat_config::{HIGHLIGHT_PING_PATTERN_MAX_LENGTH, HighlightPingRule, truncate_utf16};
 
 use super::widgets::{SwitchRow, group, row_text, section, tab};
-use super::{PingInput, SettingsDialog, patch_config, toggle};
+use super::{PingInput, Settings, patch_config, toggle};
 use crate::session::NoticeLevel;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, icon_button};
@@ -21,7 +21,7 @@ fn clamp_pattern(pattern: &str) -> String {
     truncate_utf16(pattern, HIGHLIGHT_PING_PATTERN_MAX_LENGTH).to_owned()
 }
 
-impl SettingsDialog {
+impl Settings {
     pub(super) fn add_ping_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pattern = clamp_pattern(self.new_ping.read(cx).value().trim());
         if pattern.is_empty() {

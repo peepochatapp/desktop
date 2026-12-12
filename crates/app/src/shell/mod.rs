@@ -11,30 +11,26 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    WindowBounds, deferred, div, prelude::FluentBuilder, px,
+    Pixels, Point, Render, Styled, Subscription, Task, Window, WindowBounds, deferred, div,
+    prelude::FluentBuilder, px,
 };
 use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
 
 use crate::chat::pane::{ChatPane, PaneEvent};
-use crate::chat::row::lucide;
 use crate::dialogs::add_channel::{AddChannelDialog, AddChannelEvent};
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
-use crate::settings::{SettingsDialog, SettingsEvent};
+use crate::settings::Settings;
 use crate::theme::{ActivePalette, UI_FONT_FAMILY, apply_theme};
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::TailwindText;
+use crate::ui::toast::ToastLayer;
 use crate::ui::{layers, motion};
 use crate::ui_state::{UiPrefs, WindowGeometry};
+use crate::windows;
 
-const TOAST_DURATION: Duration = Duration::from_secs(4);
-const MAX_TOASTS: usize = 4;
-const TOAST_ENTER: Duration = Duration::from_millis(400);
-const TOAST_EXIT: Duration = Duration::from_millis(200);
-const TOAST_SLIDE: f32 = 48.;
 const BOUNDS_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 pub enum WorkspaceMenu {
@@ -54,7 +50,11 @@ pub enum WorkspaceMenu {
 enum Dialog {
     AddChannel(Entity<AddChannelDialog>),
     Login(Entity<LoginDialog>),
-    Settings(Entity<SettingsDialog>),
+}
+
+enum SettingsWindow {
+    Opening,
+    Open(AnyWindowHandle),
 }
 
 #[derive(Default)]
@@ -82,19 +82,13 @@ pub struct PaneDrag {
     pub target: Option<(String, SplitLayoutEdge)>,
 }
 
-struct Toast {
-    id: u64,
-    level: NoticeLevel,
-    message: String,
-    leaving: bool,
-}
-
 pub struct Workspace {
     session: Entity<Session>,
     panes: HashMap<String, Entity<ChatPane>>,
     sidebar_visible: bool,
     menu: Option<WorkspaceMenu>,
     dialog: Option<Dialog>,
+    settings: Option<SettingsWindow>,
     closing_dialog: Option<Dialog>,
     focus: FocusHandle,
     focus_return: Option<FocusHandle>,
@@ -105,9 +99,7 @@ pub struct Workspace {
     sidebar_drag: Option<sidebar::SidebarDrag>,
     sidebar_generation: u64,
     geometry: Rc<RefCell<Geometry>>,
-    toasts: Vec<Toast>,
-    next_toast_id: u64,
-    toast_tasks: HashMap<u64, Task<()>>,
+    toasts: Entity<ToastLayer>,
     bounds_task: Option<Task<()>>,
     account_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     logo_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -154,6 +146,7 @@ impl Workspace {
             sidebar_visible,
             menu: None,
             dialog: None,
+            settings: None,
             closing_dialog: None,
             focus: cx.focus_handle(),
             focus_return: None,
@@ -164,9 +157,7 @@ impl Workspace {
             sidebar_drag: None,
             sidebar_generation: 0,
             geometry: Rc::default(),
-            toasts: Vec::new(),
-            next_toast_id: 0,
-            toast_tasks: HashMap::new(),
+            toasts: cx.new(|_| ToastLayer::default()),
             bounds_task: None,
             account_bounds: Rc::default(),
             logo_bounds: Rc::default(),
@@ -251,10 +242,9 @@ impl Workspace {
         let session = self.session.clone();
         let login_owned = login.to_owned();
         let pane = cx.new(|cx| ChatPane::new(login_owned, session, room, removable, window, cx));
-        cx.subscribe_in(
+        cx.subscribe(
             &pane,
-            window,
-            |workspace, pane, event: &PaneEvent, _, cx| match event {
+            |workspace, pane, event: &PaneEvent, cx| match event {
                 PaneEvent::RemoveFromSplit(login) => {
                     let login = login.clone();
                     workspace.update_config(cx, |config| ops::remove_split_channel(config, &login));
@@ -339,48 +329,9 @@ impl Workspace {
         }
     }
 
-    fn push_toast(&mut self, level: NoticeLevel, message: String, cx: &mut Context<Self>) {
-        let id = self.next_toast_id;
-        self.next_toast_id += 1;
-        self.toasts.push(Toast {
-            id,
-            level,
-            message,
-            leaving: false,
-        });
-        while self.toasts.len() > MAX_TOASTS {
-            let removed = self.toasts.remove(0);
-            self.toast_tasks.remove(&removed.id);
-        }
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST_DURATION).await;
-            let _ = this.update(cx, |workspace, cx| workspace.dismiss_toast(id, cx));
-        });
-        self.toast_tasks.insert(id, task);
-        cx.notify();
-    }
-
-    fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(toast) = self
-            .toasts
-            .iter_mut()
-            .find(|toast| toast.id == id && !toast.leaving)
-        else {
-            return;
-        };
-        toast.leaving = true;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST_EXIT).await;
-            let _ = this.update(cx, |workspace, cx| workspace.remove_toast(id, cx));
-        });
-        self.toast_tasks.insert(id, task);
-        cx.notify();
-    }
-
-    fn remove_toast(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.toasts.retain(|toast| toast.id != id);
-        self.toast_tasks.remove(&id);
-        cx.notify();
+    fn push_toast(&self, level: NoticeLevel, message: String, cx: &mut Context<Self>) {
+        self.toasts
+            .update(cx, |layer, cx| layer.push(level, message, cx));
     }
 
     pub fn open_add_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,31 +365,54 @@ impl Workspace {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        let session = self.session.clone();
-        let dialog = cx.new(|cx| SettingsDialog::new(session, window, cx));
-        cx.subscribe_in(
-            &dialog,
+        self.close_menu(cx);
+        match self.settings {
+            Some(SettingsWindow::Opening) => return,
+            Some(SettingsWindow::Open(handle))
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok() =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let options = windows::secondary_options(
             window,
-            |workspace, _, event: &SettingsEvent, _, cx| match event {
-                SettingsEvent::Dismiss => workspace.close_dialog(cx),
-            },
-        )
+            None,
+            gpui_kit::size(px(1024.), px(760.)),
+            gpui_kit::size(px(760.), px(480.)),
+            cx,
+        );
+        let owner = cx.entity();
+        let session = self.session.clone();
+        self.settings = Some(SettingsWindow::Opening);
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| Settings::new(&owner, session, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.settings = match result {
+                    Ok((handle, _)) => Some(SettingsWindow::Open(handle)),
+                    Err(error) => {
+                        tracing::error!(%error, "failed to open settings");
+                        workspace.push_toast(
+                            NoticeLevel::Error,
+                            "Could not open Settings.".into(),
+                            cx,
+                        );
+                        None
+                    }
+                }
+            });
+        })
         .detach();
-        self.show_dialog(Dialog::Settings(dialog), window, cx);
     }
 
     #[cfg(test)]
     pub fn pane_for(&self, login: &str) -> Option<Entity<ChatPane>> {
         self.panes.get(login).cloned()
-    }
-
-    #[cfg(test)]
-    pub fn settings_dialog(&self) -> Option<Entity<SettingsDialog>> {
-        match &self.dialog {
-            Some(Dialog::Settings(dialog)) => Some(dialog.clone()),
-            _ => None,
-        }
     }
 
     fn show_dialog(&mut self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) {
@@ -500,68 +474,6 @@ impl Workspace {
         }
     }
 
-    fn render_toasts(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.toasts.is_empty() {
-            return None;
-        }
-        let palette = *cx.palette();
-        let mut stack = div()
-            .absolute()
-            .right(px(24.))
-            .bottom(px(24.))
-            .w(px(356.))
-            .flex()
-            .flex_col()
-            .gap_2();
-        for toast in &self.toasts {
-            let (icon, color) = match toast.level {
-                NoticeLevel::Success => ("circle-check", palette.foreground),
-                NoticeLevel::Error => ("circle-alert", palette.destructive),
-            };
-            let id = toast.id;
-            let leaving = toast.leaving;
-            let sample = motion::presence(
-                gpui_kit::SharedString::from(format!("toast-{id}")),
-                !leaving,
-                motion::animate(if leaving { TOAST_EXIT } else { TOAST_ENTER }),
-                window,
-                cx,
-            );
-            let entrance = motion::Entrance::new(
-                motion::presence_progress(sample),
-                Some(motion::SlideFrom::Bottom),
-                px(TOAST_SLIDE),
-            );
-            stack = stack.child(
-                div()
-                    .id(("toast", id as usize))
-                    .relative()
-                    .top(entrance.offset_y)
-                    .opacity(entrance.opacity)
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_4()
-                    .tw_rounded_lg()
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.popover)
-                    .shadow_lg()
-                    .tw_text_sm()
-                    .text_color(palette.popover_foreground)
-                    .when(!leaving, |this| {
-                        this.cursor_pointer().on_click(
-                            cx.listener(move |workspace, _, _, cx| workspace.dismiss_toast(id, cx)),
-                        )
-                    })
-                    .child(lucide(icon).size(px(16.)).flex_shrink_0().text_color(color))
-                    .child(div().flex_1().min_w_0().child(toast.message.clone())),
-            );
-        }
-        Some(stack.into_any_element())
-    }
-
     fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sample = motion::presence(
             "workspace-dialog",
@@ -580,7 +492,6 @@ impl Workspace {
         let content: AnyElement = match dialog {
             Dialog::AddChannel(dialog) => dialog.clone().into_any_element(),
             Dialog::Login(dialog) => dialog.clone().into_any_element(),
-            Dialog::Settings(dialog) => dialog.clone().into_any_element(),
         };
         Some(
             div()
@@ -666,7 +577,6 @@ impl Render for Workspace {
         let title_bar = self.render_title_bar(window, cx);
         let menu = self.render_menu(cx);
         let dialog = self.render_dialog(window, cx);
-        let toasts = self.render_toasts(window, cx);
         let chip = self.render_drag_chip(cx);
         let cursor = if let Some(resize) = &self.resize {
             Some(if resize.row {
@@ -718,7 +628,7 @@ impl Render for Workspace {
             )
             .children(dialog.map(|dialog| deferred(dialog).with_priority(layers::DIALOG)))
             .children(menu)
-            .children(toasts.map(|toasts| deferred(toasts).with_priority(layers::TOAST)))
+            .child(self.toasts.clone())
             .children(chip.map(|chip| deferred(chip).with_priority(layers::DRAG)))
             .child(self.tooltips.clone())
     }

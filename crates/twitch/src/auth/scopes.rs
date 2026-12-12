@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+pub const SCOPE_READ_FOLLOWERS: &str = "moderator:read:followers";
+
 pub const TWITCH_OAUTH_SCOPES: &[&str] = &[
     "user:read:emotes",
     "user:read:chat",
@@ -8,6 +10,7 @@ pub const TWITCH_OAUTH_SCOPES: &[&str] = &[
     "moderation:read",
     "moderator:manage:banned_users",
     "moderator:manage:automod",
+    SCOPE_READ_FOLLOWERS,
     "moderator:read:blocked_terms",
     "moderator:read:unban_requests",
     "moderator:read:moderators",
@@ -100,6 +103,11 @@ pub const TWITCH_OAUTH_SCOPE_GROUPS: &[ScopeGroup] = &[
                 scope: "moderator:manage:automod",
                 label: "Automod queue",
                 description: "Review and manage held Automod messages as a moderator.",
+            },
+            ScopeInfo {
+                scope: SCOPE_READ_FOLLOWERS,
+                label: "View followers",
+                description: "Show follow dates on user cards in channels you moderate.",
             },
             ScopeInfo {
                 scope: "moderator:read:blocked_terms",

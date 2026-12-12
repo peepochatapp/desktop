@@ -6,7 +6,7 @@ use gpui_kit::{
 use peepochat_config::{CHAT_EMOTE_SCALE_DEFAULT, MessageTimestampFormat};
 
 use super::widgets::{SwitchRow, field_row, group, section, segmented, slider_row, tab};
-use super::{SettingsDialog, toggle};
+use super::{Settings, toggle};
 use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, ColorScheme, ThemeMode, apply_theme};
 use crate::ui::button::surface;
@@ -31,7 +31,7 @@ fn format_emote_scale(value: u32) -> String {
     )
 }
 
-impl SettingsDialog {
+impl Settings {
     pub(super) fn render_appearance(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let config = self.config(cx).clone();

@@ -14,7 +14,7 @@ use peepochat_config::{
 use serde_json::{Value, json};
 
 use super::widgets::{icon_tile, row_text, section, tab};
-use super::{PendingImport, SettingsDialog, SettingsEvent};
+use super::{PendingImport, Settings};
 use crate::chat::row::lucide;
 use crate::runtime;
 use crate::session::NoticeLevel;
@@ -233,7 +233,7 @@ fn preview_summary(preview: &BackupPreview, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-impl SettingsDialog {
+impl Settings {
     fn export_backup(&mut self, cx: &mut Context<Self>) {
         if self.data_busy {
             return;
@@ -395,7 +395,7 @@ impl SettingsDialog {
         );
         self.data_busy = false;
         self.confirming_delete = false;
-        cx.emit(SettingsEvent::Dismiss);
+        window.remove_window();
     }
 
     fn render_export_card(&self, cx: &mut Context<Self>) -> AnyElement {

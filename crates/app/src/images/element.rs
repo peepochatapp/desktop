@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
-    Pixels, Refineable, SharedString, Style, StyleRefinement, Styled, Window, point, size,
+    ObjectFit, Pixels, Refineable, SharedString, Style, StyleRefinement, Styled, Window,
 };
 
 use super::store::{ImageStatus, ImageStore};
@@ -11,6 +11,7 @@ pub struct RemoteImage {
     url: SharedString,
     style: StyleRefinement,
     corner_radius: Pixels,
+    fit: ObjectFit,
 }
 
 pub fn remote_image(url: impl Into<SharedString>) -> RemoteImage {
@@ -18,10 +19,16 @@ pub fn remote_image(url: impl Into<SharedString>) -> RemoteImage {
         url: url.into(),
         style: StyleRefinement::default(),
         corner_radius: Pixels::ZERO,
+        fit: ObjectFit::Contain,
     }
 }
 
 impl RemoteImage {
+    pub fn object_fit(mut self, fit: ObjectFit) -> Self {
+        self.fit = fit;
+        self
+    }
+
     pub fn corner_radius(mut self, radius: Pixels) -> Self {
         self.corner_radius = radius;
         self
@@ -89,7 +96,7 @@ impl Element for RemoteImage {
                 ImageStatus::Ready(loaded) => loaded,
                 ImageStatus::Loading | ImageStatus::Failed => return,
             };
-            let fitted = contain(bounds, loaded.width as f32, loaded.height as f32);
+            let fitted = self.fit.get_bounds(bounds, loaded.image.size(0));
             let frame = match &loaded.timeline {
                 Some(timeline) => {
                     let elapsed = Instant::now().duration_since(ImageStore::epoch(cx));
@@ -99,9 +106,14 @@ impl Element for RemoteImage {
                 }
                 None => 0,
             };
-            if let Err(error) =
-                window.paint_image(fitted, fitted, corners, loaded.image.clone(), frame, false)
-            {
+            if let Err(error) = window.paint_image(
+                bounds.intersect(&fitted),
+                fitted,
+                corners,
+                loaded.image.clone(),
+                frame,
+                false,
+            ) {
                 tracing::debug!(%error, url = %url, "failed to paint image");
             }
         });
@@ -114,17 +126,4 @@ impl RemoteImage {
         style.refine(&self.style);
         style
     }
-}
-
-fn contain(bounds: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
-    if width <= 0.0 || height <= 0.0 {
-        return bounds;
-    }
-    let scale = (f32::from(bounds.size.width) / width).min(f32::from(bounds.size.height) / height);
-    let fitted = size(Pixels::from(width * scale), Pixels::from(height * scale));
-    let origin = point(
-        bounds.origin.x + (bounds.size.width - fitted.width) / 2.0,
-        bounds.origin.y + (bounds.size.height - fitted.height) / 2.0,
-    );
-    Bounds::new(origin, fitted)
 }

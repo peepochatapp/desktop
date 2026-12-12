@@ -11,7 +11,11 @@ use peepochat_irc::recent::parse_recent_chat_messages;
 use peepochat_model::ChatEvent;
 
 use crate::assets::AppAssets;
+use crate::chat::composer::ComposerEvent;
+use crate::chat::row::UserTarget;
+use crate::chat::user_card::UserCard;
 use crate::session::Session;
+use crate::settings::Settings;
 use crate::shell::Workspace;
 use crate::theme::{ColorScheme, ThemeMode, apply_theme};
 use crate::ui_state::{UiPrefs, UiStateStore};
@@ -443,25 +447,83 @@ fn render_screenshots() {
         }
     });
 
+    cx.update(|cx| {
+        let pane = workspace.read(cx).pane_for("lirik").expect("chat pane");
+        let composer = pane.read(cx).composer().clone();
+        composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::OpenUserCard(UserTarget {
+                user_id: Some("194814599".into()),
+                login: "rcwlol".into(),
+                display_name: "rcwlol".into(),
+            }));
+        });
+    });
+    cx.run_until_parked();
+    let card = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("user card window");
+    capture(&mut cx, card, &output, "user-card-dark");
+    cx.update_window(card, |_, window, cx| {
+        let view = gpui_kit::base::Root::read(window, cx)
+            .view()
+            .clone()
+            .downcast::<UserCard>()
+            .expect("user card view");
+        session.update(cx, |session, cx| session.mock_broadcaster("lirik", cx));
+        view.update(cx, UserCard::toggle_pin);
+    })
+    .expect("pin user card");
+    hover(&mut cx, card, point(px(68.), px(205.)));
+    capture(&mut cx, card, &output, "user-card-pinned-dark");
+    hover(&mut cx, card, point(px(35.), px(501.)));
+    capture(&mut cx, card, &output, "user-card-timeout-hover-dark");
+    hover(&mut cx, card, point(px(214.), px(538.)));
+    capture(&mut cx, card, &output, "user-card-pardon-hover-dark");
+    unhover(&mut cx, card);
+    cx.update_window(card, |_, window, cx| {
+        let view = gpui_kit::base::Root::read(window, cx)
+            .view()
+            .clone()
+            .downcast::<UserCard>()
+            .expect("user card view");
+        view.update(cx, UserCard::toggle_menu);
+    })
+    .expect("toggle user menu");
+    capture(&mut cx, card, &output, "user-card-actions-dark");
+    cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            session.replace_config(fixture_config(), cx)
+        })
+    });
+    cx.update_window(card, |_, window, _| window.remove_window())
+        .expect("close user card");
+
     let _ = cx.update_window(window, |_, window, cx| {
         workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
     });
+    cx.run_until_parked();
+    let settings = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("settings window");
     for (index, name) in ["appearance", "chat", "users", "notifications", "data"]
         .iter()
         .enumerate()
     {
-        cx.update(|cx| {
-            workspace.update(cx, |workspace, cx| {
-                if let Some(dialog) = workspace.settings_dialog() {
-                    dialog.update(cx, |dialog, cx| dialog.select_tab(index, cx));
-                }
-            })
-        });
-        capture(&mut cx, window, &output, &format!("settings-{name}"));
+        cx.update_window(settings, |_, window, cx| {
+            let view = gpui_kit::base::Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Settings>()
+                .expect("settings view");
+            view.update(cx, |view, cx| view.select_tab(index, cx));
+        })
+        .expect("select settings tab");
+        capture(&mut cx, settings, &output, &format!("settings-{name}"));
     }
 
+    cx.update_window(settings, |_, window, _| window.remove_window())
+        .expect("close settings");
     let _ = cx.update_window(window, |_, window, cx| {
-        workspace.update(cx, |workspace, cx| workspace.close_dialog(cx));
         UiPrefs::update(cx, |state| state.theme_mode = ThemeMode::Light);
         apply_theme(
             ThemeMode::Light,

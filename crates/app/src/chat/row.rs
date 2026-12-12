@@ -36,6 +36,7 @@ use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextS
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
 use super::selection::ChatSelection;
 use crate::images::{ImageStore, remote_image};
+use crate::session::{Room, Session};
 use crate::theme::{Palette, parse_hex_color};
 use crate::ui::button::surface;
 use crate::ui::menu::{TriggerBounds, capture_bounds};
@@ -113,6 +114,15 @@ pub struct ModerationContext {
 }
 
 impl ModerationContext {
+    pub fn new(session: &Session, room: &Room) -> Self {
+        Self {
+            account: session.account_context(),
+            broadcaster_id: room.room_id.clone(),
+            channel_login: room.login.clone(),
+            self_state: room.self_state.clone(),
+        }
+    }
+
     pub fn can_delete(&self) -> bool {
         can_delete_message_in_channel(
             self.account.as_ref(),

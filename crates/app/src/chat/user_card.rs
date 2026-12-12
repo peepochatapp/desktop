@@ -1,77 +1,165 @@
-use std::rc::Rc;
-use std::sync::Arc;
+mod actions;
+mod info;
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, HighlightStyle, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled,
+    StyledText, Subscription, Task, Window, div, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder, px,
 };
+use peepochat_config::nicknames::find_nickname_by_login;
 use peepochat_model::{ChatMessage, TimelineEntry, TwitchUser};
 
-use super::pane::{TIMEOUT_PRESETS, channel_avatar, copy_text};
+use super::pane::{ChatPane, channel_avatar, copy_text};
 use super::presentation::format_timestamp;
-use super::row::{RowEnv, UserTarget, lucide};
-use crate::session::{Room, Session};
+use super::row::{UserTarget, lucide};
+use crate::images::remote_image;
+use crate::runtime;
+use crate::session::{FollowKey, ModerationAction, Room, Session};
 use crate::theme::{ActivePalette, mono_font};
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui::menu::{TriggerBounds, capture_bounds};
+use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
+use crate::windows::WindowFrame;
+use peepochat_twitch::ivr::IvrUserProfile;
+use peepochat_twitch::user_card::twitch_channel_url;
 
 const RECENT_LIMIT: usize = 30;
 
-pub enum UserCardEvent {
-    Dismiss,
-    Mention(String),
-}
-
 pub struct UserCard {
+    frame: WindowFrame,
+    focus: FocusHandle,
+    pinned: bool,
+    _subscriptions: Vec<Subscription>,
     target: UserTarget,
     channel: String,
     session: Entity<Session>,
     room: Entity<Room>,
-    env: Rc<RowEnv>,
     user: Option<Arc<TwitchUser>>,
-    loading: bool,
+    profile: Option<Arc<IvrUserProfile>>,
+    channel_info: info::ChannelInfo,
+    follow_lookup: Option<(FollowKey, Task<()>)>,
+    followed_at: Option<DateTime<Utc>>,
+    copied: Option<(&'static str, Task<()>)>,
+    pending_profiles: u8,
+    menu_open: bool,
+    menu_trigger: TriggerBounds,
+    moderation_pending: Option<ModerationAction>,
     block_pending: bool,
 }
 
-impl EventEmitter<UserCardEvent> for UserCard {}
-
 impl UserCard {
     pub fn new(
+        owner: &Entity<ChatPane>,
         target: UserTarget,
-        channel: String,
         session: Entity<Session>,
         room: Entity<Room>,
-        env: Rc<RowEnv>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let channel = room.read(cx).login.clone();
+        let title = target.display_name.clone();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let subscriptions = vec![
+            cx.observe_window_activation(window, |card, window, cx| {
+                if !window.is_window_active() {
+                    card.menu_open = false;
+                    if !card.pinned {
+                        window.remove_window();
+                    }
+                    cx.notify();
+                }
+            }),
+            cx.observe(&room, |card, _, cx| {
+                card.sync_following(cx);
+                cx.notify();
+            }),
+            cx.observe(&session, |card, _, cx| {
+                card.load_channel_info(cx);
+                card.sync_following(cx);
+                cx.notify();
+            }),
+        ];
         let lookup = session.update(cx, |session, cx| session.fetch_user(&target.login, cx));
         cx.spawn(async move |this, cx| {
             let user = lookup.await;
             let _ = this.update(cx, |card, cx| {
-                card.user = user;
-                card.loading = false;
+                card.pending_profiles -= 1;
+                card.user = user.filter(|user| card.matches_user(&user.login, &user.id));
+                card.sync_following(cx);
                 cx.notify();
             });
         })
         .detach();
-        Self {
+        let lookup = session.update(cx, |session, cx| session.card_profile(&target.login, cx));
+        cx.spawn(async move |this, cx| {
+            let profile = lookup.await;
+            let _ = this.update(cx, |card, cx| {
+                card.profile =
+                    profile.filter(|profile| card.matches_user(&profile.login, &profile.id));
+                card.pending_profiles -= 1;
+                cx.notify();
+            });
+        })
+        .detach();
+        let mut card = Self {
+            frame: WindowFrame::new(owner, title, window, cx),
+            focus,
+            pinned: false,
+            _subscriptions: subscriptions,
             target,
             channel,
             session,
             room,
-            env,
             user: None,
-            loading: true,
+            profile: None,
+            channel_info: info::ChannelInfo::Idle,
+            follow_lookup: None,
+            followed_at: None,
+            copied: None,
+            pending_profiles: 2,
+            menu_open: false,
+            menu_trigger: TriggerBounds::default(),
+            moderation_pending: None,
             block_pending: false,
-        }
+        };
+        card.load_channel_info(cx);
+        card.sync_following(cx);
+        card
     }
 
-    fn user_id(&self) -> Option<String> {
+    pub(crate) fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = !self.menu_open;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        self.pinned = !self.pinned;
+        cx.notify();
+    }
+
+    fn user_id(&self) -> Option<&str> {
         self.target
             .user_id
-            .clone()
-            .or_else(|| self.user.as_ref().map(|user| user.id.clone()))
+            .as_deref()
+            .or_else(|| self.user.as_ref().map(|user| user.id.as_str()))
+            .filter(|id| !id.is_empty())
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        self.user_id().or_else(|| {
+            self.profile
+                .as_ref()
+                .map(|profile| profile.id.as_str())
+                .filter(|id| !id.is_empty())
+        })
     }
 
     fn recent_messages(&self, cx: &App) -> Vec<Arc<ChatMessage>> {
@@ -94,234 +182,374 @@ impl UserCard {
         messages
     }
 
-    fn display_name(&self) -> String {
-        let login = self.target.login.to_lowercase();
-        if let Some(nickname) = self.env.nicknames.get(&login) {
-            return nickname.clone();
+    fn display_name(&self, cx: &App) -> String {
+        let nicknames = &self.session.read(cx).config().nicknames.entries;
+        if let Some(nickname) = find_nickname_by_login(nicknames, Some(&self.target.login)) {
+            return nickname.to_owned();
         }
         self.user
             .as_ref()
             .map(|user| user.display_name.clone())
             .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.profile
+                    .as_ref()
+                    .map(|profile| profile.display_name.clone())
+                    .filter(|name| !name.is_empty())
+            })
             .unwrap_or_else(|| self.target.display_name.clone())
     }
 
-    fn toggle_block(&mut self, cx: &mut Context<Self>) {
-        let Some(user_id) = self.user_id() else {
+    fn sync_following(&mut self, cx: &mut Context<Self>) {
+        let lookup = self.user_id().and_then(|id| {
+            self.session
+                .read(cx)
+                .card_follow_lookup(self.room.read(cx), id)
+        });
+        let Some((key, request)) = lookup else {
+            self.follow_lookup = None;
+            self.followed_at = None;
             return;
         };
-        if self.block_pending {
+        if self
+            .follow_lookup
+            .as_ref()
+            .is_some_and(|(current, _)| current == &key)
+        {
             return;
         }
-        let login = self.target.login.to_lowercase();
-        let name = self.display_name();
-        let blocked = !self
-            .session
-            .read(cx)
-            .is_user_blocked(Some(&user_id), &login);
-        let task = self.session.update(cx, |session, cx| {
-            session.set_user_blocked(&user_id, &login, &name, blocked, cx)
-        });
-        self.block_pending = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            task.await;
+        self.followed_at = None;
+        let job = runtime::spawn(request);
+        let task = cx.spawn(async move |this, cx| {
+            let followed_at = job.await.ok().flatten();
             let _ = this.update(cx, |card, cx| {
-                card.block_pending = false;
+                card.followed_at = followed_at;
+                cx.notify();
+            });
+        });
+        self.follow_lookup = Some((key, task));
+    }
+
+    fn load_channel_info(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.channel_info, info::ChannelInfo::Idle)
+            || !self
+                .session
+                .read(cx)
+                .config()
+                .chat
+                .user_card
+                .info_cards_enabled
+        {
+            return;
+        }
+        self.channel_info = info::ChannelInfo::Loading;
+        let lookup = self.session.update(cx, |session, cx| {
+            session.card_subscription(&self.target.login, &self.channel, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let data = lookup.await;
+            let _ = this.update(cx, |card, cx| {
+                let channel_info = data.filter(|data| {
+                    data.user
+                        .as_ref()
+                        .is_none_or(|user| card.matches_user(&user.login, &user.id))
+                        && data
+                            .channel
+                            .as_ref()
+                            .is_none_or(|channel| channel.login.eq_ignore_ascii_case(&card.channel))
+                });
+                card.channel_info = info::ChannelInfo::Ready(channel_info);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn block_action(&self, cx: &App) -> Option<bool> {
-        let session = self.session.read(cx);
-        let user_id = self.user_id()?;
-        let account = session.account()?;
-        if !session.can_manage_blocked_users()
-            || account.id == user_id
-            || account.login.eq_ignore_ascii_case(&self.target.login)
-        {
-            return None;
-        }
-        Some(session.is_user_blocked(Some(&user_id), &self.target.login))
+    fn matches_user(&self, login: &str, id: &str) -> bool {
+        self.target.login.eq_ignore_ascii_case(login)
+            && self
+                .target
+                .user_id
+                .as_deref()
+                .is_none_or(|expected| expected == id)
     }
 
-    fn moderation_flags(&self, cx: &App) -> (bool, bool) {
-        let login = self.target.login.to_lowercase();
-        let room = self.room.read(cx);
-        room.timeline
-            .items()
-            .iter()
-            .rev()
-            .find_map(|item| match &item.entry {
-                TimelineEntry::Chat(message) if message.user_name.eq_ignore_ascii_case(&login) => {
-                    Some((message.flags.is_broadcaster, message.flags.is_moderator))
-                }
-                _ => None,
+    fn avatar(&self) -> Option<&str> {
+        self.user
+            .as_ref()
+            .map(|user| user.profile_image_url.as_str())
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                self.profile
+                    .as_ref()
+                    .and_then(|profile| twitch_image(&profile.profile_image_url))
             })
-            .unwrap_or((false, false))
     }
 
-    fn render_stat(&self, icon: &'static str, label: &str, value: String, cx: &App) -> AnyElement {
+    fn banner(&self) -> Option<&str> {
+        self.profile
+            .as_ref()
+            .and_then(|profile| twitch_image(&profile.banner_image_url))
+    }
+
+    fn render_pin(&self, cx: &Context<Self>) -> AnyElement {
         let palette = *cx.palette();
+        let pinned = self.pinned;
         div()
-            .tw_rounded_lg()
-            .bg(palette.muted.opacity(0.6))
-            .p_2()
-            .tw_text_xs()
-            .child(
-                div()
-                    .mb_1()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(palette.muted_foreground)
-                    .child(lucide(icon).size(px(12.)))
-                    .child(label.to_owned()),
-            )
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.popover_foreground)
-                    .child(value),
-            )
+            .id("card-pin")
+            .test_support()
+            .size(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .tw_rounded_md()
+            .cursor_pointer()
+            .text_color(if pinned {
+                gpui_kit::white()
+            } else {
+                palette.muted_foreground
+            })
+            .when(pinned && !palette.is_dark, |button| {
+                button.bg(palette.primary)
+            })
+            .hover(move |style| {
+                if pinned && !palette.is_dark {
+                    style.bg(palette.primary.opacity(0.85))
+                } else {
+                    style.bg(palette.accent)
+                }
+            })
+            .app_tooltip(Tooltip::text(if pinned {
+                "Unpin user card"
+            } else {
+                "Pin user card"
+            }))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|card, _, _, cx| card.toggle_pin(cx)))
+            .child(lucide(if pinned { "pin-filled" } else { "pin-off" }).size(px(17.)))
             .into_any_element()
     }
 
-    fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn role(&self) -> Option<&'static str> {
+        let roles = [
+            self.user
+                .as_ref()
+                .map(|user| user.broadcaster_type.as_str()),
+            self.profile
+                .as_ref()
+                .map(|profile| profile.broadcaster_type.as_str()),
+        ];
+        ["Staff", "Partner", "Affiliate"].into_iter().find(|label| {
+            roles
+                .iter()
+                .flatten()
+                .any(|role| role.eq_ignore_ascii_case(label))
+        })
+    }
+
+    fn copy_field(&mut self, id: &'static str, value: &str, cx: &mut Context<Self>) {
+        copy_text(value, cx);
+        let reset = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |card, cx| {
+                card.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((id, reset));
+        cx.notify();
+    }
+
+    fn copied(&self, id: &str) -> bool {
+        self.copied.as_ref().is_some_and(|(field, _)| *field == id)
+    }
+
+    fn copy_button(
+        &self,
+        id: &'static str,
+        tooltip: &'static str,
+        value: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.palette();
-        let (is_broadcaster, is_moderator) = self.moderation_flags(cx);
-        let user_id = self.user_id();
-        let can_moderate = self
-            .session
-            .read(cx)
-            .config()
-            .chat
-            .user_card
-            .moderation_actions_enabled
-            && self.env.moderation.can_target_user(
-                user_id.as_deref(),
-                &self.target.login,
-                is_broadcaster,
-                is_moderator,
-            );
-        let pill = |id: SharedString, label: SharedString, destructive: bool| {
-            let color = if destructive {
-                palette.destructive
-            } else {
-                palette.popover_foreground
-            };
+        let value = value.to_owned();
+        div()
+            .id(id)
+            .test_support()
+            .flex_shrink_0()
+            .size(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_color(palette.muted_foreground)
+            .hover(move |style| {
+                style
+                    .text_color(palette.foreground)
+                    .bg(palette.foreground.opacity(0.1))
+            })
+            .app_tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |card, _, _, cx| card.copy_field(id, &value, cx)))
+            .child(lucide(if self.copied(id) { "check" } else { "copy" }).size(px(11.)))
+            .into_any_element()
+    }
+
+    fn render_header(&self, cx: &Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let login = &self.target.login;
+        let display_name = self.display_name(cx);
+        let channel_url = twitch_channel_url(login);
+        let control = |id: &'static str, icon: &'static str| {
             div()
                 .id(id)
-                .h(px(24.))
-                .px_2()
+                .test_support()
+                .relative()
+                .size(px(28.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1()
                 .tw_rounded_md()
+                .bg(palette.popover.opacity(0.88))
+                .text_color(palette.popover_foreground)
                 .border_1()
                 .border_color(palette.border)
-                .bg(palette.background.opacity(0.4))
-                .tw_text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color)
-                .hover(move |style| style.bg(color.opacity(0.1)))
-                .child(label)
+                .shadow_sm()
+                .child(lucide(icon).size(px(16.)))
         };
-        let mention_name = self.display_name();
-        let mut footer = div()
-            .flex_shrink_0()
+        let controls = div()
+            .absolute()
+            .top_3()
+            .right_3()
             .flex()
-            .flex_col()
-            .gap_1()
-            .border_t_1()
-            .border_color(palette.border)
-            .rounded_b(RADIUS_LG_INNER)
-            .bg(palette.muted.opacity(0.35))
-            .px_3()
-            .py_2()
+            .gap_1p5()
+            .child(
+                control("card-search", "search")
+                    .cursor_not_allowed()
+                    .text_color(palette.muted_foreground)
+                    .app_tooltip(Tooltip::text("Message search is coming soon")),
+            )
+            .child(
+                control("card-more", "ellipsis")
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(palette.accent))
+                    .when(self.menu_open, |button| button.bg(palette.accent))
+                    .when(!self.menu_open, |button| {
+                        button.app_tooltip(Tooltip::text("More actions"))
+                    })
+                    .child(capture_bounds(self.menu_trigger.clone()))
+                    .on_click(cx.listener(|card, _, _, cx| card.toggle_menu(cx))),
+            );
+        let identity = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_end()
+            .gap_3()
+            .px_4()
+            .pb_3()
             .child(
                 div()
-                    .flex()
-                    .gap_1()
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(palette.background)
+                    .bg(palette.background)
+                    .shadow_md()
+                    .child(channel_avatar(login, self.avatar(), px(60.), cx)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .pb_1()
                     .child(
-                        pill("card-mention".into(), "Mention".into(), false)
-                            .flex_1()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(UserCardEvent::Mention(mention_name.clone()));
-                            })),
-                    )
-                    .child(
-                        pill("card-copy".into(), "Copy name".into(), false)
-                            .flex_1()
-                            .on_click({
-                                let name = self.target.login.clone();
-                                cx.listener(move |_, _, _, cx| {
-                                    copy_text(name.clone(), cx);
-                                    cx.emit(UserCardEvent::Dismiss);
-                                })
-                            }),
-                    )
-                    .when_some(self.block_action(cx), |row, blocked| {
-                        let pending = self.block_pending;
-                        row.child(
-                            pill(
-                                "card-block".into(),
-                                if blocked { "Unblock" } else { "Block" }.into(),
-                                true,
-                            )
-                            .flex_1()
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .child(
-                                lucide("user-x")
-                                    .size(px(12.))
-                                    .text_color(palette.destructive),
+                                div()
+                                    .id("card-name")
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(18.))
+                                    .line_height(px(23.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|style| style.underline())
+                                    .on_click(move |_, _, cx| cx.open_url(&channel_url))
+                                    .child(display_name.clone()),
                             )
-                            .when(pending, |this| this.opacity(0.5))
-                            .when(!pending, |this| {
-                                this.on_click(cx.listener(|card, _, _, cx| card.toggle_block(cx)))
-                            }),
+                            .child(self.copy_button(
+                                "card-copy-name",
+                                "Copy display name",
+                                &display_name,
+                                cx,
+                            )),
+                    )
+                    .when_some(self.display_id(), |name, id| {
+                        name.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono_font(cx))
+                                        .text_size(px(11.))
+                                        .text_color(palette.muted_foreground)
+                                        .child(format!("ID {id}")),
+                                )
+                                .child(self.copy_button("card-copy-id", "Copy user ID", id, cx)),
                         )
                     }),
             );
-        if can_moderate && let Some(user_id) = user_id {
-            let mut timeouts = div().flex().gap_1();
-            for (label, seconds) in TIMEOUT_PRESETS {
-                let user_id = user_id.clone();
-                let login = self.channel.clone();
-                let name = self.display_name();
-                timeouts = timeouts.child(
-                    pill(
-                        SharedString::from(format!("card-timeout-{seconds}")),
-                        label.into(),
-                        false,
-                    )
-                    .flex_1()
-                    .px_0()
-                    .on_click(cx.listener(move |card, _, _, cx| {
-                        card.session.update(cx, |session, cx| {
-                            session.ban_user(&login, &user_id, &name, Some(seconds), cx);
-                        });
-                        cx.emit(UserCardEvent::Dismiss);
-                    })),
-                );
-            }
-            let login = self.channel.clone();
-            let name = self.display_name();
-            footer = footer.child(timeouts).child(
-                pill("card-ban".into(), "Ban".into(), true)
-                    .child(lucide("ban").size(px(12.)).text_color(palette.destructive))
-                    .on_click(cx.listener(move |card, _, _, cx| {
-                        card.session.update(cx, |session, cx| {
-                            session.ban_user(&login, &user_id, &name, None, cx);
-                        });
-                        cx.emit(UserCardEvent::Dismiss);
-                    })),
-            );
-        }
-        footer.into_any_element()
+        div()
+            .relative()
+            .h(px(128.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(linear_gradient(
+                150.,
+                linear_color_stop(palette.primary.opacity(0.5), 0.),
+                linear_color_stop(palette.muted, 1.),
+            ))
+            .when_some(self.banner(), |header, url| {
+                header.child(
+                    remote_image(url.to_owned())
+                        .object_fit(ObjectFit::Cover)
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                )
+            })
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(palette.background.opacity(0.38), 0.25),
+                linear_color_stop(palette.background, 1.),
+            )))
+            .child(identity)
+            .child(controls)
+            .into_any_element()
     }
+}
+
+fn twitch_image(value: &str) -> Option<&str> {
+    let url = url::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".jtvnw.net") || host.ends_with(".twitchcdn.net")))
+    .then_some(value)
 }
 
 fn stamped_text(stamp: Option<String>, text: &str, stamp_color: gpui_kit::Hsla) -> StyledText {
@@ -337,106 +565,16 @@ fn stamped_text(stamp: Option<String>, text: &str, stamp_color: gpui_kit::Hsla) 
 }
 
 impl Render for UserCard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
+        self.frame.set_title(&self.display_name(cx), window);
         let config = self.session.read(cx).config().chat.user_card.clone();
-        let display_name = self.display_name();
-        let login = self.target.login.to_lowercase();
-        let avatar_url = self
-            .user
-            .as_ref()
-            .map(|user| user.profile_image_url.clone());
-        let created = self
-            .user
-            .as_ref()
-            .and_then(|user| user.created_at)
-            .map(|at| {
-                at.with_timezone(&chrono::Local)
-                    .format("%b %-d, %Y")
-                    .to_string()
-            });
         let recent = if config.recent_messages_enabled {
             self.recent_messages(cx)
         } else {
             Vec::new()
         };
-        let timestamp_format = self.env.timestamp_format;
-        let channel_url = format!("https://www.twitch.tv/{login}");
-
-        let close_button = div()
-            .id("card-close")
-            .size(px(24.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .tw_rounded_md()
-            .bg(palette.popover.opacity(0.85))
-            .shadow_sm()
-            .hover(|style| style.bg(palette.accent))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(UserCardEvent::Dismiss)))
-            .child(lucide("x").size(px(14.)));
-
-        let banner = div()
-            .relative()
-            .h(px(128.))
-            .flex_shrink_0()
-            .overflow_hidden()
-            .rounded_t(RADIUS_LG_INNER)
-            .bg(linear_gradient(
-                160.,
-                linear_color_stop(palette.primary.opacity(0.4), 0.),
-                linear_color_stop(palette.popover, 1.),
-            ))
-            .child(div().absolute().top_2().right_2().child(close_button))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .flex()
-                    .items_end()
-                    .gap_3()
-                    .px_4()
-                    .pb_3()
-                    .child(
-                        div()
-                            .rounded_full()
-                            .border_2()
-                            .border_color(palette.popover.opacity(0.9))
-                            .shadow_md()
-                            .child(channel_avatar(&login, avatar_url.as_deref(), px(64.), cx)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .pb_1()
-                            .child(
-                                div()
-                                    .id("card-name")
-                                    .truncate()
-                                    .tw_text_lg()
-                                    .line_height(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.popover_foreground)
-                                    .hover(|style| style.underline())
-                                    .on_click(move |_, _, cx| cx.open_url(&channel_url))
-                                    .child(display_name.clone()),
-                            )
-                            .when(!display_name.eq_ignore_ascii_case(&login), |this| {
-                                this.child(
-                                    div()
-                                        .truncate()
-                                        .font_family(mono_font(cx))
-                                        .text_size(px(11.))
-                                        .text_color(palette.muted_foreground)
-                                        .child(login.clone()),
-                                )
-                            }),
-                    ),
-            );
-
+        let timestamp_format = self.session.read(cx).config().chat.message_timestamp_format;
         let mut body = div()
             .id("card-body")
             .flex_1()
@@ -445,21 +583,14 @@ impl Render for UserCard {
             .flex()
             .flex_col()
             .gap_4()
-            .p_4();
+            .px_4()
+            .pt_3()
+            .pb_4();
         if config.info_cards_enabled {
-            let stat = match (created, self.loading) {
-                (Some(created), _) => self.render_stat("calendar-days", "Created", created, cx),
-                (None, true) => div()
-                    .h(px(56.))
-                    .tw_rounded_lg()
-                    .bg(palette.muted.opacity(0.6))
-                    .into_any_element(),
-                (None, false) => self.render_stat("calendar-days", "Created", "Unknown".into(), cx),
-            };
-            body = body.child(div().flex().flex_col().gap_2().child(stat));
+            body = body.child(self.render_info(cx));
         }
         if config.recent_messages_enabled {
-            let mut list = div().flex().flex_col().gap_1p5();
+            let mut list = div().flex_shrink_0().flex().flex_col().gap_1p5();
             if recent.is_empty() {
                 list = list.child(
                     div()
@@ -487,6 +618,7 @@ impl Render for UserCard {
             }
             body = body.child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -501,22 +633,46 @@ impl Render for UserCard {
             );
         }
 
-        div()
+        self.frame
+            .render(Some(self.render_pin(cx)), cx)
             .id("user-card")
-            .occlude()
-            .w(px(352.))
-            .max_h(px(544.))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .tw_rounded_lg()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.popover)
-            .shadow_md()
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(UserCardEvent::Dismiss)))
-            .child(banner)
+            .bg(palette.background)
+            .text_color(palette.foreground)
+            .track_focus(&self.focus)
+            .on_key_down(
+                cx.listener(|card, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        if card.menu_open {
+                            card.menu_open = false;
+                            cx.notify();
+                        } else {
+                            window.remove_window();
+                        }
+                    }
+                }),
+            )
+            .child(self.render_header(cx))
             .child(body)
-            .child(self.render_actions(cx))
+            .children(self.render_moderation(cx))
+            .children(self.render_menu(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ivr_images_require_a_secure_twitch_cdn_url() {
+        let url = "https://static-cdn.jtvnw.net/banner.png";
+        assert_eq!(twitch_image(url), Some(url));
+        for invalid in [
+            "",
+            "http://static-cdn.jtvnw.net/a",
+            "https://fakejtvnw.net/a",
+            "https://static-cdn.jtvnw.net@example.com/a",
+        ] {
+            assert_eq!(twitch_image(invalid), None);
+        }
     }
 }

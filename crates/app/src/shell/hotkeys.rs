@@ -85,7 +85,6 @@ pub fn bind_keys(cx: &mut App) {
 enum Surface {
     AddChannel,
     Login,
-    Settings,
 }
 
 pub fn visible_logins(config: &AppConfig) -> Vec<String> {
@@ -136,7 +135,9 @@ impl Workspace {
                     workspace.toggle_add_channel(window, cx)
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleSettings, window, cx| {
-                    workspace.toggle_settings(window, cx)
+                    if workspace.surface().is_none() {
+                        workspace.open_settings(window, cx);
+                    }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleSidebar, _, cx| {
                     if workspace.surface().is_none() {
@@ -180,7 +181,6 @@ impl Workspace {
         self.dialog.as_ref().map(|dialog| match dialog {
             Dialog::AddChannel(_) => Surface::AddChannel,
             Dialog::Login(_) => Surface::Login,
-            Dialog::Settings(_) => Surface::Settings,
         })
     }
 
@@ -230,14 +230,6 @@ impl Workspace {
         match self.surface() {
             None => self.open_add_channel(window, cx),
             Some(Surface::AddChannel) => self.close_dialog(cx),
-            Some(_) => {}
-        }
-    }
-
-    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.surface() {
-            None => self.open_settings(window, cx),
-            Some(Surface::Settings) => self.close_dialog(cx),
             Some(_) => {}
         }
     }

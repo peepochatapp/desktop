@@ -60,12 +60,8 @@ impl FrameTimeline {
 #[derive(Clone)]
 pub struct LoadedImage {
     pub image: Arc<RenderImage>,
-    pub width: u32,
-    pub height: u32,
     pub timeline: Option<FrameTimeline>,
 }
-
-impl LoadedImage {}
 
 pub enum ImageStatus {
     Ready(LoadedImage),
@@ -208,15 +204,7 @@ impl ImageStore {
                 let image = Arc::new(RenderImage::new(decoded.frames));
                 let timeline = FrameTimeline::from_image(&image);
                 store.total_bytes += bytes;
-                EntryState::Ready(
-                    LoadedImage {
-                        image,
-                        width,
-                        height,
-                        timeline,
-                    },
-                    bytes,
-                )
+                EntryState::Ready(LoadedImage { image, timeline }, bytes)
             }
             Err(error) => {
                 tracing::debug!(%url, %error, "image load failed");
