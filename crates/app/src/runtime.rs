@@ -52,12 +52,14 @@ pub fn http() -> reqwest::Client {
     .clone()
 }
 
+const BUILD_TWITCH_CLIENT_ID: &str = env!("PEEPOCHAT_BUILD_TWITCH_CLIENT_ID");
+
 pub fn twitch_client_id() -> String {
     std::env::var("PEEPOCHAT_TWITCH_CLIENT_ID")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| env!("PEEPOCHAT_BUILD_TWITCH_CLIENT_ID").to_string())
+        .unwrap_or_else(|| BUILD_TWITCH_CLIENT_ID.to_string())
 }
 
 fn dir_from_env(key: &str) -> Option<PathBuf> {
