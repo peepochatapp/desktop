@@ -28,7 +28,6 @@ gpui-kit.workspace = true
 image.workspace = true
 indexmap.workspace = true
 keyring.workspace = true
-open.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 reqwest.workspace = true

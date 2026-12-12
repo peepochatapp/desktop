@@ -5471,7 +5471,6 @@ dependencies = [
  "image",
  "indexmap",
  "keyring",
- "open",
  "parking_lot",
  "peepochat-config",
  "peepochat-emotes",
