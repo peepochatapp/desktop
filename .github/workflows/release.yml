@@ -158,9 +158,9 @@ jobs:
       - name: Package
         run: |
           case "$PLATFORM" in
-            windows-*) cargo packager --release --formats nsis --out-dir dist ;;
-            macos-*) cargo packager --release --formats app,dmg --out-dir dist ;;
-            linux-*) crates/app/packaging/linux/build-appimage.sh --out-dir dist ;;
+            windows-*) cargo packager --release --formats nsis --out-dir "$GITHUB_WORKSPACE/dist" ;;
+            macos-*) cargo packager --release --formats app,dmg --out-dir "$GITHUB_WORKSPACE/dist" ;;
+            linux-*) crates/app/packaging/linux/build-appimage.sh --out-dir "$GITHUB_WORKSPACE/dist" ;;
           esac
 
       - name: Collect release files

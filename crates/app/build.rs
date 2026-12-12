@@ -15,16 +15,13 @@ fn read_env_file(path: &Path, keys: &[&str]) -> Option<String> {
 
 fn embed_windows_resources(manifest_dir: &Path) {
     let icon = manifest_dir.join("packaging/icons/icon.ico");
-    let manifest = manifest_dir.join("packaging/windows/peepochat.manifest");
     println!("cargo:rerun-if-changed={}", icon.display());
-    println!("cargo:rerun-if-changed={}", manifest.display());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon(&icon.to_string_lossy())
-        .set_manifest_file(&manifest.to_string_lossy())
         .set("ProductName", "Peepochat")
         .set("FileDescription", "Peepochat")
         .set("CompanyName", "rcw.lol")
