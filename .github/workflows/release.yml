@@ -73,31 +73,58 @@ jobs:
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - id: ci
+        name: Look for a passing CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ needs.plan.outputs.ref }}
+        run: |
+          passed="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$REF&status=success&per_page=1" --jq '.total_count')"
+          if [[ $passed -gt 0 ]]; then
+            echo "CI already passed on $REF, skipping the checks."
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No passing CI run on $REF, running the checks here."
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout
+        if: steps.ci.outputs.passed != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
 
       - name: Install Linux build dependencies
+        if: steps.ci.outputs.passed != 'true'
         run: .github/scripts/install-linux-deps.sh
 
       - name: Setup Rust
+        if: steps.ci.outputs.passed != 'true'
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           components: rustfmt, clippy
           rustflags: ""
-          cache-key: check
+          cache-key: ci-linux
+          cache-on-failure: false
+          cache-save-if: false
 
       - name: Format
+        if: steps.ci.outputs.passed != 'true'
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: steps.ci.outputs.passed != 'true'
+        run: cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        if: steps.ci.outputs.passed != 'true'
+        run: cargo test --workspace --locked --profile ci
 
   build:
     name: Build ${{ matrix.platform }}
@@ -145,6 +172,7 @@ jobs:
           rustflags: ""
           build-warnings: warn
           cache-key: release-${{ matrix.platform }}
+          cache-on-failure: false
 
       - name: Install cargo-packager
         run: |
@@ -167,17 +195,17 @@ jobs:
         run: |
           shopt -s nullglob
           case "$PLATFORM" in
-            windows-*) files=(dist/*-setup.exe); suffix=setup.exe ;;
-            macos-*) files=(dist/*.dmg); suffix=dmg ;;
-            linux-*) files=(dist/*.AppImage); suffix=AppImage ;;
+            windows-*) files=(dist/*-setup.exe); suffix=-setup.exe ;;
+            macos-*) files=(dist/*.dmg); suffix=.dmg ;;
+            linux-*) files=(dist/*.AppImage); suffix=.AppImage ;;
           esac
           if [[ ${#files[@]} -ne 1 ]]; then
-            echo "::error::Expected one .$suffix in dist, found ${#files[@]}."
+            echo "::error::Expected one *$suffix in dist, found ${#files[@]}."
             ls -la dist
             exit 1
           fi
           mkdir -p release
-          cp "${files[0]}" "release/Peepochat-$VERSION-$PLATFORM.$suffix"
+          cp "${files[0]}" "release/Peepochat-$VERSION-$PLATFORM$suffix"
           ls -la release
 
       - name: Upload release files

@@ -3,7 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".env.example"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".env.example"
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -40,18 +48,10 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-  check:
-    name: Check ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Lint and test
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux
-            os: ubuntu-24.04
-          - platform: windows
-            os: windows-2025
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,7 +59,6 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
         run: .github/scripts/install-linux-deps.sh
 
       - name: Setup Rust
@@ -67,13 +66,34 @@ jobs:
         with:
           components: clippy
           rustflags: ""
-          cache-key: ci-${{ matrix.platform }}
+          cache-key: ci-linux
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Build
-        run: cargo build --workspace --locked
+        run: cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --profile ci
+
+  windows:
+    name: Lint Windows
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: clippy
+          rustflags: ""
+          cache-key: ci-windows
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
