@@ -1,0 +1,273 @@
+name: Release
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel. Stable promotes the commit of the latest nightly."
+        required: true
+        default: nightly
+        type: choice
+        options:
+          - nightly
+          - stable
+      version:
+        description: "Stable version override, for example 1.2.0. Defaults to the version the latest nightly previewed."
+        required: false
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  PACKAGER_VERSION: 0.11.8
+
+jobs:
+  plan:
+    name: Plan release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      channel: ${{ steps.plan.outputs.channel }}
+      ref: ${{ steps.plan.outputs.ref }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      title: ${{ steps.plan.outputs.title }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      previous_tag: ${{ steps.plan.outputs.previous_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        name: Plan release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_NUMBER: ${{ github.run_number }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION_INPUT: ${{ inputs.version }}
+        run: .github/scripts/plan-release.sh
+
+  check:
+    name: Check
+    needs: [plan]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: .github/scripts/install-linux-deps.sh
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: rustfmt, clippy
+          rustflags: ""
+          cache-key: check
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: [plan]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-2025
+          - platform: macos-arm64
+            os: macos-15
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+    env:
+      PEEPOCHAT_TWITCH_CLIENT_ID: ${{ secrets.PEEPOCHAT_TWITCH_CLIENT_ID }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Require the Twitch client ID
+        run: |
+          if [[ -z $PEEPOCHAT_TWITCH_CLIENT_ID ]]; then
+            echo "::error::The PEEPOCHAT_TWITCH_CLIENT_ID secret is not set, so the build could not sign in to Twitch."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: .github/scripts/install-linux-deps.sh
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          cache-key: release-${{ matrix.platform }}
+
+      - name: Install cargo-packager
+        run: |
+          if [[ $(cargo packager --version 2>/dev/null) != "cargo-packager $PACKAGER_VERSION" ]]; then
+            cargo install cargo-packager --locked --force --version "$PACKAGER_VERSION"
+          fi
+
+      - name: Set version
+        run: .github/scripts/set-version.sh "$VERSION"
+
+      - name: Package
+        run: |
+          case "$PLATFORM" in
+            windows-*) cargo packager --release --formats nsis --out-dir dist ;;
+            macos-*) cargo packager --release --formats app,dmg --out-dir dist ;;
+            linux-*) crates/app/packaging/linux/build-appimage.sh --out-dir dist ;;
+          esac
+
+      - name: Collect release files
+        run: |
+          shopt -s nullglob
+          case "$PLATFORM" in
+            windows-*) files=(dist/*-setup.exe); suffix=setup.exe ;;
+            macos-*) files=(dist/*.dmg); suffix=dmg ;;
+            linux-*) files=(dist/*.AppImage); suffix=AppImage ;;
+          esac
+          if [[ ${#files[@]} -ne 1 ]]; then
+            echo "::error::Expected one .$suffix in dist, found ${#files[@]}."
+            ls -la dist
+            exit 1
+          fi
+          mkdir -p release
+          cp "${files[0]}" "release/Peepochat-$VERSION-$PLATFORM.$suffix"
+          ls -la release
+
+      - name: Upload release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [plan, check, build]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - name: Write checksums
+        working-directory: release
+        run: sha256sum Peepochat-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REF: ${{ needs.plan.outputs.ref }}
+          TITLE: ${{ needs.plan.outputs.title }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
+        run: |
+          args=(--target "$REF" --title "$TITLE" --generate-notes)
+          if [[ -n $PREVIOUS_TAG ]]; then
+            args+=(--notes-start-tag "$PREVIOUS_TAG")
+          fi
+          if [[ $PRERELEASE == true ]]; then
+            args+=(--prerelease --latest=false)
+          else
+            args+=(--latest)
+          fi
+          gh release create "$TAG" release/* "${args[@]}"
+
+  finalize:
+    name: Record stable version
+    needs: [plan, publish]
+    if: needs.plan.outputs.channel == 'stable' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          cache: false
+
+      - name: Commit version
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          current="$(.github/scripts/workspace-version.sh)"
+          if [[ $(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n 1) != "$VERSION" || $current == "$VERSION" ]]; then
+            echo "The workspace version is already $current."
+            exit 0
+          fi
+          .github/scripts/set-version.sh "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "chore(release): v$VERSION" -- Cargo.toml Cargo.lock
+          for attempt in 1 2 3 4 5; do
+            if git push origin "HEAD:$DEFAULT_BRANCH"; then
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt), rebasing onto the latest $DEFAULT_BRANCH."
+            git pull --rebase origin "$DEFAULT_BRANCH"
+          done
+          echo "::error::Could not push the version commit."
+          exit 1

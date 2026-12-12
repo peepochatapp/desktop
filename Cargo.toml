@@ -9,7 +9,7 @@ edition = "2024"
 authors = ["Riley Wilson"]
 license = "MIT"
 homepage = "https://rcw.lol/project/peepochat"
-repository = "https://github.com/rcwowo/peepochat"
+repository = "https://github.com/rcwowo/peepochat-desktop"
 publish = false
 
 [workspace.dependencies]
