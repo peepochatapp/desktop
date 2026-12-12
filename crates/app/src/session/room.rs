@@ -414,6 +414,32 @@ impl Room {
         cx.emit(RoomEvent::ComposerChanged);
         cx.notify();
     }
+
+    pub fn clear_account_state(&mut self, cx: &mut Context<Self>) {
+        let mut composer_changed = false;
+        let mut changed = false;
+        if self.self_state.take().is_some() {
+            composer_changed = true;
+            changed = true;
+        }
+        if self.pending_send.take().is_some() {
+            changed = true;
+        }
+        if self.send_block.take().is_some() {
+            composer_changed = true;
+            changed = true;
+        }
+        if self.composer_notices.dismiss_account_notices() {
+            composer_changed = true;
+            changed = true;
+        }
+        if composer_changed {
+            cx.emit(RoomEvent::ComposerChanged);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
 }
 
 pub fn message_mentions(message: &ChatMessage, login: &str) -> bool {

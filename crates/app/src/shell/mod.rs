@@ -13,8 +13,8 @@ use std::time::Duration;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, Styled, Subscription, Task, Window, WindowBounds, deferred, div,
-    prelude::FluentBuilder, px,
+    Pixels, Point, Render, Styled, Subscription, Task, WeakEntity, Window, WindowBounds, deferred,
+    div, prelude::FluentBuilder, px,
 };
 use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
@@ -23,7 +23,7 @@ use crate::chat::pane::{ChatPane, PaneEvent};
 use crate::dialogs::add_channel::{AddChannelDialog, AddChannelEvent};
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
-use crate::settings::Settings;
+use crate::settings::{Settings, SettingsPage};
 use crate::theme::{ActivePalette, UI_FONT_FAMILY, apply_theme};
 use crate::ui::text::TailwindText;
 use crate::ui::toast::ToastLayer;
@@ -53,8 +53,8 @@ enum Dialog {
 }
 
 enum SettingsWindow {
-    Opening,
-    Open(AnyWindowHandle),
+    Opening(SettingsPage),
+    Open(AnyWindowHandle, WeakEntity<Settings>),
 }
 
 #[derive(Default)]
@@ -365,17 +365,48 @@ impl Workspace {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_window(None, window, cx);
+    }
+
+    pub fn open_settings_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_window(Some(page), window, cx);
+    }
+
+    fn open_settings_window(
+        &mut self,
+        page: Option<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_menu(cx);
-        match self.settings {
-            Some(SettingsWindow::Opening) => return,
-            Some(SettingsWindow::Open(handle))
-                if handle
-                    .update(cx, |_, window, _| window.activate_window())
-                    .is_ok() =>
-            {
+        match &mut self.settings {
+            Some(SettingsWindow::Opening(pending)) => {
+                if let Some(page) = page {
+                    *pending = page;
+                }
                 return;
             }
-            _ => {}
+            Some(SettingsWindow::Open(handle, settings)) => {
+                let settings = settings.clone();
+                if handle
+                    .update(cx, |_, window, cx| {
+                        if let Some(page) = page {
+                            let _ =
+                                settings.update(cx, |settings, cx| settings.show_page(page, cx));
+                        }
+                        window.activate_window();
+                    })
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            None => {}
         }
         let options = windows::secondary_options(
             window,
@@ -386,15 +417,25 @@ impl Workspace {
         );
         let owner = cx.entity();
         let session = self.session.clone();
-        self.settings = Some(SettingsWindow::Opening);
+        let initial = page.unwrap_or_default();
+        self.settings = Some(SettingsWindow::Opening(initial));
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Settings::new(&owner, session, window, cx))
+            cx.new(|cx| Settings::new(&owner, session, initial, window, cx))
         });
         cx.spawn(async move |this, cx| {
             let result = opening.await;
             let _ = this.update(cx, |workspace, cx| {
+                let requested = match workspace.settings {
+                    Some(SettingsWindow::Opening(page)) => page,
+                    _ => initial,
+                };
                 workspace.settings = match result {
-                    Ok((handle, _)) => Some(SettingsWindow::Open(handle)),
+                    Ok((handle, settings)) => {
+                        if requested != initial {
+                            settings.update(cx, |settings, cx| settings.show_page(requested, cx));
+                        }
+                        Some(SettingsWindow::Open(handle, settings.downgrade()))
+                    }
                     Err(error) => {
                         tracing::error!(%error, "failed to open settings");
                         workspace.push_toast(

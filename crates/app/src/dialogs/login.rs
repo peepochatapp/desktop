@@ -33,6 +33,7 @@ enum LoginState {
 pub struct LoginDialog {
     session: gpui_kit::Entity<Session>,
     state: LoginState,
+    adding: bool,
     copied: bool,
     task: Option<Task<()>>,
 }
@@ -45,9 +46,11 @@ impl LoginDialog {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let adding = !session.read(cx).saved_accounts().is_empty();
         let mut dialog = Self {
             session,
             state: LoginState::Starting,
+            adding,
             copied: false,
             task: None,
         };
@@ -186,7 +189,14 @@ impl Render for LoginDialog {
             .p_3()
             .pl_4()
             .pr_2p5()
-            .child(dialog_title("Sign in with Twitch", cx))
+            .child(dialog_title(
+                if self.adding {
+                    "Add a Twitch account"
+                } else {
+                    "Sign in with Twitch"
+                },
+                cx,
+            ))
             .child(
                 button("login-close", ButtonVariant::Ghost, ButtonSize::IconSm, cx)
                     .child(lucide("x").size(px(16.)))
@@ -252,7 +262,11 @@ impl Render for LoginDialog {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(muted("Open Twitch in your browser and confirm this code to connect your account."))
+                    .child(muted(if self.adding {
+                        "Open Twitch in your browser while signed in as the account you want to add, then confirm this code."
+                    } else {
+                        "Open Twitch in your browser and confirm this code to connect your account."
+                    }))
                     .child(
                         div()
                             .flex()

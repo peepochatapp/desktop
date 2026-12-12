@@ -647,7 +647,7 @@ impl Settings {
                     .child(icon_tile("triangle-alert", true, cx))
                     .child(row_text(
                         "Delete all data",
-                        Some("Removes your settings, channels, and sign-in from this device."),
+                        Some("Removes your settings, channels, and saved accounts from this device."),
                         cx,
                     ))
                     .when(!confirming, |this| {

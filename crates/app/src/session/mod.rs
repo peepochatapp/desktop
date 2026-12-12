@@ -1,11 +1,12 @@
 mod auth;
 mod blocked;
 mod cards;
-mod credentials;
 mod eventsub;
 mod notices;
 mod picker;
 mod room;
+mod roster;
+mod secrets;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -62,9 +63,13 @@ use peepochat_twitch::rcw::{
 
 pub use auth::{AuthState, fetch_login_user};
 pub(crate) use cards::FollowKey;
-pub use credentials::{CredentialStore, StoredCredentials};
 pub use notices::{ComposerNotice, ComposerNoticeKind, PendingSend, SendBlock};
 pub use room::{Room, RoomEvent, RoomStatus};
+pub use roster::SavedAccount;
+
+use auth::revoke_account_tokens;
+use roster::{AccountRoster, AccountRosterStore, AccountRosterWriter, StoredAccount};
+use secrets::{SecretStore, default_keychain, remove_legacy_credentials};
 
 use crate::runtime;
 
@@ -115,7 +120,7 @@ struct RoomAssets {
     loading_room_id: Option<String>,
 }
 
-struct ConfigWriter {
+pub(super) struct ConfigWriter {
     store: ConfigStore,
     pending: parking_lot::Mutex<Option<AppConfig>>,
     write_lock: parking_lot::Mutex<()>,
@@ -139,16 +144,62 @@ impl ConfigWriter {
         let Some(config) = self.pending.lock().take() else {
             return Ok(());
         };
-        self.store.save(&config)
+        save_stripped_config(&self.store, &config)
+    }
+
+    pub(super) fn strip_token_on_disk(&self, fallback: &AppConfig) -> std::io::Result<()> {
+        let _guard = self.write_lock.lock();
+        let config = self
+            .pending
+            .lock()
+            .take()
+            .unwrap_or_else(|| fallback.clone());
+        save_stripped_config(&self.store, &config)?;
+        let _ = std::fs::remove_file(self.store.backup_path());
+        Ok(())
+    }
+}
+
+fn save_stripped_config(store: &ConfigStore, config: &AppConfig) -> std::io::Result<()> {
+    let mut stripped = config.clone();
+    if let Some(account) = stripped.twitch.account.as_mut() {
+        account.access_token.clear();
+    }
+    store.save(&stripped)
+}
+
+struct SessionFlush {
+    config: Option<Arc<ConfigWriter>>,
+    roster: Arc<AccountRosterWriter>,
+    secrets: Arc<SecretStore>,
+}
+
+impl SessionFlush {
+    async fn run(self) {
+        if let Some(writer) = self.config
+            && let Err(error) = writer.flush()
+        {
+            tracing::error!(%error, "failed to save config on quit");
+        }
+        if let Err(error) = self.roster.flush() {
+            tracing::error!(%error, "failed to save account roster on quit");
+        }
+        self.secrets.flush().await;
     }
 }
 
 pub struct Session {
+    dir: std::path::PathBuf,
     writer: Arc<ConfigWriter>,
-    pub(crate) credentials: Arc<CredentialStore>,
+    roster: AccountRoster,
+    roster_writer: Arc<AccountRosterWriter>,
+    secrets: Arc<SecretStore>,
+    #[cfg(test)]
+    offline_mode: bool,
     config: AppConfig,
     save_task: Option<Task<()>>,
     save_generation: u64,
+    _read_task: Task<()>,
     rooms: IndexMap<String, Entity<Room>>,
     room_assets: HashMap<String, RoomAssets>,
     read: IrcHandle,
@@ -169,7 +220,6 @@ pub struct Session {
     rate_limiter: ChatRateLimiter,
     read_connected: bool,
     send_connected: bool,
-    _read_task: Task<()>,
     _poll_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
     user_cache: HashMap<String, Arc<TwitchUser>>,
@@ -193,21 +243,46 @@ impl Session {
 
     pub fn init_in(dir: std::path::PathBuf, cx: &mut App) -> Entity<Session> {
         let store = ConfigStore::new(dir.clone());
-        let credentials = Arc::new(CredentialStore::new(dir));
+        let roster_store = AccountRosterStore::new(dir.clone());
         let config = store.load();
+        let mut roster = roster_store.load();
+        let mut roster_needs_save = false;
+        if let Some(account) = config.twitch.account.as_ref()
+            && !account.id.trim().is_empty()
+            && !account.login.trim().is_empty()
+        {
+            if !roster.contains(&account.id) {
+                roster.upsert(StoredAccount::from_twitch_account(account, false));
+                roster_needs_save = true;
+            } else if !roster_store.exists() {
+                roster_needs_save = true;
+            }
+        }
         let writer = Arc::new(ConfigWriter::new(store));
-        let session =
-            cx.new(|cx| Session::new(writer, credentials, config, WebSocketTransport, cx));
-        session.update(cx, |session, cx| session.start(cx));
+        let roster_writer = Arc::new(AccountRosterWriter::new(roster_store));
+        let secrets = Arc::new(SecretStore::new(default_keychain(), dir.clone()));
+        let session = cx.new(|cx| {
+            Session::new(
+                dir,
+                writer,
+                roster,
+                roster_writer,
+                secrets,
+                config,
+                WebSocketTransport,
+                #[cfg(test)]
+                false,
+                cx,
+            )
+        });
+        session.update(cx, |session, cx| session.start(roster_needs_save, cx));
         cx.on_app_quit({
             let session = session.downgrade();
             move |cx| {
                 let flush = session.update(cx, |session, _| session.prepare_flush());
                 async move {
-                    if let Ok(Some(writer)) = flush
-                        && let Err(error) = writer.flush()
-                    {
-                        tracing::error!(%error, "failed to save config on quit");
+                    if let Ok(flush) = flush {
+                        flush.run().await;
                     }
                 }
             }
@@ -216,11 +291,16 @@ impl Session {
         session
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        dir: std::path::PathBuf,
         writer: Arc<ConfigWriter>,
-        credentials: Arc<CredentialStore>,
+        roster: AccountRoster,
+        roster_writer: Arc<AccountRosterWriter>,
+        secrets: Arc<SecretStore>,
         config: AppConfig,
         transport: impl IrcTransportFactory,
+        #[cfg(test)] offline_mode: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (read, events) = {
@@ -251,9 +331,19 @@ impl Session {
                 }
             }
         });
+        let auth = if config.twitch.account.is_some() {
+            AuthState::Validating
+        } else {
+            AuthState::LoggedOut
+        };
         Self {
+            dir,
             writer,
-            credentials,
+            roster,
+            roster_writer,
+            secrets,
+            #[cfg(test)]
+            offline_mode,
             config,
             save_task: None,
             save_generation: 0,
@@ -264,7 +354,7 @@ impl Session {
             send_generation: 0,
             auth_generation: 0,
             helix: None,
-            auth: AuthState::LoggedOut,
+            auth,
             emote_service: ThirdPartyEmoteService::with_client(runtime::http()),
             global_emotes: None,
             global_badges: BadgeCatalog::default(),
@@ -313,8 +403,28 @@ impl Session {
 
         cx.new(|cx| {
             let writer = Arc::new(ConfigWriter::new(ConfigStore::new(dir.clone())));
-            let credentials = Arc::new(CredentialStore::new(dir));
-            let mut session = Self::new(writer, credentials, config, Offline, cx);
+            let roster_store = AccountRosterStore::new(dir.clone());
+            let mut roster = roster_store.load();
+            if let Some(account) = config.twitch.account.as_ref()
+                && !account.id.trim().is_empty()
+                && !account.login.trim().is_empty()
+                && !roster.contains(&account.id)
+            {
+                roster.upsert(StoredAccount::from_twitch_account(account, false));
+            }
+            let roster_writer = Arc::new(AccountRosterWriter::new(roster_store));
+            let secrets = Arc::new(SecretStore::new(default_keychain(), dir.clone()));
+            let mut session = Self::new(
+                dir,
+                writer,
+                roster,
+                roster_writer,
+                secrets,
+                config,
+                Offline,
+                true,
+                cx,
+            );
             for channel in &session.config.twitch.channels {
                 let login = channel.login.clone();
                 session
@@ -332,7 +442,7 @@ impl Session {
             cx.notify();
             room.room_id.get_or_insert_with(|| "1".into()).clone()
         });
-        self.config.twitch.account = Some(TwitchAccount {
+        let account = TwitchAccount {
             id,
             login: login.into(),
             display_name: login.into(),
@@ -342,16 +452,42 @@ impl Session {
             access_token: String::new(),
             access_token_expires_at: None,
             scopes: vec![peepochat_twitch::commands::scopes::SCOPE_BANNED_USERS.into()],
-        });
+        };
+        self.roster
+            .upsert(StoredAccount::from_twitch_account(&account, false));
+        self.config.twitch.account = Some(account);
         cx.notify();
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn mock_saved_accounts(&mut self, logins: &[&str], cx: &mut Context<Self>) {
+        for (index, login) in logins.iter().enumerate() {
+            let account = TwitchAccount {
+                id: format!("mock-{index}"),
+                login: (*login).into(),
+                display_name: (*login).into(),
+                profile_image_url: String::new(),
+                banner_image_url: String::new(),
+                client_id: String::new(),
+                access_token: String::new(),
+                access_token_expires_at: None,
+                scopes: Vec::new(),
+            };
+            self.roster
+                .upsert(StoredAccount::from_twitch_account(&account, index == 2));
+            if index == 0 {
+                self.config.twitch.account = Some(account);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start(&mut self, roster_needs_save: bool, cx: &mut Context<Self>) {
         self.card_cache = Some(cards::CardCache::default());
         self.sync_rooms(cx);
         self.load_global_emotes(cx);
         self.load_member_badges(cx);
-        self.restore_auth(cx);
+        self.bootstrap_auth(roster_needs_save, cx);
     }
 
     pub fn config(&self) -> &AppConfig {
@@ -422,25 +558,63 @@ impl Session {
         self.update_config(cx, |_| config);
     }
 
-    pub fn restore_config(&mut self, restored: AppConfig, cx: &mut Context<Self>) {
-        let current_id = self.account().map(|account| account.id.clone());
-        let restored_id = restored
-            .twitch
-            .account
-            .as_ref()
-            .map(|account| account.id.clone());
-        if current_id.is_some() && current_id != restored_id {
-            self.logout(cx);
-        }
+    pub fn restore_config(&mut self, mut restored: AppConfig, cx: &mut Context<Self>) {
+        restored.twitch.account = self.config.twitch.account.clone();
         self.replace_config(restored, cx);
-        if restored_id.is_some() && current_id != restored_id {
-            self.restore_auth(cx);
-        }
     }
 
     pub fn delete_all_data(&mut self, cx: &mut Context<Self>) {
-        if self.account().is_some() {
-            self.logout(cx);
+        let mut client_ids: HashMap<String, String> = HashMap::new();
+        let mut ids: Vec<String> = Vec::new();
+        for account in &self.roster.accounts {
+            if !client_ids.contains_key(&account.id) {
+                ids.push(account.id.clone());
+                client_ids.insert(account.id.clone(), account.client_id.clone());
+            }
+        }
+        let active_in_memory = self.account().cloned();
+        if let Some(account) = active_in_memory.as_ref()
+            && !client_ids.contains_key(&account.id)
+        {
+            ids.push(account.id.clone());
+            client_ids.insert(account.id.clone(), account.client_id.clone());
+        }
+        let fallback_client_id = runtime::twitch_client_id();
+
+        self.deactivate_active_account(cx);
+        self.auth = AuthState::LoggedOut;
+        self.roster.accounts.clear();
+        self.clear_roster(cx);
+        let legacy_dir = self.dir.clone();
+        cx.background_executor()
+            .spawn(async move { remove_legacy_credentials(&legacy_dir) })
+            .detach();
+        let taken_rx = self.secrets.take_all_and_clear_queued(ids);
+        #[cfg(test)]
+        let offline = self.offline_mode;
+        #[cfg(not(test))]
+        let offline = false;
+        if !offline {
+            runtime::spawn(async move {
+                let mut taken: HashMap<String, secrets::AccountSecrets> =
+                    taken_rx.await.unwrap_or_default().into_iter().collect();
+                for (id, client_id) in client_ids {
+                    let stored = taken.remove(&id);
+                    let in_memory = active_in_memory
+                        .as_ref()
+                        .filter(|account| account.id == id)
+                        .map(|account| account.access_token.as_str());
+                    let effective_client_id = if client_id.trim().is_empty() {
+                        fallback_client_id.as_str()
+                    } else {
+                        client_id.as_str()
+                    };
+                    revoke_account_tokens(effective_client_id, stored.as_ref(), in_memory).await;
+                }
+                for (_, stored) in taken {
+                    revoke_account_tokens(&fallback_client_id, Some(&stored), None).await;
+                }
+            });
         }
         self.user_cache.clear();
         if let Some(cache) = self.card_cache.as_mut() {
@@ -450,6 +624,8 @@ impl Session {
         self.resolved_profile_ids.clear();
         self.inflight_profile_ids.clear();
         self.replace_config(AppConfig::default(), cx);
+        cx.emit(SessionEvent::AuthChanged);
+        cx.notify();
     }
 
     fn after_config_change(&mut self, previous: &AppConfig, cx: &mut Context<Self>) {
@@ -565,9 +741,40 @@ impl Session {
         self.writer.clone()
     }
 
-    fn prepare_flush(&mut self) -> Option<Arc<ConfigWriter>> {
-        drop(self.save_task.take()?);
-        Some(self.stage_save())
+    fn prepare_flush(&mut self) -> SessionFlush {
+        let config = self.save_task.take().map(|task| {
+            drop(task);
+            self.stage_save()
+        });
+        SessionFlush {
+            config,
+            roster: self.roster_writer.clone(),
+            secrets: self.secrets.clone(),
+        }
+    }
+
+    pub(super) fn save_roster(&self, cx: &mut Context<Self>) {
+        self.roster_writer.stage_save(self.roster.clone());
+        let writer = self.roster_writer.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = writer.flush() {
+                    tracing::error!(%error, "failed to save account roster");
+                }
+            })
+            .detach();
+    }
+
+    fn clear_roster(&self, cx: &mut Context<Self>) {
+        self.roster_writer.stage_clear();
+        let writer = self.roster_writer.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = writer.flush() {
+                    tracing::error!(%error, "failed to clear account roster");
+                }
+            })
+            .detach();
     }
 
     pub fn notice(&self, level: NoticeLevel, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -860,9 +1067,13 @@ impl Session {
         let delay = (expires_at - Utc::now()).to_std().unwrap_or_default();
         let login = login.to_owned();
         let task_login = login.clone();
+        let generation = self.auth_generation;
         let task = cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
+                }
                 session.send_block_tasks.remove(&task_login);
                 let Some(room) = session.rooms.get(&task_login).cloned() else {
                     return;
@@ -948,6 +1159,10 @@ impl Session {
     }
 
     fn load_global_emotes(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.offline_mode {
+            return;
+        }
         let service = self.emote_service.clone();
         let options = self.third_party_options();
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
@@ -997,6 +1212,10 @@ impl Session {
     }
 
     fn request_recent_messages(&mut self, login: &str, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.offline_mode {
+            return;
+        }
         if !self.config.chat.recent_messages_enabled {
             return;
         }
@@ -1100,6 +1319,10 @@ impl Session {
     }
 
     fn load_room_assets(&mut self, login: &str, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.offline_mode {
+            return;
+        }
         let Some(room) = self.rooms.get(login).cloned() else {
             return;
         };
@@ -1458,11 +1681,18 @@ impl Session {
         self.helix = Some(helix.clone());
         self.auth = AuthState::Active;
         self.clear_blocked_users();
+        #[cfg(test)]
+        if self.offline_mode {
+            cx.emit(SessionEvent::AuthChanged);
+            cx.notify();
+            return;
+        }
         self.load_blocked_users(cx);
         self.start_send_connection(cx);
         self.start_eventsub(cx);
         self.schedule_token_refresh(cx);
         self.start_polling(cx);
+        self.refresh_active_profile(helix.clone(), generation, cx);
         cx.emit(SessionEvent::AuthChanged);
         cx.notify();
 
@@ -1524,10 +1754,14 @@ impl Session {
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
+        let generation = self.auth_generation;
         self._poll_task = Some(cx.spawn(
             async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
                 loop {
                     let request = this.update(cx, |session, _| {
+                        if session.auth_generation != generation {
+                            return None;
+                        }
                         let helix = session.helix.clone()?;
                         let logins: Vec<String> = session.rooms.keys().cloned().collect();
                         Some((helix, logins))
@@ -1542,7 +1776,11 @@ impl Session {
                             runtime::spawn(async move { poll_channels(&helix, &logins).await })
                                 .await;
                         if let Ok(poll) = result {
-                            let _ = this.update(cx, |session, cx| session.apply_poll(poll, cx));
+                            let _ = this.update(cx, |session, cx| {
+                                if session.auth_generation == generation {
+                                    session.apply_poll(poll, cx);
+                                }
+                            });
                         }
                     }
                     cx.background_executor().timer(LIVE_POLL_INTERVAL).await;
@@ -1716,6 +1954,7 @@ impl Session {
         let broadcaster_id = room.and_then(|room| room.room_id.clone());
         let self_state = room.and_then(|room| room.self_state.clone());
         let helix = self.helix.clone();
+        let generation = self.auth_generation;
         let login = login.to_owned();
         let raw_input = input.clone();
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
@@ -1736,6 +1975,12 @@ impl Session {
                 execute_chat_command(&input, &context, &helix, &runtime::http()).await
             })
             .await;
+            let same_generation = this
+                .read_with(cx, |session, _| session.auth_generation == generation)
+                .unwrap_or(false);
+            if !same_generation {
+                return SendOutcome::Done;
+            }
             let Ok(result) = result else {
                 return SendOutcome::Feedback {
                     level: NoticeLevel::Error,
@@ -1745,6 +1990,9 @@ impl Session {
             match result {
                 ChatCommandResult::NotHandled => this
                     .update(cx, |session, cx| {
+                        if session.auth_generation != generation {
+                            return SendOutcome::Done;
+                        }
                         session.send_privmsg(&login, &raw_input, None, false, cx)
                     })
                     .unwrap_or(SendOutcome::Done),
@@ -1757,6 +2005,9 @@ impl Session {
                 },
                 ChatCommandResult::Me { text } => this
                     .update(cx, |session, cx| {
+                        if session.auth_generation != generation {
+                            return SendOutcome::Done;
+                        }
                         session.send_privmsg(&login, &text, None, true, cx)
                     })
                     .unwrap_or(SendOutcome::Done),
@@ -1767,9 +2018,18 @@ impl Session {
                     blocked,
                     message,
                 } => {
-                    let _ = this.update(cx, |session, cx| {
-                        session.apply_blocked_change(&user_id, &login, blocked, cx)
-                    });
+                    let applied = this
+                        .update(cx, |session, cx| {
+                            if session.auth_generation != generation {
+                                return false;
+                            }
+                            session.apply_blocked_change(&user_id, &login, blocked, cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !applied {
+                        return SendOutcome::Done;
+                    }
                     SendOutcome::Feedback {
                         level: NoticeLevel::Success,
                         message,
@@ -1789,6 +2049,7 @@ impl Session {
         let Some(room_id) = room.read(cx).room_id.clone() else {
             return;
         };
+        let generation = self.auth_generation;
         let message_id = message_id.to_owned();
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let id = message_id.clone();
@@ -1796,14 +2057,23 @@ impl Session {
                 helix.delete_chat_message(&room_id, &account.id, &id).await
             })
             .await;
-            let _ = this.update(cx, |session, cx| match result {
-                Ok(Ok(())) => {
-                    let config = session.config.clone();
-                    room.update(cx, |room, cx| room.mark_deleted(&message_id, &config, cx));
-                    session.emit_notice(NoticeLevel::Success, "Message deleted.", cx);
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
                 }
-                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
-                Err(_) => session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx),
+                match result {
+                    Ok(Ok(())) => {
+                        let config = session.config.clone();
+                        room.update(cx, |room, cx| room.mark_deleted(&message_id, &config, cx));
+                        session.emit_notice(NoticeLevel::Success, "Message deleted.", cx);
+                    }
+                    Ok(Err(error)) => {
+                        session.emit_notice(NoticeLevel::Error, error.to_string(), cx)
+                    }
+                    Err(_) => {
+                        session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx)
+                    }
+                }
             });
         })
         .detach();
@@ -1833,6 +2103,7 @@ impl Session {
             self.emit_notice(NoticeLevel::Error, "Channel is still connecting.", cx);
             return Task::ready(());
         };
+        let generation = self.auth_generation;
         let user_id = user_id.to_owned();
         let success = match action {
             ModerationAction::Timeout(_) => format!("Timed out {display_name}."),
@@ -1858,10 +2129,19 @@ impl Session {
                 }
             })
             .await;
-            let _ = this.update(cx, |session, cx| match result {
-                Ok(Ok(())) => session.emit_notice(NoticeLevel::Success, success, cx),
-                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
-                Err(_) => session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx),
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok(())) => session.emit_notice(NoticeLevel::Success, success, cx),
+                    Ok(Err(error)) => {
+                        session.emit_notice(NoticeLevel::Error, error.to_string(), cx)
+                    }
+                    Err(_) => {
+                        session.emit_notice(NoticeLevel::Error, "Moderation action failed.", cx)
+                    }
+                }
             });
         })
     }
@@ -1892,6 +2172,7 @@ impl Session {
             );
             return Task::ready(());
         }
+        let generation = self.auth_generation;
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let result = runtime::spawn(async move {
                 helix
@@ -1899,11 +2180,20 @@ impl Session {
                     .await
             })
             .await;
-            let _ = this.update(cx, |session, cx| match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
-                Err(_) => {
-                    session.emit_notice(NoticeLevel::Error, "Could not update chat settings.", cx)
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        session.emit_notice(NoticeLevel::Error, error.to_string(), cx)
+                    }
+                    Err(_) => session.emit_notice(
+                        NoticeLevel::Error,
+                        "Could not update chat settings.",
+                        cx,
+                    ),
                 }
             });
         })
@@ -1933,6 +2223,7 @@ impl Session {
             );
             return Task::ready(());
         }
+        let generation = self.auth_generation;
         let id = held.id.clone();
         let message_id = held.message.id.clone();
         let fallback = if allow {
@@ -1947,17 +2238,24 @@ impl Session {
                     .await
             })
             .await;
-            let _ = this.update(cx, |session, cx| match result {
-                Ok(Ok(())) => {
-                    let status = if allow {
-                        AutomodHeldStatus::Approved
-                    } else {
-                        AutomodHeldStatus::Denied
-                    };
-                    room.update(cx, |room, cx| room.resolve_automod(&id, status, cx));
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation != generation {
+                    return;
                 }
-                Ok(Err(error)) => session.emit_notice(NoticeLevel::Error, error.to_string(), cx),
-                Err(_) => session.emit_notice(NoticeLevel::Error, fallback, cx),
+                match result {
+                    Ok(Ok(())) => {
+                        let status = if allow {
+                            AutomodHeldStatus::Approved
+                        } else {
+                            AutomodHeldStatus::Denied
+                        };
+                        room.update(cx, |room, cx| room.resolve_automod(&id, status, cx));
+                    }
+                    Ok(Err(error)) => {
+                        session.emit_notice(NoticeLevel::Error, error.to_string(), cx)
+                    }
+                    Err(_) => session.emit_notice(NoticeLevel::Error, fallback, cx),
+                }
             });
         })
     }
@@ -1974,6 +2272,7 @@ impl Session {
         let Some(helix) = self.helix.clone() else {
             return Task::ready(None);
         };
+        let generation = self.auth_generation;
         cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let lookup = login.clone();
             let result =
@@ -1988,11 +2287,13 @@ impl Session {
                 Err(_) => return None,
             };
             let _ = this.update(cx, |session, _| {
-                session.resolved_profile_ids.insert(user.id.clone());
-                session
-                    .broadcaster_profiles
-                    .insert(user.id.clone(), (*user).clone());
                 session.user_cache.insert(login, user.clone());
+                if session.auth_generation == generation {
+                    session.resolved_profile_ids.insert(user.id.clone());
+                    session
+                        .broadcaster_profiles
+                        .insert(user.id.clone(), (*user).clone());
+                }
             });
             Some(user)
         })
@@ -2036,7 +2337,8 @@ impl Session {
         {
             return Task::ready(Err("Sign in again to search channels you follow.".into()));
         }
-        cx.spawn(async move |_: WeakEntity<Session>, _: &mut AsyncApp| {
+        let generation = self.auth_generation;
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let result = runtime::spawn(async move {
                 let channels = helix.get_followed_channels(&account.id, None).await?;
                 let streams = helix
@@ -2061,6 +2363,12 @@ impl Session {
                 })
             })
             .await;
+            let same_generation = this
+                .read_with(cx, |session, _| session.auth_generation == generation)
+                .unwrap_or(false);
+            if !same_generation {
+                return Err("Account changed.".into());
+            }
             match result {
                 Ok(Ok(follows)) => Ok(follows),
                 Ok(Err(error)) => Err(error.to_string()),
@@ -2128,9 +2436,53 @@ async fn poll_channels(helix: &HelixClient, logins: &[String]) -> ChannelPoll {
 
 #[cfg(test)]
 mod tests {
-    use peepochat_config::{ConfigStore, create_default_config};
+    use std::time::Instant;
 
-    use super::ConfigWriter;
+    use peepochat_config::{ConfigStore, TwitchAccount, create_default_config, ops};
+    use peepochat_irc::send::SendBlockKind;
+    use peepochat_model::{SelfChatState, TwitchUser};
+    use peepochat_twitch::auth::{TokenSet, ValidatedToken};
+
+    use super::roster::AccountRosterStore;
+    use super::secrets::AccountSecrets;
+    use super::{
+        AuthState, ComposerNotice, ComposerNoticeKind, ConfigWriter, PendingSend, SavedAccount,
+        SendBlock, Session,
+    };
+    use crate::runtime;
+
+    fn login_fixture(
+        id: &str,
+        login: &str,
+        display_name: &str,
+        access_token: &str,
+        refresh_token: Option<&str>,
+    ) -> (TokenSet, ValidatedToken, Option<TwitchUser>) {
+        (
+            TokenSet {
+                access_token: access_token.into(),
+                refresh_token: refresh_token.map(str::to_owned),
+                expires_in: Some(3600),
+                scopes: vec!["chat:read".into(), "chat:edit".into()],
+            },
+            ValidatedToken {
+                client_id: "client-id".into(),
+                login: login.into(),
+                user_id: id.into(),
+                expires_in: 3600,
+                scopes: vec!["chat:read".into(), "chat:edit".into()],
+            },
+            Some(TwitchUser {
+                id: id.into(),
+                login: login.into(),
+                display_name: display_name.into(),
+                profile_image_url: format!("https://example.com/{login}.png"),
+                description: String::new(),
+                broadcaster_type: String::new(),
+                created_at: None,
+            }),
+        )
+    }
 
     #[test]
     fn config_writer_flushes_only_the_latest_staged_config() {
@@ -2149,5 +2501,336 @@ mod tests {
 
         let loaded = ConfigStore::new(dir.path().to_path_buf()).load();
         assert_eq!(loaded.twitch.active_channel_login, "second");
+    }
+
+    #[test]
+    fn config_writer_persists_account_without_access_token() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let writer = ConfigWriter::new(store.clone());
+
+        let mut config = create_default_config();
+        config.twitch.account = Some(TwitchAccount {
+            id: "1".into(),
+            login: "alice".into(),
+            display_name: "Alice".into(),
+            profile_image_url: "https://example.com/alice.png".into(),
+            banner_image_url: String::new(),
+            access_token: "super-secret-token".into(),
+            client_id: "cid".into(),
+            scopes: vec!["chat:read".into()],
+            access_token_expires_at: Some(1_800_000_000_000.0),
+        });
+
+        writer.stage(config);
+        writer.flush().expect("flush");
+
+        let raw = std::fs::read_to_string(store.primary_path()).unwrap();
+        assert!(!raw.contains("super-secret-token"));
+        let loaded = store.load();
+        let account = loaded.twitch.account.expect("account preserved");
+        assert_eq!(account.id, "1");
+        assert_eq!(account.access_token, "");
+    }
+
+    #[gpui_kit::test]
+    fn complete_login_upserts_and_relogin_keeps_position_and_clears_expired(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            cx.update(|cx| Session::offline(dir.path().into(), create_default_config(), cx));
+
+        session.update(cx, |session, cx| {
+            let (t, v, u) = login_fixture("1", "alice", "Alice", "tok-a", Some("ref-a"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("2", "bob", "Bob", "tok-b", Some("ref-b"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("3", "charlie", "Charlie", "tok-c", Some("ref-c"));
+            session.complete_login(t, v, u, cx);
+
+            assert_eq!(session.active_account_id(), Some("3"));
+            assert!(session.roster.set_expired("2", true));
+            assert!(session.saved_accounts()[1].expired);
+
+            let (t, v, u) = login_fixture("2", "bob", "Bobby", "tok-b2", Some("ref-b2"));
+            session.complete_login(t, v, u, cx);
+
+            assert_eq!(session.active_account_id(), Some("2"));
+            assert_eq!(session.auth(), &AuthState::Active);
+            assert_eq!(
+                session.saved_accounts(),
+                vec![
+                    SavedAccount {
+                        id: "1".into(),
+                        login: "alice".into(),
+                        display_name: "Alice".into(),
+                        profile_image_url: "https://example.com/alice.png".into(),
+                        expired: false,
+                    },
+                    SavedAccount {
+                        id: "2".into(),
+                        login: "bob".into(),
+                        display_name: "Bobby".into(),
+                        profile_image_url: "https://example.com/bob.png".into(),
+                        expired: false,
+                    },
+                    SavedAccount {
+                        id: "3".into(),
+                        login: "charlie".into(),
+                        display_name: "Charlie".into(),
+                        profile_image_url: "https://example.com/charlie.png".into(),
+                        expired: false,
+                    },
+                ]
+            );
+        });
+
+        let secrets = session.read_with(cx, |session, _| session.secrets.clone());
+        assert_eq!(
+            futures::executor::block_on(secrets.get("1".into())).unwrap(),
+            Some(AccountSecrets {
+                access_token: "tok-a".into(),
+                refresh_token: Some("ref-a".into()),
+            })
+        );
+        assert_eq!(
+            futures::executor::block_on(secrets.get("2".into())).unwrap(),
+            Some(AccountSecrets {
+                access_token: "tok-b2".into(),
+                refresh_token: Some("ref-b2".into()),
+            })
+        );
+        assert_eq!(
+            futures::executor::block_on(secrets.get("3".into())).unwrap(),
+            Some(AccountSecrets {
+                access_token: "tok-c".into(),
+                refresh_token: Some("ref-c".into()),
+            })
+        );
+    }
+
+    #[gpui_kit::test]
+    fn switch_account_clears_per_room_account_state_and_handles_noop_and_rapid_switches(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = ops::set_active_channel(&create_default_config(), "channel");
+        let session = cx.update(|cx| Session::offline(dir.path().into(), config, cx));
+
+        session.update(cx, |session, cx| {
+            let (t, v, u) = login_fixture("1", "alice", "Alice", "tok-a", Some("ref-a"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("2", "bob", "Bob", "tok-b", Some("ref-b"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("3", "charlie", "Charlie", "tok-c", Some("ref-c"));
+            session.complete_login(t, v, u, cx);
+
+            let room = session.room("channel").unwrap();
+            room.update(cx, |room, cx| {
+                room.apply_self_state(
+                    SelfChatState {
+                        channel: "channel".into(),
+                        room_id: Some("10".into()),
+                        display_name: "Charlie".into(),
+                        badges: Vec::new(),
+                        color: None,
+                        is_moderator: true,
+                        is_broadcaster: false,
+                        is_subscriber: false,
+                        is_vip: false,
+                    },
+                    cx,
+                );
+                room.set_pending_send(Some(PendingSend {
+                    composed: "hi".into(),
+                    sent_text: "hi".into(),
+                    is_action: false,
+                    reply: None,
+                    sent_at: Instant::now(),
+                }));
+                room.set_send_block(
+                    Some(SendBlock {
+                        kind: SendBlockKind::Ban,
+                        message: "banned".into(),
+                        expires_at: None,
+                    }),
+                    cx,
+                );
+                room.push_composer_notice(
+                    ComposerNotice::new("channel:modes:Slow mode", "Slow mode"),
+                    cx,
+                );
+                room.push_composer_notice(
+                    ComposerNotice::new("timeout-1", "Timed out").kind(ComposerNoticeKind::Timeout),
+                    cx,
+                );
+                room.push_composer_notice(
+                    ComposerNotice::new("automod-1", "Held").kind(ComposerNoticeKind::AutomodHold),
+                    cx,
+                );
+                room.push_local_composer_notice(
+                    "rejected",
+                    "Rejected",
+                    ComposerNoticeKind::General,
+                    cx,
+                );
+            });
+
+            let gen_before = session.auth_generation;
+            session.switch_account("3", cx);
+            assert_eq!(session.auth_generation, gen_before);
+            session.switch_account("unknown", cx);
+            assert_eq!(session.auth_generation, gen_before);
+
+            session.switch_account("1", cx);
+            let gen_after_first = session.auth_generation;
+            assert!(gen_after_first > gen_before);
+            assert_eq!(session.active_account_id(), Some("1"));
+            assert_eq!(session.auth(), &AuthState::Validating);
+
+            let room_ref = room.read(cx);
+            assert!(room_ref.self_state.is_none());
+            assert!(room_ref.pending_send.is_none());
+            assert!(room_ref.send_block.is_none());
+            assert_eq!(room_ref.composer_notices.len(), 1);
+            assert_eq!(
+                room_ref.composer_notices.front().unwrap().id,
+                "channel:modes:Slow mode"
+            );
+
+            session.switch_account("2", cx);
+            assert!(session.auth_generation > gen_after_first);
+            assert_eq!(session.active_account_id(), Some("2"));
+            assert_eq!(session.auth(), &AuthState::Validating);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_active_picks_next_then_previous_then_logged_out(cx: &mut gpui_kit::TestAppContext) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            cx.update(|cx| Session::offline(dir.path().into(), create_default_config(), cx));
+
+        session.update(cx, |session, cx| {
+            let (t, v, u) = login_fixture("1", "alice", "Alice", "tok-a", Some("ref-a"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("2", "bob", "Bob", "tok-b", Some("ref-b"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("3", "charlie", "Charlie", "tok-c", Some("ref-c"));
+            session.complete_login(t, v, u, cx);
+
+            session.switch_account("1", cx);
+            assert_eq!(session.active_account_id(), Some("1"));
+
+            session.remove_account("2", cx);
+            assert_eq!(session.active_account_id(), Some("1"));
+            let ids: Vec<String> = session.saved_accounts().into_iter().map(|a| a.id).collect();
+            assert_eq!(ids, vec!["1", "3"]);
+
+            let (t, v, u) = login_fixture("4", "dana", "Dana", "tok-d", Some("ref-d"));
+            session.complete_login(t, v, u, cx);
+            session.switch_account("1", cx);
+
+            session.remove_account("1", cx);
+            assert_eq!(session.active_account_id(), Some("3"));
+            assert_eq!(session.auth(), &AuthState::Validating);
+
+            session.switch_account("4", cx);
+            session.logout(cx);
+            assert_eq!(session.active_account_id(), Some("3"));
+            assert_eq!(session.auth(), &AuthState::Validating);
+
+            session.logout(cx);
+            assert_eq!(session.active_account_id(), None);
+            assert_eq!(session.auth(), &AuthState::LoggedOut);
+            assert!(session.saved_accounts().is_empty());
+        });
+
+        let secrets = session.read_with(cx, |session, _| session.secrets.clone());
+        for id in ["1", "2", "3", "4"] {
+            assert_eq!(
+                futures::executor::block_on(secrets.get(id.into())).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn restore_config_keeps_current_account_and_delete_all_data_clears_all_accounts(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            cx.update(|cx| Session::offline(dir.path().into(), create_default_config(), cx));
+
+        session.update(cx, |session, cx| {
+            let (t, v, u) = login_fixture("1", "alice", "Alice", "tok-a", Some("ref-a"));
+            session.complete_login(t, v, u, cx);
+            let (t, v, u) = login_fixture("2", "bob", "Bob", "tok-b", Some("ref-b"));
+            session.complete_login(t, v, u, cx);
+
+            let mut backup = ops::set_active_channel(&create_default_config(), "restored_chan");
+            backup.twitch.account = Some(TwitchAccount {
+                id: "999".into(),
+                login: "stranger".into(),
+                display_name: "Stranger".into(),
+                profile_image_url: String::new(),
+                banner_image_url: String::new(),
+                access_token: String::new(),
+                client_id: String::new(),
+                scopes: Vec::new(),
+                access_token_expires_at: None,
+            });
+            session.restore_config(backup, cx);
+
+            assert_eq!(session.active_account_id(), Some("2"));
+            assert_eq!(
+                session.account().map(|a| a.access_token.as_str()),
+                Some("tok-b")
+            );
+            assert_eq!(session.auth(), &AuthState::Active);
+            assert_eq!(
+                session.config().twitch.active_channel_login,
+                "restored_chan"
+            );
+
+            session.delete_all_data(cx);
+            assert_eq!(session.active_account_id(), None);
+            assert_eq!(session.auth(), &AuthState::LoggedOut);
+            assert!(session.saved_accounts().is_empty());
+
+            let mut backup_while_logged_out = create_default_config();
+            backup_while_logged_out.twitch.account = Some(TwitchAccount {
+                id: "999".into(),
+                login: "stranger".into(),
+                display_name: "Stranger".into(),
+                profile_image_url: String::new(),
+                banner_image_url: String::new(),
+                access_token: "ignored".into(),
+                client_id: String::new(),
+                scopes: Vec::new(),
+                access_token_expires_at: None,
+            });
+            session.restore_config(backup_while_logged_out, cx);
+            assert_eq!(session.active_account_id(), None);
+            assert_eq!(session.auth(), &AuthState::LoggedOut);
+        });
+
+        cx.run_until_parked();
+        let secrets = session.read_with(cx, |session, _| session.secrets.clone());
+        assert_eq!(
+            futures::executor::block_on(secrets.get("1".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            futures::executor::block_on(secrets.get("2".into())).unwrap(),
+            None
+        );
+        assert!(!AccountRosterStore::new(dir.path().to_path_buf()).exists());
     }
 }

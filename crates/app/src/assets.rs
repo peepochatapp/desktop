@@ -80,6 +80,8 @@ gpui_kit::assets::icon_assets!(
         Ungroup,
         Unlink2,
         Upload,
+        UserCog,
+        UserPlus,
         UserX,
         Users,
         X,

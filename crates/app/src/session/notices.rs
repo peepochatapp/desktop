@@ -95,6 +95,14 @@ impl ComposerNotices {
         self.queue.retain(|entry| entry.kind != kind);
         self.queue.len() != before
     }
+
+    pub fn dismiss_account_notices(&mut self) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|entry| {
+            entry.kind == ComposerNoticeKind::General && !entry.id.starts_with("rejected:")
+        });
+        self.queue.len() != before
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

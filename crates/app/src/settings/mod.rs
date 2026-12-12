@@ -1,3 +1,4 @@
+mod accounts;
 mod appearance;
 mod chat;
 mod data;
@@ -21,6 +22,7 @@ use peepochat_config::{
 };
 
 use crate::chat::row::lucide;
+use crate::dialogs::login::LoginDialog;
 use crate::runtime;
 use crate::session::{NoticeLevel, Session};
 use crate::shell::{Workspace, hotkeys::ToggleSettings};
@@ -32,8 +34,10 @@ use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::toast::ToastLayer;
 use crate::windows::WindowFrame;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Category {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsPage {
+    Accounts,
+    #[default]
     Appearance,
     Chat,
     Users,
@@ -41,44 +45,50 @@ enum Category {
     Data,
 }
 
-impl Category {
-    const ALL: [Category; 5] = [
-        Category::Appearance,
-        Category::Chat,
-        Category::Users,
-        Category::Notifications,
-        Category::Data,
+impl SettingsPage {
+    const ALL: [SettingsPage; 6] = [
+        SettingsPage::Accounts,
+        SettingsPage::Appearance,
+        SettingsPage::Chat,
+        SettingsPage::Users,
+        SettingsPage::Notifications,
+        SettingsPage::Data,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Category::Appearance => "Appearance",
-            Category::Chat => "Chat",
-            Category::Users => "Users",
-            Category::Notifications => "Notifications",
-            Category::Data => "Data Management",
+            SettingsPage::Accounts => "Accounts",
+            SettingsPage::Appearance => "Appearance",
+            SettingsPage::Chat => "Chat",
+            SettingsPage::Users => "Users",
+            SettingsPage::Notifications => "Notifications",
+            SettingsPage::Data => "Data Management",
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
-            Category::Appearance => "paintbrush",
-            Category::Chat => "message-square",
-            Category::Users => "users",
-            Category::Notifications => "bell",
-            Category::Data => "database",
+            SettingsPage::Accounts => "user-cog",
+            SettingsPage::Appearance => "paintbrush",
+            SettingsPage::Chat => "message-square",
+            SettingsPage::Users => "users",
+            SettingsPage::Notifications => "bell",
+            SettingsPage::Data => "database",
         }
     }
 
     fn description(self) -> &'static str {
         match self {
-            Category::Appearance => "Theme, colors, and the overall look of the client.",
-            Category::Chat => "How chat panes behave and what appears in them.",
-            Category::Users => {
+            SettingsPage::Accounts => {
+                "The Twitch accounts you've signed in with. The active account is used for chatting and moderation."
+            }
+            SettingsPage::Appearance => "Theme, colors, and the overall look of the client.",
+            SettingsPage::Chat => "How chat panes behave and what appears in them.",
+            SettingsPage::Users => {
                 "Nicknames for specific chatters. Nicknames only change what you see; mentions appear normally for everyone else."
             }
-            Category::Notifications => "How indicators and pings behave.",
-            Category::Data => "Back up, restore, or delete your Peepochat data.",
+            SettingsPage::Notifications => "How indicators and pings behave.",
+            SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
         }
     }
 }
@@ -117,7 +127,7 @@ pub struct Settings {
     toasts: Entity<ToastLayer>,
     session: Entity<Session>,
     focus: FocusHandle,
-    category: Category,
+    category: SettingsPage,
     scroll: ScrollHandle,
     select: Option<OpenSelect>,
     select_triggers: HashMap<SelectKind, TriggerBounds>,
@@ -138,6 +148,9 @@ pub struct Settings {
     data_busy: bool,
     confirming_delete: bool,
     data_task: Option<Task<()>>,
+    confirming_remove: Option<String>,
+    login: Option<Entity<LoginDialog>>,
+    closing_login: Option<Entity<LoginDialog>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -155,6 +168,7 @@ impl Settings {
     pub fn new(
         owner: &Entity<Workspace>,
         session: Entity<Session>,
+        page: SettingsPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -298,7 +312,7 @@ impl Settings {
             toasts: cx.new(|_| ToastLayer::default()),
             session,
             focus,
-            category: Category::Appearance,
+            category: page,
             scroll: ScrollHandle::new(),
             select: None,
             select_triggers: HashMap::new(),
@@ -319,6 +333,9 @@ impl Settings {
             data_busy: false,
             confirming_delete: false,
             data_task: None,
+            confirming_remove: None,
+            login: None,
+            closing_login: None,
             _subscriptions: subscriptions,
         }
     }
@@ -393,7 +410,7 @@ impl Settings {
         self.patch(cx, move |config| config.chat.font_family = value);
     }
 
-    fn select_category(&mut self, category: Category, cx: &mut Context<Self>) {
+    fn select_category(&mut self, category: SettingsPage, cx: &mut Context<Self>) {
         if self.category == category {
             return;
         }
@@ -401,13 +418,18 @@ impl Settings {
         self.select = None;
         self.nickname_edit = None;
         self.confirming_delete = false;
+        self.confirming_remove = None;
         self.scroll.set_offset(Point::default());
         cx.notify();
     }
 
+    pub fn show_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.select_category(page, cx);
+    }
+
     #[cfg(test)]
     pub fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(category) = Category::ALL.get(index) {
+        if let Some(category) = SettingsPage::ALL.get(index) {
             self.select_category(*category, cx);
         }
     }
@@ -417,6 +439,10 @@ impl Settings {
             return;
         }
         cx.stop_propagation();
+        if self.login.is_some() {
+            self.close_login(cx);
+            return;
+        }
         if self.select.take().is_some() {
             cx.notify();
             return;
@@ -448,7 +474,7 @@ impl Settings {
     fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let mut rows = div().flex().flex_col().gap(px(2.));
-        for category in Category::ALL {
+        for category in SettingsPage::ALL {
             let selected = self.category == category;
             let selected_bg = palette
                 .primary
@@ -556,11 +582,12 @@ impl Settings {
 
     fn render_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.category {
-            Category::Appearance => self.render_appearance(cx),
-            Category::Chat => self.render_chat(cx),
-            Category::Users => self.render_users(cx),
-            Category::Notifications => self.render_notifications(window, cx),
-            Category::Data => self.render_data(cx),
+            SettingsPage::Accounts => self.render_accounts(cx),
+            SettingsPage::Appearance => self.render_appearance(cx),
+            SettingsPage::Chat => self.render_chat(cx),
+            SettingsPage::Users => self.render_users(cx),
+            SettingsPage::Notifications => self.render_notifications(window, cx),
+            SettingsPage::Data => self.render_data(cx),
         }
     }
 }
@@ -571,6 +598,7 @@ impl Render for Settings {
         let category = self.category;
         let tab = self.render_tab(window, cx);
         let select = self.render_select(cx);
+        let login = self.render_login(window, cx);
         let entrance = motion::Entrance::new(
             motion::presence_progress(motion::presence(
                 SharedString::from(format!("settings-tab-{}", category.label())),
@@ -652,6 +680,7 @@ impl Render for Settings {
                     ),
             )
             .children(select)
+            .children(login)
             .child(self.toasts.clone())
     }
 }

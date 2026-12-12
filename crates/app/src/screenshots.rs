@@ -258,6 +258,19 @@ fn render_screenshots() {
     capture(&mut cx, window, &output, "app-menu-dark");
 
     cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            session.mock_saved_accounts(&["rcwlol", "mysuperdupercoolchatbotaccount", "modalt"], cx)
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_menu(Some(crate::shell::WorkspaceMenu::Account), cx)
+        });
+    });
+    capture(&mut cx, window, &output, "account-menu-dark");
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| workspace.close_menu(cx));
+    });
+
+    cx.update(|cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.close_menu(cx);
             workspace.update_config(cx, |config| {
@@ -498,6 +511,11 @@ fn render_screenshots() {
     cx.update_window(card, |_, window, _| window.remove_window())
         .expect("close user card");
 
+    cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            session.mock_saved_accounts(&["rcwlol", "mysuperdupercoolchatbotaccount", "modalt"], cx)
+        })
+    });
     let _ = cx.update_window(window, |_, window, cx| {
         workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
     });
@@ -505,9 +523,16 @@ fn render_screenshots() {
     let settings = cx
         .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
         .expect("settings window");
-    for (index, name) in ["appearance", "chat", "users", "notifications", "data"]
-        .iter()
-        .enumerate()
+    for (index, name) in [
+        "accounts",
+        "appearance",
+        "chat",
+        "users",
+        "notifications",
+        "data",
+    ]
+    .iter()
+    .enumerate()
     {
         cx.update_window(settings, |_, window, cx| {
             let view = gpui_kit::base::Root::read(window, cx)

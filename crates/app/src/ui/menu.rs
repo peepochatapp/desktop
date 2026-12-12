@@ -34,6 +34,8 @@ pub fn contains(trigger: &TriggerBounds, position: Point<Pixels>) -> bool {
 
 pub struct MenuItem {
     icon: Option<&'static str>,
+    leading: Option<AnyElement>,
+    trailing: Option<AnyElement>,
     label: SharedString,
     destructive: bool,
     disabled: bool,
@@ -47,6 +49,8 @@ impl MenuItem {
     ) -> Self {
         Self {
             icon: None,
+            leading: None,
+            trailing: None,
             label: label.into(),
             destructive: false,
             disabled: false,
@@ -56,6 +60,16 @@ impl MenuItem {
 
     pub fn icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn leading(mut self, element: impl IntoElement) -> Self {
+        self.leading = Some(element.into_any_element());
+        self
+    }
+
+    pub fn trailing(mut self, element: impl IntoElement) -> Self {
+        self.trailing = Some(element.into_any_element());
         self
     }
 
@@ -212,7 +226,9 @@ fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App)
         .when_some(item.icon, |this, icon| {
             this.child(lucide(icon).size(px(16.)).flex_shrink_0().text_color(color))
         })
-        .child(div().min_w_0().truncate().child(item.label))
+        .children(item.leading)
+        .child(div().flex_1().min_w_0().truncate().child(item.label))
+        .children(item.trailing)
         .into_any_element()
 }
 

@@ -822,7 +822,7 @@ impl Workspace {
                 .is_some_and(|room| room.read(cx).has_unread || room.read(cx).has_mention)
         };
         match menu {
-            WorkspaceMenu::Account => self.render_account_card(cx),
+            WorkspaceMenu::Account => self.render_account_menu(cx),
             WorkspaceMenu::App => self.render_app_menu(cx),
             WorkspaceMenu::Channel { login, position } => {
                 let channel = config

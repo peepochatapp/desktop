@@ -1,211 +1,205 @@
 use gpui_kit::{
-    Anchor, AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder, px,
+    Anchor, AnyElement, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder, px,
 };
 
 use super::title_bar::icon_button;
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
-use crate::images::remote_image;
 use crate::session::AuthState;
-use crate::theme::{ActivePalette, mono_font};
-use crate::ui::button::{ButtonSize, ButtonVariant, button};
-use crate::ui::menu::{capture_bounds, popover_at};
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::settings::SettingsPage;
+use crate::theme::ActivePalette;
+use crate::ui::button::surface;
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
+
+const AVATAR_BUTTON: Pixels = px(28.);
+const AVATAR_SIZE: Pixels = px(22.);
+const MENU_AVATAR_SIZE: Pixels = px(20.);
 
 impl Workspace {
     pub(super) fn render_account_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let session = self.session.read(cx);
-        let signed_in = session.config().twitch.account.is_some();
+        let Some(account) = session.account().cloned() else {
+            return icon_button("account-menu-button", "user", false, cx)
+                .app_tooltip(Tooltip::text("Sign in with Twitch"))
+                .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                    workspace.open_login(window, cx)
+                }))
+                .into_any_element();
+        };
         let busy = matches!(session.auth(), AuthState::Validating);
-        let open = signed_in && matches!(self.menu, Some(WorkspaceMenu::Account));
-        icon_button("account-menu-button", "user", false, cx)
+        let expired = matches!(session.auth(), AuthState::Expired);
+        let open = matches!(self.menu, Some(WorkspaceMenu::Account));
+        surface("account-menu-button")
+            .colors(
+                if open {
+                    palette.accent
+                } else {
+                    gpui_kit::transparent_black()
+                },
+                palette.accent,
+            )
             .relative()
-            .when(open, |this| this.bg(palette.accent))
-            .when(busy, |this| this.opacity(0.5))
-            .app_tooltip(Tooltip::text(if signed_in {
-                "Account"
+            .size(AVATAR_BUTTON)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .app_tooltip(Tooltip::text(if expired {
+                "Session expired, switch accounts or sign in again"
             } else {
-                "Sign in with Twitch"
+                "Switch accounts"
             }))
-            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
-                if workspace.config(cx).twitch.account.is_none() {
-                    workspace.open_login(window, cx);
-                } else if matches!(workspace.menu, Some(WorkspaceMenu::Account)) {
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                if matches!(workspace.menu, Some(WorkspaceMenu::Account)) {
                     workspace.close_menu(cx);
                 } else {
                     workspace.set_menu(Some(WorkspaceMenu::Account), cx);
                 }
             }))
             .child(capture_bounds(self.account_bounds.clone()))
+            .child(
+                div()
+                    .when(busy, |this| this.opacity(0.5))
+                    .child(channel_avatar(
+                        &account.login,
+                        Some(&account.profile_image_url),
+                        AVATAR_SIZE,
+                        cx,
+                    )),
+            )
+            .when(expired, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .right(px(1.))
+                        .bottom(px(1.))
+                        .size(px(9.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(palette.sidebar)
+                        .bg(palette.destructive),
+                )
+            })
             .into_any_element()
     }
 
-    pub(super) fn render_account_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_account_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let palette = *cx.palette();
         let anchor = self.account_bounds.get()?;
-        let account = self.config(cx).twitch.account.clone()?;
-        let dismiss = cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
-            if !anchor.contains(&event.position) {
-                workspace.close_menu(cx);
+        let session = self.session.read(cx);
+        let active = session.active_account_id().map(str::to_owned);
+        let accounts = session.saved_accounts();
+        let weak = cx.weak_entity();
+        let dismiss = {
+            let weak = weak.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |workspace, cx| workspace.close_menu(cx));
             }
-        });
-        let banner = (!account.banner_image_url.is_empty()).then(|| {
-            remote_image(account.banner_image_url.clone())
-                .absolute()
-                .inset_0()
-                .size_full()
-                .rounded_t(RADIUS_LG_INNER)
-        });
-        let card = div()
-            .id("account-card")
-            .occlude()
-            .w(px(300.))
-            .overflow_hidden()
-            .tw_rounded_lg()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.popover)
-            .shadow_lg()
-            .on_mouse_down_out(dismiss)
-            .child(
-                div()
-                    .relative()
-                    .h(px(104.))
-                    .overflow_hidden()
-                    .rounded_t(RADIUS_LG_INNER)
-                    .bg(linear_gradient(
-                        135.,
-                        linear_color_stop(palette.primary.opacity(0.45), 0.),
-                        linear_color_stop(palette.background, 1.),
-                    ))
-                    .children(banner)
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        180.,
-                        linear_color_stop(gpui_kit::transparent_black(), 0.3),
-                        linear_color_stop(palette.popover, 1.),
-                    ))),
+        };
+        let mut menu = Menu::new("account-menu", dismiss)
+            .width(px(256.))
+            .trigger(anchor)
+            .entry(MenuEntry::Label("Switch accounts".into()));
+        for account in accounts {
+            let is_active = active.as_deref() == Some(account.id.as_str());
+            let trailing: Option<AnyElement> = if is_active {
+                Some(
+                    lucide("circle-check")
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .text_color(palette.popover_foreground)
+                        .into_any_element(),
+                )
+            } else if account.expired {
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(palette.destructive)
+                        .child("Expired")
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+            let switch = {
+                let weak = weak.clone();
+                let id = account.id.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |workspace, cx| {
+                        workspace
+                            .session
+                            .update(cx, |session, cx| session.switch_account(&id, cx))
+                    });
+                }
+            };
+            let mut item =
+                MenuItem::new(account.display_name.clone(), switch).leading(channel_avatar(
+                    &account.login,
+                    Some(&account.profile_image_url),
+                    MENU_AVATAR_SIZE,
+                    cx,
+                ));
+            if let Some(trailing) = trailing {
+                item = item.trailing(trailing);
+            }
+            menu = menu.entry(item);
+        }
+        let manage = {
+            let weak = weak.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |workspace, cx| {
+                    workspace.open_settings_page(SettingsPage::Accounts, window, cx)
+                });
+            }
+        };
+        let logout = {
+            let weak = weak.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |workspace, cx| {
+                    workspace
+                        .session
+                        .update(cx, |session, cx| session.logout(cx))
+                });
+            }
+        };
+        let menu = menu
+            .separator()
+            .entry(
+                MenuItem::new("Manage accounts", manage)
+                    .leading(menu_icon("user-cog", palette.popover_foreground)),
             )
-            .child(
-                div()
-                    .relative()
-                    .mt(px(-40.))
-                    .px_4()
-                    .flex()
-                    .items_end()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_4()
-                            .border_color(palette.popover)
-                            .bg(palette.popover)
-                            .child(channel_avatar(
-                                &account.login,
-                                Some(&account.profile_image_url),
-                                px(64.),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .pb_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .tw_text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.popover_foreground)
-                                    .child(account.display_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(mono_font(cx))
-                                    .tw_text_xs()
-                                    .text_color(palette.muted_foreground)
-                                    .child(account.login.clone()),
-                            ),
-                    ),
+            .entry(
+                MenuItem::new("Log out", logout)
+                    .leading(menu_icon("log-out", palette.destructive))
+                    .destructive(),
             )
-            .child(
-                div()
-                    .m_3()
-                    .p_1()
-                    .flex()
-                    .flex_col()
-                    .tw_rounded_lg()
-                    .bg(palette
-                        .muted
-                        .opacity(if palette.is_dark { 0.5 } else { 0.7 }))
-                    .child(
-                        div()
-                            .px_2()
-                            .pt_1()
-                            .pb_0p5()
-                            .tw_text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.muted_foreground)
-                            .child("Accounts"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1p5()
-                            .tw_rounded_md()
-                            .child(channel_avatar(
-                                &account.login,
-                                Some(&account.profile_image_url),
-                                px(24.),
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .tw_text_sm()
-                                    .text_color(palette.popover_foreground)
-                                    .child(account.display_name.clone()),
-                            )
-                            .child(
-                                lucide("circle-check")
-                                    .size(px(16.))
-                                    .flex_shrink_0()
-                                    .text_color(palette.primary),
-                            ),
-                    )
-                    .child(div().mx_2().my_1().h_px().bg(palette.border))
-                    .child(
-                        button("logout", ButtonVariant::GhostDanger, ButtonSize::Sm, cx)
-                            .w_full()
-                            .justify_start()
-                            .px_2()
-                            .child(lucide("log-out").size(px(14.)))
-                            .child("Log out")
-                            .on_click(cx.listener(|workspace, _, _, cx| {
-                                workspace.menu = None;
-                                workspace
-                                    .session
-                                    .update(cx, |session, cx| session.logout(cx));
-                                cx.notify();
-                            })),
-                    ),
-            );
-        Some(popover_at(
-            point(anchor.left(), anchor.bottom() + px(2.)),
-            Anchor::TopLeft,
-            card.into_any_element(),
+            .render(cx);
+        Some(popup_at(
+            point(anchor.right(), anchor.bottom() + px(2.)),
+            Anchor::TopRight,
+            menu,
         ))
     }
+}
+
+fn menu_icon(name: &'static str, color: gpui_kit::Hsla) -> impl IntoElement {
+    div()
+        .size(MENU_AVATAR_SIZE)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(lucide(name).size(px(16.)).text_color(color))
 }

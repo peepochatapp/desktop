@@ -27,6 +27,7 @@ futures = "0.3.34"
 gpui-kit = "0.13.0"
 image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "jpeg"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 open = "5.4.5"
 parking_lot = "0.12"
 pretty_assertions = "1.4.1"

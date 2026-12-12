@@ -120,9 +120,7 @@ impl Workspace {
                     this.px(LOGO_INSET)
                 }
             })
-            .gap_1()
-            .child(self.render_logo_button(cx))
-            .child(self.render_account_button(cx));
+            .child(self.render_logo_button(cx));
 
         let bell = icon_button(
             "do-not-disturb",
@@ -165,7 +163,8 @@ impl Workspace {
                                     this.pr_1()
                                 }
                             })
-                            .child(bell),
+                            .child(bell)
+                            .child(self.render_account_button(cx)),
                     ),
             )
             .into_any_element()
