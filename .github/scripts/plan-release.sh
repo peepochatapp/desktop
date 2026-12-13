@@ -2,8 +2,10 @@
 # Decides what the Release workflow builds and writes the plan to $GITHUB_OUTPUT.
 #
 # nightly: builds HEAD of the default branch as <target>-nightly.<yyyymmdd>.<run number>. Scheduled
-#   runs skip when nothing landed since the last published nightly. <target> is the workspace
-#   version, or the patch after the latest stable release once that version has shipped.
+#   runs skip when nothing that ships landed since the last published nightly: changes to .github,
+#   Markdown, LICENSE, .gitignore and .env.example and the stable version commits don't count, and
+#   manual runs always build. <target> is the workspace version, or the patch after the latest
+#   stable release once that version has shipped.
 # stable: rebuilds the commit of the latest published nightly, so stable only ships a build nightly
 #   users already ran, as the version that nightly previewed unless VERSION_INPUT overrides it.
 set -euo pipefail
@@ -52,8 +54,25 @@ head_sha="$(git rev-parse HEAD)"
 if [[ $channel == nightly ]]; then
     if [[ $EVENT_NAME == schedule && -n $latest_nightly ]]; then
         nightly_sha="$(git rev-parse "$latest_nightly^{commit}")"
-        if git merge-base --is-ancestor "$head_sha" "$nightly_sha"; then
-            echo "Nothing new since $latest_nightly."
+        release_commit_re='^chore\(release\): v[0-9]+\.[0-9]+\.[0-9]+$'
+        bot_email='41898282+github-actions[bot]@users.noreply.github.com'
+        changed=false
+        if ! git merge-base --is-ancestor "$nightly_sha" "$head_sha"; then
+            echo "$latest_nightly was built from $nightly_sha, which is not on $DEFAULT_BRANCH."
+            changed=true
+        fi
+        while IFS=$'\t' read -r sha email subject; do
+            [[ -z $sha ]] && continue
+            if [[ $email == "$bot_email" && $subject =~ $release_commit_re ]]; then
+                continue
+            fi
+            echo "Shipped files changed in $sha: $subject"
+            changed=true
+        done < <(git log --format=$'%H\t%ae\t%s' "$nightly_sha..$head_sha" -- . \
+            ':(exclude).github/' ':(exclude)*.md' ':(exclude)LICENSE' \
+            ':(exclude).gitignore' ':(exclude).env.example')
+        if [[ $changed != true ]]; then
+            echo "Nothing that ships has changed since $latest_nightly."
             output release false
             exit 0
         fi
