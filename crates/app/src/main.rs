@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod assets;
+mod backup_extras;
 mod chat;
 mod dialogs;
 mod images;
@@ -32,6 +34,7 @@ fn main() -> anyhow::Result<()> {
     runtime::init()?;
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
+        cx.set_app_identity("lol.rcw.peepochat", "Peepochat");
         shell::hotkeys::bind_keys(cx);
         if let Err(error) = cx.text_system().add_fonts(AppAssets::fonts()) {
             tracing::error!(%error, "failed to load bundled fonts");

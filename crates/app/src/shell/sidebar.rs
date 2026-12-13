@@ -447,7 +447,7 @@ impl Workspace {
                         channel.login.clone(),
                         (
                             room.has_unread,
-                            room.has_mention,
+                            session.pings.history.unread.contains_key(&channel.login),
                             live_indicators && room.stream.is_some(),
                         ),
                     ))
@@ -795,17 +795,18 @@ impl Workspace {
     }
 
     fn mark_read(&self, logins: &[String], cx: &mut App) {
-        let session = self.session.read(cx);
-        let rooms: Vec<_> = logins
-            .iter()
-            .filter_map(|login| session.room(login))
-            .collect();
-        for room in rooms {
-            room.update(cx, |room, cx| room.clear_unread(cx));
-        }
+        self.session.update(cx, |session, cx| {
+            for login in logins {
+                session.mark_channel_read(login, cx);
+            }
+        });
     }
 
-    pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_menu(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let weak = cx.weak_entity();
         let dismiss = {
@@ -817,11 +818,14 @@ impl Workspace {
         let config = self.config(cx).clone();
         let session = self.session.read(cx);
         let has_news = |login: &str| {
-            session
-                .room(login)
-                .is_some_and(|room| room.read(cx).has_unread || room.read(cx).has_mention)
+            session.room(login).is_some_and(|room| {
+                room.read(cx).has_unread
+                    || session.pings.history.unread.contains_key(login)
+                    || session.pings.live.unread.contains_key(login)
+            })
         };
         match menu {
+            WorkspaceMenu::Notifications => self.render_notifications(window, cx),
             WorkspaceMenu::Account => self.render_account_menu(cx),
             WorkspaceMenu::App => self.render_app_menu(cx),
             WorkspaceMenu::Channel { login, position } => {
@@ -832,6 +836,28 @@ impl Workspace {
                     .find(|channel| &channel.login == login)?;
                 let label = channel_label(channel);
                 let unread_enabled = is_unread_indicator_enabled_for_channel(&config, login);
+                let live_enabled =
+                    peepochat_config::is_live_notifications_enabled_for_channel(&config, login);
+                let toggle_live = {
+                    let weak = weak.clone();
+                    let key = login.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.update_config(cx, |config| {
+                                let mut next = config.clone();
+                                if let Some(entry) = next
+                                    .twitch
+                                    .channels
+                                    .iter_mut()
+                                    .find(|entry| entry.login == key)
+                                {
+                                    entry.live_notifications_enabled = Some(!live_enabled);
+                                }
+                                next
+                            });
+                        });
+                    }
+                };
                 let split_view = is_split_view_active(&config);
                 let active_login = active_channel_login(&config);
                 let in_active_split = peepochat_config::active_split(&config)
@@ -924,6 +950,11 @@ impl Workspace {
                         MenuItem::new("Unread indicator", toggle_unread),
                         unread_enabled,
                     ))
+                    .entry(MenuEntry::Checkbox(
+                        MenuItem::new("Live notifications", toggle_live)
+                            .disabled(!config.highlights.live_indicators_enabled),
+                        live_enabled && config.highlights.live_indicators_enabled,
+                    ))
                     .separator()
                     .entry(
                         MenuItem::new(format!("Remove {label}"), remove)
@@ -941,6 +972,25 @@ impl Workspace {
                     .find(|split| &split.id == split_id)?
                     .clone();
                 let unread_enabled = is_unread_indicator_enabled_for_split(&config, split_id);
+                let live_enabled =
+                    peepochat_config::is_live_notifications_enabled_for_split(&config, split_id);
+                let toggle_live = {
+                    let weak = weak.clone();
+                    let key = split_id.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.update_config(cx, |config| {
+                                let mut next = config.clone();
+                                if let Some(entry) =
+                                    next.layout.splits.iter_mut().find(|entry| entry.id == key)
+                                {
+                                    entry.live_notifications_enabled = Some(!live_enabled);
+                                }
+                                next
+                            });
+                        });
+                    }
+                };
                 let news = split.channels.iter().any(|login| has_news(login));
                 let mark = {
                     let weak = weak.clone();
@@ -1001,6 +1051,11 @@ impl Workspace {
                     .entry(MenuEntry::Checkbox(
                         MenuItem::new("Unread indicator", toggle_unread),
                         unread_enabled,
+                    ))
+                    .entry(MenuEntry::Checkbox(
+                        MenuItem::new("Live notifications", toggle_live)
+                            .disabled(!config.highlights.live_indicators_enabled),
+                        live_enabled && config.highlights.live_indicators_enabled,
                     ))
                     .separator()
                     .entry(MenuItem::new("Ungroup split", ungroup).icon("ungroup"))

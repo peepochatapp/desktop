@@ -37,7 +37,6 @@ pub enum RoomStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomEvent {
-    MessageReceived { mentions_self: bool },
     RoomIdResolved,
     ComposerChanged,
     SendRejected { restore: Box<PendingSend> },
@@ -55,10 +54,10 @@ pub struct Room {
     pub picker: Arc<Vec<EmotePickerPlatform>>,
     pub badges: Arc<BadgeCatalog>,
     pub stream: Option<LiveStream>,
+    pub last_stream_start: Option<Option<peepochat_model::Timestamp>>,
     pub recent_requested: bool,
     pub disconnect_anchor: Option<DisconnectTimelineAnchor>,
     pub has_unread: bool,
-    pub has_mention: bool,
     pub chatters: ChatterIndex,
     pub chatter_colors: Rc<RefCell<IndexMap<String, String>>>,
     pub composer_notices: ComposerNotices,
@@ -106,10 +105,10 @@ impl Room {
             picker: Arc::default(),
             badges: Arc::new(BadgeCatalog::default()),
             stream: None,
+            last_stream_start: None,
             recent_requested: false,
             disconnect_anchor: None,
             has_unread: false,
-            has_mention: false,
             chatters: ChatterIndex::new(),
             chatter_colors: Rc::default(),
             composer_notices: ComposerNotices::default(),
@@ -127,12 +126,10 @@ impl Room {
 
     pub fn push_message(
         &mut self,
-        message: ChatMessage,
+        message: Arc<ChatMessage>,
         self_login: Option<&str>,
-        announce: bool,
         cx: &mut Context<Self>,
-    ) {
-        let mentions_self = self_login.is_some_and(|login| message_mentions(&message, login));
+    ) -> bool {
         if let (Some(pending), Some(login)) = (&self.pending_send, self_login)
             && pending.matches_echo(&message, login)
         {
@@ -140,14 +137,15 @@ impl Room {
         }
         self.chatters.note(sighting(&message));
         self.note_color(&message.user_name, message.color.as_deref());
-        let result = self.timeline.push_live(TimelineItem::chat(message, false));
+        let result = self.timeline.push_live(TimelineItem {
+            entry: TimelineEntry::Chat(message),
+            is_historical: false,
+        });
         if result.added_count == 0 {
-            return;
-        }
-        if announce {
-            cx.emit(RoomEvent::MessageReceived { mentions_self });
+            return false;
         }
         cx.notify();
+        true
     }
 
     fn note_color(&mut self, login: &str, color: Option<&str>) {
@@ -308,20 +306,9 @@ impl Room {
         }
     }
 
-    pub fn mark_unread(&mut self, unread: bool, mention: bool, cx: &mut Context<Self>) {
-        let has_unread = self.has_unread || unread;
-        let has_mention = self.has_mention || mention;
-        if has_unread != self.has_unread || has_mention != self.has_mention {
-            self.has_unread = has_unread;
-            self.has_mention = has_mention;
-            cx.notify();
-        }
-    }
-
-    pub fn clear_unread(&mut self, cx: &mut Context<Self>) {
-        if self.has_unread || self.has_mention {
-            self.has_unread = false;
-            self.has_mention = false;
+    pub fn set_unread(&mut self, unread: bool, cx: &mut Context<Self>) {
+        if self.has_unread != unread {
+            self.has_unread = unread;
             cx.notify();
         }
     }
@@ -416,6 +403,7 @@ impl Room {
     }
 
     pub fn clear_account_state(&mut self, cx: &mut Context<Self>) {
+        self.last_stream_start = None;
         let mut composer_changed = false;
         let mut changed = false;
         if self.self_state.take().is_some() {
@@ -439,60 +427,5 @@ impl Room {
         if changed {
             cx.notify();
         }
-    }
-}
-
-pub fn message_mentions(message: &ChatMessage, login: &str) -> bool {
-    if login.is_empty() || message.user_name.eq_ignore_ascii_case(login) {
-        return false;
-    }
-    if message
-        .reply
-        .as_ref()
-        .is_some_and(|reply| reply.parent_user_name.eq_ignore_ascii_case(login))
-    {
-        return true;
-    }
-    contains_login_word(&message.text, login)
-}
-
-pub fn contains_login_word(text: &str, login: &str) -> bool {
-    let lower = text.to_lowercase();
-    let needle = login.to_lowercase();
-    if needle.is_empty() {
-        return false;
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut search_from = 0;
-    while let Some(found) = lower[search_from..].find(&needle) {
-        let start = search_from + found;
-        let end = start + needle.len();
-        let before_ok = lower[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word(c));
-        let after_ok = lower[end..].chars().next().is_none_or(|c| !is_word(c));
-        if before_ok && after_ok {
-            return true;
-        }
-        search_from = end;
-        if search_from >= lower.len() {
-            break;
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::contains_login_word;
-
-    #[test]
-    fn matches_login_as_whole_word() {
-        assert!(contains_login_word("hey @Forsen hi", "forsen"));
-        assert!(contains_login_word("forsen", "forsen"));
-        assert!(!contains_login_word("forsenE", "forsen"));
-        assert!(!contains_login_word("xforsen", "forsen"));
-        assert!(contains_login_word("a forsen, b", "forsen"));
     }
 }

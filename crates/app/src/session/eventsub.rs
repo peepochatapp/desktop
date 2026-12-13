@@ -192,7 +192,11 @@ impl Session {
                 if !self.config.chat.show_suspicious_activity {
                     return;
                 }
-                if let Some(room) = self.rooms.get(&normalize_login(&channel)).cloned() {
+                let login = normalize_login(&channel);
+                if let Some(room) = self.rooms.get(&login).cloned() {
+                    if !room.read(cx).timeline.contains_id(&message.message.id) {
+                        self.incoming_ping(&login, &message.message, cx);
+                    }
                     room.update(cx, |room, cx| room.upsert_suspicious(message, cx));
                 }
             }

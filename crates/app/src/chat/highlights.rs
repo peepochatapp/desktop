@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use peepochat_config::AppConfig;
@@ -104,9 +105,9 @@ impl PingMatcher {
     }
 }
 
-fn mask_gif_captions(text: &str, gifs: &[ChatGif]) -> String {
+fn mask_gif_captions<'a>(text: &'a str, gifs: &[ChatGif]) -> Cow<'a, str> {
     if gifs.is_empty() {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let mut bytes = text.as_bytes().to_vec();
     for gif in gifs {
@@ -116,7 +117,9 @@ fn mask_gif_captions(text: &str, gifs: &[ChatGif]) -> String {
             bytes[start..end].fill(b' ');
         }
     }
-    String::from_utf8(bytes).unwrap_or_else(|_| text.to_owned())
+    String::from_utf8(bytes)
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(text))
 }
 
 fn is_word_char(c: char) -> bool {

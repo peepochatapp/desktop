@@ -1,3 +1,4 @@
+use gpui_kit::base::TestSupportExt;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -208,6 +209,7 @@ impl RenderOnce for Button {
             .filter(|_| !custom_border)
             .map(|pair| channel("border", pair));
         self.base
+            .test_support()
             .when_some(background, |this, color| this.bg(color))
             .when_some(foreground, |this, color| this.text_color(color))
             .when_some(border, |this, color| this.border_color(color))

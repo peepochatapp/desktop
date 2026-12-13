@@ -17,6 +17,7 @@ actions!(
         ToggleEmotePicker,
         ReloadEmotes,
         FocusComposer,
+        ToggleNotifications,
         ToggleDoNotDisturb,
         SelectSidebarEntry1,
         SelectSidebarEntry2,
@@ -67,6 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("e"), ToggleEmotePicker, None),
         KeyBinding::new(secondary!("r"), ReloadEmotes, None),
         KeyBinding::new(secondary!("l"), FocusComposer, None),
+        KeyBinding::new(secondary!("n"), ToggleNotifications, None),
         KeyBinding::new(secondary!("shift-n"), ToggleDoNotDisturb, None),
         KeyBinding::new(secondary!("1"), SelectSidebarEntry1, None),
         KeyBinding::new(secondary!("2"), SelectSidebarEntry2, None),
@@ -155,6 +157,11 @@ impl Workspace {
                         && let Some(pane) = workspace.target_pane(window, cx)
                     {
                         pane.update(cx, |pane, cx| pane.focus_composer(window, cx));
+                    }
+                }))
+                .on_action(cx.listener(|workspace, _: &ToggleNotifications, _, cx| {
+                    if workspace.surface().is_none() {
+                        workspace.toggle_notifications(cx);
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleDoNotDisturb, _, cx| {

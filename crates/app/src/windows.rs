@@ -141,6 +141,7 @@ pub(crate) mod tests {
         runtime::init().unwrap();
         let session = cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_app_identity("lol.rcw.peepochat", "Peepochat");
             hotkeys::bind_keys(cx);
             UiPrefs::init(UiStateStore::new(dir.path().into()), cx);
             apply_theme(
@@ -174,6 +175,195 @@ pub(crate) mod tests {
         let composer = pane.read_with(cx, |pane, _| pane.composer().clone());
         open_card(&composer, cx);
         (dir, secondary(cx, main))
+    }
+
+    #[gpui_kit::test]
+    fn settings_test_button_posts_a_native_notification(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, _) = workspace(cx);
+        main.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_settings_page(
+                    crate::settings::SettingsPage::Notifications,
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut view = VisualTestContext::from_window(secondary(cx, main), cx);
+        click(&mut view, "test-notification");
+        view.run_until_parked();
+        let notifications = cx.shown_system_notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].title.as_ref(), "Peepochat");
+    }
+
+    #[gpui_kit::test]
+    fn desktop_activation_opens_the_channel_only_for_the_same_account(cx: &mut TestAppContext) {
+        let (_dir, main, _, session) = workspace(cx);
+        for (tag, expected) in [("different:other", "channel"), (":other", "other")] {
+            cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+                tag: tag.into(),
+                action_id: None,
+            });
+            cx.run_until_parked();
+            session.read_with(cx, |session, _| {
+                assert_eq!(session.config().twitch.active_channel_login, expected)
+            });
+        }
+        assert_eq!(cx.windows(), vec![main]);
+    }
+
+    fn seed_pings(session: &Entity<Session>, count: usize, cx: &mut TestAppContext) {
+        session.update(cx, |session, cx| {
+            session.update_config(cx, |current| {
+                let mut config = current.clone();
+                config
+                    .highlights
+                    .pings
+                    .push(peepochat_config::HighlightPingRule {
+                        id: "test".into(),
+                        pattern: "hello".into(),
+                        enabled: true,
+                        notify: true,
+                    });
+                config
+            });
+            let messages = peepochat_irc::recent::parse_recent_chat_messages(
+                &(0..count)
+                    .map(|i| {
+                        format!(
+                            "@id=ping{i} :alice!alice@alice.tmi.twitch.tv PRIVMSG #other :hello"
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                chrono::Utc::now(),
+            );
+            session.record_pings("other", messages.iter(), false, |_, _| {});
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn floating_actions_leave_the_end_of_history_accessible(cx: &mut TestAppContext) {
+        use gpui_kit::{ScrollDelta, ScrollEvent, point, px};
+        let (_dir, main, _, session) = workspace(cx);
+        seed_pings(&session, 60, cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "notifications");
+        view.run_until_parked();
+        let bounds = |view: &mut VisualTestContext, id: &'static str| {
+            view.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id.into())
+                    .unwrap()
+                    .bounds()
+            })
+        };
+        for enabled in [true, false] {
+            let control = bounds(&mut view, "notification-dnd");
+            let position = if enabled {
+                control.center()
+            } else {
+                point(control.right() - px(12.), control.center().y)
+            };
+            view.simulate_click(position, Modifiers::default());
+            view.run_until_parked();
+            assert_eq!(
+                session.read_with(&view.cx, |s, _| s
+                    .config()
+                    .highlights
+                    .do_not_disturb_enabled),
+                enabled
+            );
+        }
+        let read = bounds(&mut view, "read-pings");
+        let trash = bounds(&mut view, "select-delete");
+        click(&mut view, "select-delete");
+        view.run_until_parked();
+        let close = bounds(&mut view, "cancel-selection");
+        assert_eq!(close.left(), trash.left());
+        for selected in [true, false] {
+            click(&mut view, "select-pings");
+            view.run_until_parked();
+            assert_eq!(bounds(&mut view, "cancel-selection"), close);
+            let select = bounds(&mut view, "select-pings");
+            assert_eq!(select.left() - close.right(), px(6.));
+            if selected {
+                let delete = bounds(&mut view, "delete-selected");
+                assert!(select.right() < delete.left());
+                assert_eq!(delete.right(), read.right());
+            }
+        }
+        click(&mut view, "cancel-selection");
+        view.run_until_parked();
+        let position = read.center() - point(px(0.), px(100.));
+        view.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+            ..Default::default()
+        });
+        view.run_until_parked();
+        assert_eq!(bounds(&mut view, "read-pings"), read);
+        assert!(bounds(&mut view, "older-pings").bottom() < read.top());
+        click(&mut view, "older-pings");
+        view.run_until_parked();
+        assert_eq!(
+            session.read_with(&view.cx, |s, _| s.pings.history.rows.len()),
+            60
+        );
+    }
+
+    #[gpui_kit::test]
+    fn notification_menu_marks_read_and_navigates_without_opening_a_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, main, _, session) = workspace(cx);
+        seed_pings(&session, 1, cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "notifications");
+        view.run_until_parked();
+        assert!(session.read_with(&view.cx, |s, _| s.pings.history.rows[0].unread));
+        for width in [820., 720., 980.] {
+            cx.simulate_window_resize(
+                main,
+                gpui_kit::size(gpui_kit::px(width), gpui_kit::px(600.)),
+            );
+            view.run_until_parked();
+        }
+        click(&mut view, "read-pings");
+        view.run_until_parked();
+        assert!(!session.read_with(&view.cx, |s, _| s.pings.history.rows[0].unread));
+        let row = view.update(|window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"navigate".into())
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        view.simulate_mouse_move(row, None, Modifiers::default());
+        view.run_until_parked();
+        click(&mut view, "toggle-read");
+        view.run_until_parked();
+        assert!(session.read_with(&view.cx, |s, _| s.pings.history.rows[0].unread));
+        click(&mut view, "navigate");
+        view.run_until_parked();
+        session.read_with(&view.cx, |s, _| {
+            assert_eq!(s.config().twitch.active_channel_login, "other");
+            assert!(s.pings.history.unread.is_empty());
+        });
+        assert_eq!(cx.windows(), vec![main]);
+        for id in [
+            "notifications",
+            "select-delete",
+            "select-pings",
+            "select-pings",
+            "navigate",
+            "delete-selected",
+        ] {
+            click(&mut view, id);
+            view.run_until_parked();
+        }
+        assert!(session.read_with(&view.cx, |s, _| s.pings.history.rows.is_empty()));
     }
 
     #[gpui_kit::test]

@@ -30,6 +30,8 @@ gpui_kit::assets::icon_assets!(
         ArrowRightLeft,
         AtSign,
         BellOff,
+        BellRing,
+        Music2,
         CalendarDays,
         CheckCheck,
         CircleDot,
@@ -66,6 +68,7 @@ gpui_kit::assets::icon_assets!(
         Radio,
         RefreshCcw,
         Reply,
+        RotateCcw,
         RotateCcwClock,
         Save,
         ScrollText,
@@ -77,6 +80,7 @@ gpui_kit::assets::icon_assets!(
         Sword,
         Trash,
         Type,
+        Undo2,
         Ungroup,
         Unlink2,
         Upload,
@@ -84,6 +88,7 @@ gpui_kit::assets::icon_assets!(
         UserPlus,
         UserX,
         Users,
+        Volume2,
         X,
     ]
 );

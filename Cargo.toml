@@ -21,6 +21,7 @@ peepochat-emotes = { path = "crates/emotes" }
 
 anyhow = "1.0.105"
 async-channel = "2.5.0"
+base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 dirs = "6"
 futures = "0.3.34"
@@ -33,6 +34,8 @@ pretty_assertions = "1.4.1"
 rand = "0.9"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "query", "form"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "flac", "mp3", "mp4", "vorbis"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tempfile = "3.27.0"

@@ -1,17 +1,16 @@
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use crate::backup_extras::{clear_extras, load_extras, save_extras};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, ExternalPaths, FontWeight, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 use peepochat_config::{
-    BackupExtras, BackupPreview, BackupPreviewSidebarItem, export_config_backup,
-    format_backup_meta, merge_restored_config, parse_backup_payload, parse_backup_preview,
+    BackupPreview, BackupPreviewSidebarItem, export_config_backup, format_backup_meta,
+    merge_restored_config, parse_backup_payload, parse_backup_preview,
 };
-use serde_json::{Value, json};
 
 use super::widgets::{icon_tile, row_text, section, tab};
 use super::{PendingImport, Settings};
@@ -23,7 +22,6 @@ use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, surfac
 use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 use crate::ui_state::{UiPrefs, UiState};
 
-const BACKUP_EXTRAS_FILE_NAME: &str = "backup-extras.json";
 const MAX_VISIBLE_SIDEBAR_ITEMS: usize = 6;
 
 const INCLUDED_IN_BACKUP: [(&str, &str, &str); 3] = [
@@ -43,53 +41,6 @@ const INCLUDED_IN_BACKUP: [(&str, &str, &str); 3] = [
         "Appearance, chat, and notification settings.",
     ),
 ];
-
-fn extras_path(dir: &Path) -> PathBuf {
-    dir.join(BACKUP_EXTRAS_FILE_NAME)
-}
-
-fn load_extras(dir: &Path) -> BackupExtras {
-    let Some(value) = fs::read(extras_path(dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
-        return BackupExtras::default();
-    };
-    BackupExtras {
-        embedded_sounds: value
-            .get("embeddedSounds")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        tts: value.get("tts").filter(|tts| tts.is_object()).cloned(),
-    }
-}
-
-fn save_extras(dir: &Path, extras: &BackupExtras) -> io::Result<()> {
-    if extras.embedded_sounds.is_empty() && extras.tts.is_none() {
-        return clear_extras(dir);
-    }
-    fs::create_dir_all(dir)?;
-    let payload = serde_json::to_vec_pretty(&json!({
-        "embeddedSounds": extras.embedded_sounds,
-        "tts": extras.tts,
-    }))
-    .map_err(io::Error::other)?;
-    let temp = dir.join(format!("{BACKUP_EXTRAS_FILE_NAME}.tmp"));
-    {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-    }
-    fs::rename(&temp, extras_path(dir))
-}
-
-fn clear_extras(dir: &Path) -> io::Result<()> {
-    match fs::remove_file(extras_path(dir)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
 
 fn backup_file_name() -> String {
     format!(
@@ -257,7 +208,7 @@ impl Settings {
             let result = match path {
                 Some(path) => Some(
                     cx.background_spawn(async move {
-                        let extras = load_extras(&runtime::config_dir());
+                        let extras = load_extras(&runtime::config_dir())?;
                         let payload = export_config_backup(&config, runtime::APP_VERSION, &extras);
                         fs::write(&path, payload)
                     })
@@ -353,6 +304,7 @@ impl Settings {
         let merged =
             merge_restored_config(parsed.config, self.config(cx), &runtime::twitch_client_id());
         let extras = parsed.extras;
+        let names = super::notifications::sound_names(&extras);
         self.data_busy = true;
         cx.notify();
         self.data_task = Some(cx.spawn(async move |this, cx| {
@@ -367,6 +319,7 @@ impl Settings {
                 dialog
                     .session
                     .update(cx, |session, cx| session.restore_config(merged, cx));
+                dialog.sound_names = names;
                 dialog.pending_import = None;
                 dialog.notice(NoticeLevel::Success, "Your backup has been restored.", cx);
                 cx.notify();
@@ -739,23 +692,6 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn extras_round_trip_and_clear() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        assert_eq!(load_extras(dir.path()), BackupExtras::default());
-        let extras = BackupExtras {
-            embedded_sounds: vec![
-                json!({"id": "a", "name": "ping", "mimeType": "audio/mpeg", "data": "AA=="}),
-            ],
-            tts: Some(json!({"assignments": [{"login": "bob"}], "soundEffects": []})),
-        };
-        save_extras(dir.path(), &extras).expect("save");
-        assert_eq!(load_extras(dir.path()), extras);
-        save_extras(dir.path(), &BackupExtras::default()).expect("clear");
-        assert!(!extras_path(dir.path()).exists());
-        clear_extras(dir.path()).expect("clear missing");
-    }
 
     #[test]
     fn backup_file_name_has_date() {

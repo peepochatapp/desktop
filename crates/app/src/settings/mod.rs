@@ -87,7 +87,7 @@ impl SettingsPage {
             SettingsPage::Users => {
                 "Nicknames for specific chatters. Nicknames only change what you see; mentions appear normally for everyone else."
             }
-            SettingsPage::Notifications => "How indicators and pings behave.",
+            SettingsPage::Notifications => "How indicators, pings, and notifications behave.",
             SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
         }
     }
@@ -145,6 +145,7 @@ pub struct Settings {
     ping_inputs: HashMap<String, PingInput>,
     pending_ping_reset: Option<String>,
     pending_import: Option<PendingImport>,
+    sound_names: HashMap<String, String>,
     data_busy: bool,
     confirming_delete: bool,
     data_task: Option<Task<()>>,
@@ -173,6 +174,25 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = session.read(cx).config().clone();
+        if config.highlights.ping_sound_custom_id.is_some()
+            || config.highlights.live_sound_custom_id.is_some()
+        {
+            cx.spawn(async move |this, cx| {
+                let names = cx
+                    .background_spawn(async {
+                        notifications::sound_names(
+                            &crate::backup_extras::load_extras(&crate::runtime::config_dir())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |dialog, cx| {
+                    dialog.sound_names.extend(names);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -330,6 +350,7 @@ impl Settings {
             ping_inputs: HashMap::new(),
             pending_ping_reset: None,
             pending_import: None,
+            sound_names: HashMap::new(),
             data_busy: false,
             confirming_delete: false,
             data_task: None,

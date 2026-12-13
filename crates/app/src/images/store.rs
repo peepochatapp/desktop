@@ -338,6 +338,36 @@ async fn load_image(url: &str, disk_dir: &Path) -> anyhow::Result<DecodedImage> 
     }
 }
 
+pub async fn notification_icon(url: &str) -> anyhow::Result<PathBuf> {
+    let dir = runtime::cache_dir().join("images");
+    let key = cache_key(url);
+    let output = dir.join(format!("{key}.png"));
+    if tokio::fs::try_exists(&output).await? {
+        return Ok(output);
+    }
+    let bytes = match tokio::fs::read(dir.join(key)).await {
+        Ok(bytes) => bytes,
+        Err(_) => download(url).await?,
+    };
+    let png = tokio::task::spawn_blocking(move || icon_png(&bytes)).await??;
+    write_atomic(&dir, &output, &png).await?;
+    Ok(output)
+}
+
+fn icon_png(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    let mut png = std::io::Cursor::new(Vec::new());
+    reader
+        .decode()?
+        .thumbnail(128, 128)
+        .write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
+}
+
 async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
     let mut response = runtime::http().get(url).send().await?.error_for_status()?;
     if let Some(length) = response.content_length()
@@ -393,6 +423,18 @@ fn prune_disk_cache(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_icons_preserve_color_and_bound_size() {
+        let input = image::RgbaImage::from_pixel(256, 256, image::Rgba([235, 10, 77, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        input.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let png = icon_png(bytes.get_ref()).unwrap();
+        let icon = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(icon.dimensions(), (128, 128));
+        assert_eq!(icon.get_pixel(0, 0), input.get_pixel(0, 0));
+        assert!(icon_png(b"invalid").is_err());
+    }
 
     #[test]
     fn cache_keys_are_stable_and_distinct() {

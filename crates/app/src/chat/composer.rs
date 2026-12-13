@@ -137,7 +137,6 @@ impl Composer {
                         RoomEvent::SendRejected { restore } => {
                             this.restore_rejected((**restore).clone(), window, cx)
                         }
-                        RoomEvent::MessageReceived { .. } => {}
                     },
                 ),
             ];

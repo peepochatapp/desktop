@@ -1,17 +1,22 @@
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use peepochat_config::{HIGHLIGHT_PING_PATTERN_MAX_LENGTH, HighlightPingRule, truncate_utf16};
 
 use super::widgets::{SwitchRow, group, row_text, section, tab};
 use super::{PingInput, Settings, patch_config, toggle};
+use crate::alerts::{self, Kind};
+use crate::backup_extras::{load_extras, save_extras};
+use crate::chat::row::lucide;
 use crate::session::NoticeLevel;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, icon_button};
-use crate::ui::text::TailwindText;
+use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 fn create_ping_rule_id() -> String {
     format!("ping-{}", uuid::Uuid::new_v4())
@@ -21,7 +26,210 @@ fn clamp_pattern(pattern: &str) -> String {
     truncate_utf16(pattern, HIGHLIGHT_PING_PATTERN_MAX_LENGTH).to_owned()
 }
 
+pub(super) fn sound_names(
+    extras: &peepochat_config::BackupExtras,
+) -> std::collections::HashMap<String, String> {
+    extras
+        .embedded_sounds
+        .iter()
+        .filter_map(|item| {
+            Some((
+                item["id"].as_str()?.to_owned(),
+                item["name"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 impl Settings {
+    fn change_sound(&mut self, kind: Kind, reset: bool, cx: &mut Context<Self>) {
+        if self.data_busy {
+            return;
+        }
+        let prompt = (!reset).then(|| {
+            cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose an alert sound".into()),
+            })
+        });
+        let highlights = &self.config(cx).highlights;
+        let other = match kind {
+            Kind::Ping => Kind::Live,
+            Kind::Live => Kind::Ping,
+        };
+        let remove = kind
+            .id(highlights)
+            .filter(|id| Some(*id) != other.id(highlights))
+            .map(str::to_owned);
+        self.data_busy = true;
+        cx.notify();
+        self.data_task = Some(cx.spawn(async move |this, cx| {
+            let path = if let Some(prompt) = prompt {
+                let Some(path) = prompt
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                    .and_then(|paths| paths.into_iter().next())
+                else {
+                    let _ = this.update(cx, |dialog, cx| {
+                        dialog.data_busy = false;
+                        cx.notify();
+                    });
+                    return;
+                };
+                Some(path)
+            } else {
+                None
+            };
+            let result = cx
+                .background_spawn(async move {
+                    let dir = crate::runtime::config_dir();
+                    let mut extras = load_extras(&dir)?;
+                    let sound = path.as_deref().map(alerts::import_sound).transpose()?;
+                    if let Some(id) = remove {
+                        extras.embedded_sounds.retain(|s| s["id"] != id);
+                    }
+                    let id = sound
+                        .as_ref()
+                        .and_then(|s| s["id"].as_str())
+                        .map(str::to_owned);
+                    extras.embedded_sounds.extend(sound);
+                    save_extras(&dir, &extras)?;
+                    anyhow::Ok((id, sound_names(&extras)))
+                })
+                .await;
+            let _ = this.update(cx, |dialog, cx| {
+                dialog.data_busy = false;
+                match result {
+                    Ok((id, names)) => {
+                        dialog.sound_names = names;
+                        dialog.patch(cx, |config| kind.set(&mut config.highlights, id));
+                    }
+                    Err(error) => dialog.notice(
+                        NoticeLevel::Error,
+                        format!("Could not update sound: {error}"),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn sound_row(&self, kind: Kind, cx: &Context<Self>) -> AnyElement {
+        let config = &self.config(cx).highlights;
+        let title = match kind {
+            Kind::Ping => "Ping sound",
+            Kind::Live => "Live notification sound",
+        };
+        let palette = *cx.palette();
+        let id = kind.id(config);
+        let label = id
+            .map(|key| {
+                self.sound_names
+                    .get(key)
+                    .map(String::as_str)
+                    .unwrap_or("Custom sound")
+            })
+            .unwrap_or("Default sound");
+        let picker = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_2()
+            .tw_rounded_md()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.muted.opacity(0.25))
+            .child(
+                div()
+                    .size(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tw_rounded_md()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.background)
+                    .child(
+                        lucide("music-2")
+                            .size(px(14.))
+                            .text_color(palette.muted_foreground),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tw_text_xs()
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        button(
+                            "preview-sound",
+                            ButtonVariant::GhostMuted,
+                            ButtonSize::IconXs,
+                            cx,
+                        )
+                        .child(lucide("play").size(px(14.)))
+                        .app_tooltip(Tooltip::text("Preview sound"))
+                        .on_click(cx.listener(move |dialog, _, _, cx| {
+                            let result = alerts::play(kind, &dialog.config(cx).highlights);
+                            cx.spawn(async move |this, cx| {
+                                if let Err(error) = result
+                                    .await
+                                    .unwrap_or_else(|_| Err("Audio unavailable".to_owned()))
+                                {
+                                    let _ = this.update(cx, |dialog, cx| {
+                                        dialog.notice(NoticeLevel::Error, error, cx)
+                                    });
+                                }
+                            })
+                            .detach();
+                        })),
+                    )
+                    .child({
+                        let reset = id.is_some();
+                        button(
+                            if reset { "reset-sound" } else { "choose-sound" },
+                            ButtonVariant::GhostMuted,
+                            ButtonSize::IconXs,
+                            cx,
+                        )
+                        .child(lucide(if reset { "rotate-ccw" } else { "upload" }).size(px(14.)))
+                        .app_tooltip(Tooltip::text(if reset {
+                            "Reset to default"
+                        } else {
+                            "Upload sound (up to 1 MB)"
+                        }))
+                        .disabled(self.data_busy)
+                        .on_click(
+                            cx.listener(move |dialog, _, _, cx| {
+                                dialog.change_sound(kind, reset, cx)
+                            }),
+                        )
+                    }),
+            );
+        div()
+            .id(title)
+            .px_3()
+            .py_2p5()
+            .child(row_text(title, None, cx).mb_2())
+            .child(picker)
+            .into_any_element()
+    }
+
     pub(super) fn add_ping_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pattern = clamp_pattern(self.new_ping.read(cx).value().trim());
         if pattern.is_empty() {
@@ -134,6 +342,89 @@ impl Settings {
                 .update(cx, |input, cx| input.set_value(pattern, window, cx));
         }
 
+        let test = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .child(
+                button(
+                    "test-notification",
+                    ButtonVariant::Outline,
+                    ButtonSize::Sm,
+                    cx,
+                )
+                .child("Send test")
+                .on_click(|_, _, cx| {
+                    cx.show_system_notification(gpui_kit::SystemNotification {
+                        tag: "test".into(),
+                        title: "Peepochat".into(),
+                        body: "Desktop notifications are working.".into(),
+                        actions: Vec::new(),
+                    });
+                }),
+            )
+            .into_any_element();
+        let mut rows = vec![
+            SwitchRow::new(
+                "settings-dnd",
+                "Do not disturb",
+                highlights.do_not_disturb_enabled,
+            )
+            .description(
+                "Silence notification sounds and desktop alerts, without affecting indicators.",
+            )
+            .icon("bell-off")
+            .render(
+                toggle(&session, |config, value| {
+                    config.highlights.do_not_disturb_enabled = value
+                }),
+                cx,
+            ),
+            SwitchRow::new(
+                "settings-push-pings",
+                "Ping notifications",
+                highlights.ping_push_notifications_enabled,
+            )
+            .icon("bell")
+            .render(
+                toggle(&session, |config, value| {
+                    config.highlights.ping_push_notifications_enabled = value
+                }),
+                cx,
+            ),
+            SwitchRow::new(
+                "settings-push-live",
+                "Live notifications",
+                highlights.live_indicators_enabled && highlights.live_push_notifications_enabled,
+            )
+            .icon("bell-ring")
+            .disabled(!highlights.live_indicators_enabled)
+            .render(
+                toggle(&session, |config, value| {
+                    config.highlights.live_push_notifications_enabled = value
+                }),
+                cx,
+            ),
+            SwitchRow::new(
+                "settings-default-audio",
+                "Use default sounds",
+                highlights.use_default_sounds,
+            )
+            .icon("volume-2")
+            .render(
+                toggle(&session, |config, value| {
+                    config.highlights.use_default_sounds = value
+                }),
+                cx,
+            ),
+        ];
+        if !highlights.use_default_sounds {
+            rows.extend([
+                self.sound_row(Kind::Ping, cx),
+                self.sound_row(Kind::Live, cx),
+            ]);
+        }
+        let alerts = group(rows, cx);
         let indicators = group(
             vec![
                 SwitchRow::new(
@@ -276,12 +567,15 @@ impl Settings {
                     .text_color(palette.muted_foreground)
                     .child(div().w(px(24.)).child("On"))
                     .child(div().flex_1().child("Pattern"))
+                    .child(div().w(px(44.)).child("Notify"))
                     .child(div().w(px(24.)))
                     .into_any_element(),
             );
             for rule in &highlights.pings {
                 let input = self.ping_input(rule, window, cx);
                 let toggle_session = session.clone();
+                let notify_session = session.clone();
+                let notify_id = rule.id.clone();
                 let remove_session = session.clone();
                 let toggle_id = rule.id.clone();
                 let remove_id = rule.id.clone();
@@ -326,6 +620,29 @@ impl Settings {
                                 .child(Input::new(&input).h(px(32.))),
                         )
                         .child(
+                            div().w(px(44.)).flex().justify_center().child(
+                                Checkbox::new(SharedString::from(format!(
+                                    "settings-ping-notify-{}",
+                                    rule.id
+                                )))
+                                .checked(rule.notify)
+                                .on_click(
+                                    move |checked, _, cx| {
+                                        patch_config(&notify_session, cx, |config| {
+                                            if let Some(rule) = config
+                                                .highlights
+                                                .pings
+                                                .iter_mut()
+                                                .find(|rule| rule.id == notify_id)
+                                            {
+                                                rule.notify = *checked;
+                                            }
+                                        });
+                                    },
+                                ),
+                            ),
+                        )
+                        .child(
                             icon_button(
                                 SharedString::from(format!("settings-ping-remove-{}", rule.id)),
                                 "trash",
@@ -346,6 +663,16 @@ impl Settings {
         }
 
         tab(vec![
+            div()
+                .relative()
+                .child(section(
+                    "Notifications",
+                    Some("Desktop alerts when the window is in the background."),
+                    alerts,
+                    cx,
+                ))
+                .child(test)
+                .into_any_element(),
             section(
                 "Indicators",
                 Some("Visual badges for unread messages and live streams."),

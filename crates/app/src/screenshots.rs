@@ -249,6 +249,81 @@ fn render_screenshots() {
         })
     });
     capture(&mut cx, window, &output, "workspace-dark");
+    cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            session.update_config(cx, |current| {
+                let mut config = current.clone();
+                config
+                    .highlights
+                    .pings
+                    .push(peepochat_config::HighlightPingRule {
+                        id: "fixture".into(),
+                        pattern: "chat|schedule|hello|amazing".into(),
+                        enabled: true,
+                        notify: true,
+                    });
+                config
+            });
+            let messages =
+                parse_recent_chat_messages(&fixture_lines("pokimane"), chrono::Utc::now());
+            session.record_pings("pokimane", messages.iter(), false, |_, _| {});
+            let mut config = fixture_config();
+            config.highlights.live_push_notifications_enabled = true;
+            session.replace_config(config, cx);
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_menu(Some(crate::shell::WorkspaceMenu::Notifications), cx)
+        });
+    });
+    capture(&mut cx, window, &output, "notifications-dark");
+    hover(&mut cx, window, point(px(1020.), px(200.)));
+    capture(&mut cx, window, &output, "notifications-hover-dark");
+    for id in ["select-delete", "select-pings"] {
+        let position = cx
+            .update_window(window, |_, window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id.into())
+                    .unwrap()
+                    .bounds()
+                    .center()
+            })
+            .unwrap();
+        hover(&mut cx, window, position);
+        dispatch(
+            &mut cx,
+            window,
+            PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                position,
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+        );
+        dispatch(
+            &mut cx,
+            window,
+            PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                position,
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+        );
+    }
+    unhover(&mut cx, window);
+    capture(&mut cx, window, &output, "notifications-selected-dark");
+    unhover(&mut cx, window);
+    cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            session.replace_config(fixture_config(), cx)
+        })
+    });
+    cx.update(|cx| {
+        let center = &session.read(cx).pings;
+        center.edit(crate::session::pings::Action::Delete(
+            false,
+            crate::session::pings::Selection::all(&center.history),
+        ))
+    });
 
     cx.update(|cx| {
         workspace.update(cx, |workspace, cx| {
@@ -544,6 +619,22 @@ fn render_screenshots() {
         })
         .expect("select settings tab");
         capture(&mut cx, settings, &output, &format!("settings-{name}"));
+        if *name == "notifications" {
+            let set_defaults = |cx: &mut HeadlessAppContext, enabled| {
+                cx.update(|cx| {
+                    session.update(cx, |session, cx| {
+                        session.update_config(cx, |current| {
+                            let mut config = current.clone();
+                            config.highlights.use_default_sounds = enabled;
+                            config
+                        })
+                    })
+                });
+            };
+            set_defaults(&mut cx, false);
+            capture(&mut cx, settings, &output, "settings-custom-sounds");
+            set_defaults(&mut cx, true);
+        }
     }
 
     cx.update_window(settings, |_, window, _| window.remove_window())

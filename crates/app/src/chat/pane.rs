@@ -227,7 +227,7 @@ impl ChatPane {
             ),
             cx.subscribe(&session, |_, _, event: &SessionEvent, cx| match event {
                 SessionEvent::ConfigChanged | SessionEvent::AuthChanged => cx.notify(),
-                SessionEvent::Notice { .. } => {}
+                SessionEvent::Notice { .. } | SessionEvent::Alert(_) => {}
             }),
         ];
         let config = session.read(cx).config().clone();

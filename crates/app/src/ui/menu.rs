@@ -289,11 +289,26 @@ fn render_checkbox(
 }
 
 pub fn popup_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
-    popup(position, anchor, motion::MENU_DURATION, content)
+    popup(position, anchor, motion::MENU_DURATION, content, None)
 }
 
 pub fn popover_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
-    popup(position, anchor, motion::POPOVER_DURATION, content)
+    popup(position, anchor, motion::POPOVER_DURATION, content, None)
+}
+
+pub fn named_popup_at(
+    id: &'static str,
+    position: Point<Pixels>,
+    anchor: Anchor,
+    content: AnyElement,
+) -> AnyElement {
+    popup(
+        position,
+        anchor,
+        motion::MENU_DURATION,
+        content,
+        Some(id.into()),
+    )
 }
 
 fn popup(
@@ -301,6 +316,7 @@ fn popup(
     anchor: Anchor,
     duration: Duration,
     content: AnyElement,
+    id: Option<SharedString>,
 ) -> AnyElement {
     let slide = match anchor {
         Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => SlideFrom::Bottom,
@@ -312,11 +328,13 @@ fn popup(
             .anchor(anchor)
             .snap_to_window_with_margin(px(8.))
             .child(Entrance {
-                id: SharedString::from(format!(
-                    "popup-{}-{}",
-                    f32::from(position.x),
-                    f32::from(position.y)
-                )),
+                id: id.unwrap_or_else(|| {
+                    SharedString::from(format!(
+                        "popup-{}-{}",
+                        f32::from(position.x),
+                        f32::from(position.y)
+                    ))
+                }),
                 slide,
                 duration,
                 content,

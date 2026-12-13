@@ -1,5 +1,6 @@
 mod account_menu;
 pub mod hotkeys;
+mod notifications;
 mod sidebar;
 mod split;
 mod title_bar;
@@ -43,6 +44,7 @@ pub enum WorkspaceMenu {
         position: Point<Pixels>,
     },
     Account,
+    Notifications,
     App,
 }
 
@@ -101,6 +103,9 @@ pub struct Workspace {
     geometry: Rc<RefCell<Geometry>>,
     toasts: Entity<ToastLayer>,
     bounds_task: Option<Task<()>>,
+    live_tab: bool,
+    selection: Option<crate::session::pings::Selection>,
+    bell_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     account_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     logo_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tooltips: Entity<TooltipLayer>,
@@ -114,12 +119,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::register_desktop_notifications(window, cx);
         let subscriptions = vec![
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe(&session, |workspace, session, cx| {
+                let center = &session.read(cx).pings;
+                if center.entries(workspace.live_tab).rows.is_empty() {
+                    workspace.selection = None;
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &session,
                 window,
-                |workspace, _, event: &SessionEvent, _, cx| match event {
+                |workspace, _, event: &SessionEvent, window, cx| match event {
+                    SessionEvent::Alert(alert) => workspace.deliver_alert(alert, window, cx),
                     SessionEvent::Notice { level, message } => {
                         workspace.push_toast(*level, message.clone(), cx)
                     }
@@ -159,6 +172,9 @@ impl Workspace {
             geometry: Rc::default(),
             toasts: cx.new(|_| ToastLayer::default()),
             bounds_task: None,
+            live_tab: false,
+            selection: None,
+            bell_bounds: Rc::default(),
             account_bounds: Rc::default(),
             logo_bounds: Rc::default(),
             tooltips: TooltipLayer::new(window, cx),
@@ -174,6 +190,13 @@ impl Workspace {
     }
 
     pub(crate) fn set_menu(&mut self, menu: Option<WorkspaceMenu>, cx: &mut Context<Self>) {
+        let notifications = matches!(menu, Some(WorkspaceMenu::Notifications));
+        if notifications != matches!(self.menu, Some(WorkspaceMenu::Notifications)) {
+            self.selection = None;
+            self.session.update(cx, |session, cx| {
+                session.set_notifications_open(notifications, cx)
+            });
+        }
         self.menu = menu;
         cx.notify();
     }
@@ -335,7 +358,7 @@ impl Workspace {
     }
 
     pub fn open_add_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.close_menu(cx);
         let session = self.session.clone();
         let dialog = cx.new(|cx| AddChannelDialog::new(session, window, cx));
         cx.subscribe_in(
@@ -350,7 +373,7 @@ impl Workspace {
     }
 
     pub fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.close_menu(cx);
         let session = self.session.clone();
         let dialog = cx.new(|cx| LoginDialog::new(session, window, cx));
         cx.subscribe_in(
@@ -616,7 +639,7 @@ impl Render for Workspace {
             .sidebar_visible
             .then(|| self.render_sidebar(window, cx));
         let title_bar = self.render_title_bar(window, cx);
-        let menu = self.render_menu(cx);
+        let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(window, cx);
         let chip = self.render_drag_chip(cx);
         let cursor = if let Some(resize) = &self.resize {

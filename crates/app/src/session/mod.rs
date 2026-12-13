@@ -4,6 +4,7 @@ mod cards;
 mod eventsub;
 mod notices;
 mod picker;
+pub mod pings;
 mod room;
 mod roster;
 mod secrets;
@@ -80,6 +81,7 @@ const EVENT_BATCH_LIMIT: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
+    Alert(crate::alerts::Alert),
     ConfigChanged,
     AuthChanged,
     Notice { level: NoticeLevel, message: String },
@@ -169,6 +171,7 @@ fn save_stripped_config(store: &ConfigStore, config: &AppConfig) -> std::io::Res
 }
 
 struct SessionFlush {
+    pings: futures::channel::oneshot::Receiver<()>,
     config: Option<Arc<ConfigWriter>>,
     roster: Arc<AccountRosterWriter>,
     secrets: Arc<SecretStore>,
@@ -185,10 +188,12 @@ impl SessionFlush {
             tracing::error!(%error, "failed to save account roster on quit");
         }
         self.secrets.flush().await;
+        let _ = self.pings.await;
     }
 }
 
 pub struct Session {
+    pub pings: pings::Center,
     dir: std::path::PathBuf,
     writer: Arc<ConfigWriter>,
     roster: AccountRoster,
@@ -277,14 +282,11 @@ impl Session {
         });
         session.update(cx, |session, cx| session.start(roster_needs_save, cx));
         cx.on_app_quit({
-            let session = session.downgrade();
+            let session = session.clone();
             move |cx| {
-                let flush = session.update(cx, |session, _| session.prepare_flush());
-                async move {
-                    if let Ok(flush) = flush {
-                        flush.run().await;
-                    }
-                }
+                session
+                    .update(cx, |session, _| session.prepare_flush())
+                    .run()
             }
         })
         .detach();
@@ -337,6 +339,7 @@ impl Session {
             AuthState::LoggedOut
         };
         Self {
+            pings: pings::Center::new(dir.clone(), &config, cx),
             dir,
             writer,
             roster,
@@ -484,7 +487,7 @@ impl Session {
 
     fn start(&mut self, roster_needs_save: bool, cx: &mut Context<Self>) {
         self.card_cache = Some(cards::CardCache::default());
-        self.sync_rooms(cx);
+        self.sync_rooms(true, cx);
         self.load_global_emotes(cx);
         self.load_member_badges(cx);
         self.bootstrap_auth(roster_needs_save, cx);
@@ -623,12 +626,14 @@ impl Session {
         self.broadcaster_profiles.clear();
         self.resolved_profile_ids.clear();
         self.inflight_profile_ids.clear();
+        self.pings.edit(pings::Action::Reset);
         self.replace_config(AppConfig::default(), cx);
         cx.emit(SessionEvent::AuthChanged);
         cx.notify();
     }
 
     fn after_config_change(&mut self, previous: &AppConfig, cx: &mut Context<Self>) {
+        self.pings.configure(previous, &self.config);
         let channels_changed = previous
             .twitch
             .channels
@@ -641,7 +646,7 @@ impl Session {
                 .iter()
                 .map(|channel| &channel.login));
         if channels_changed {
-            self.sync_rooms(cx);
+            self.sync_rooms(false, cx);
         }
         let profile_changed_logins: Vec<String> = self
             .config
@@ -747,6 +752,7 @@ impl Session {
             self.stage_save()
         });
         SessionFlush {
+            pings: self.pings.quit(),
             config,
             roster: self.roster_writer.clone(),
             secrets: self.secrets.clone(),
@@ -788,7 +794,7 @@ impl Session {
         });
     }
 
-    fn sync_rooms(&mut self, cx: &mut Context<Self>) {
+    fn sync_rooms(&mut self, startup: bool, cx: &mut Context<Self>) {
         let desired: Vec<String> = self
             .config
             .twitch
@@ -810,8 +816,8 @@ impl Session {
             if !self.rooms.contains_key(login) {
                 let room = cx.new(|_| Room::new(login.clone(), limit));
                 let room_login = login.clone();
-                cx.subscribe(&room, move |session, room, event: &RoomEvent, cx| {
-                    session.handle_room_event(&room_login, &room, event, cx);
+                cx.subscribe(&room, move |session, _, event: &RoomEvent, cx| {
+                    session.handle_room_event(&room_login, event, cx);
                 })
                 .detach();
                 self.rooms.insert(login.clone(), room);
@@ -830,18 +836,12 @@ impl Session {
         }
         for login in added {
             self.rebuild_room_catalog(&login, cx);
-            self.request_recent_messages(&login, cx);
+            self.request_recent_messages(&login, startup, cx);
         }
         self.sync_eventsub(cx);
     }
 
-    fn handle_room_event(
-        &mut self,
-        login: &str,
-        room: &Entity<Room>,
-        event: &RoomEvent,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_room_event(&mut self, login: &str, event: &RoomEvent, cx: &mut Context<Self>) {
         match event {
             RoomEvent::RoomIdResolved => {
                 self.load_room_assets(login, cx);
@@ -849,18 +849,6 @@ impl Session {
             }
             RoomEvent::ComposerChanged => self.sync_eventsub(cx),
             RoomEvent::SendRejected { .. } => {}
-            RoomEvent::MessageReceived { mentions_self } => {
-                if self.visible_rooms.contains(login) {
-                    return;
-                }
-                let unread = is_unread_indicator_enabled_for_channel(&self.config, login)
-                    || find_split_containing_channel(&self.config.layout.splits, login)
-                        .is_some_and(|split| {
-                            is_unread_indicator_enabled_for_split(&self.config, &split.id)
-                        });
-                let mention = *mentions_self;
-                room.update(cx, |room, cx| room.mark_unread(unread, mention, cx));
-            }
         }
     }
 
@@ -907,14 +895,32 @@ impl Session {
                     }
                 }
                 ChatEvent::Message(message) => {
-                    let hidden = self
-                        .hidden_users()
-                        .is_some_and(|hidden| hidden.matches_message(&message));
-                    if let Some(room) = self.rooms.get(&normalize_login(&message.channel)) {
-                        let self_login = self_login.as_deref();
-                        room.update(cx, |room, cx| {
-                            room.push_message(*message, self_login, !hidden, cx)
+                    let login = normalize_login(&message.channel);
+                    if let Some(room) = self.rooms.get(&login) {
+                        let message = Arc::from(message);
+                        let added = room.update(cx, |room, cx| {
+                            room.push_message(Arc::clone(&message), self_login.as_deref(), cx)
                         });
+                        if !added
+                            || self
+                                .hidden_users()
+                                .is_some_and(|users| users.matches_message(&message))
+                        {
+                            continue;
+                        }
+                        self.incoming_ping(&login, &message, cx);
+                        if !self.visible_rooms.contains(&login)
+                            && (is_unread_indicator_enabled_for_channel(&self.config, &login)
+                                || find_split_containing_channel(
+                                    &self.config.layout.splits,
+                                    &login,
+                                )
+                                .is_some_and(|split| {
+                                    is_unread_indicator_enabled_for_split(&self.config, &split.id)
+                                }))
+                        {
+                            room.update(cx, |room, cx| room.set_unread(true, cx));
+                        }
                     }
                 }
                 ChatEvent::ClearMessage(event) => {
@@ -1211,7 +1217,7 @@ impl Session {
         .detach();
     }
 
-    fn request_recent_messages(&mut self, login: &str, cx: &mut Context<Self>) {
+    fn request_recent_messages(&mut self, login: &str, startup: bool, cx: &mut Context<Self>) {
         #[cfg(test)]
         if self.offline_mode {
             return;
@@ -1230,7 +1236,8 @@ impl Session {
         }
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
-        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
+        let account = self.active_account_id().map(str::to_owned);
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let http = runtime::http();
             let fetch_login = login.clone();
             let result =
@@ -1245,6 +1252,15 @@ impl Session {
                     return;
                 }
             };
+            if startup && let Ok(items) = &outcome {
+                let _ = this.update(cx, |session, _| {
+                    if session.active_account_id() == account.as_deref()
+                        && session.rooms.get(&login) == Some(&room)
+                    {
+                        session.recover_pings(&login, items, true);
+                    }
+                });
+            }
             room.update(cx, |room, cx| {
                 match outcome {
                     Ok(items) => {
@@ -1293,7 +1309,8 @@ impl Session {
         }
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
-        cx.spawn(async move |_this: WeakEntity<Session>, cx: &mut AsyncApp| {
+        let account = self.active_account_id().map(str::to_owned);
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
             let http = runtime::http();
             let fetch_login = login.clone();
             let fetched =
@@ -1304,7 +1321,7 @@ impl Session {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            room.update(cx, |room, cx| {
+            let inserted = room.update(cx, |room, cx| {
                 let result = room.timeline.merge_reconnect_gap(
                     fetched,
                     &anchor,
@@ -1312,6 +1329,14 @@ impl Session {
                 );
                 if !result.inserted_items.is_empty() || result.missing_messages_possible {
                     cx.notify();
+                }
+                result.inserted_items
+            });
+            let _ = this.update(cx, |session, _| {
+                if session.active_account_id() == account.as_deref()
+                    && session.rooms.get(&login) == Some(&room)
+                {
+                    session.recover_pings(&login, &inserted, false);
                 }
             });
         })
@@ -1796,7 +1821,19 @@ impl Session {
                     .iter()
                     .find(|stream| stream.user_login.eq_ignore_ascii_case(login))
                     .cloned();
+                if !poll.logins.contains(login) {
+                    continue;
+                }
+                if let Some(stream) = &stream
+                    && let Some(previous) = room.read(cx).last_stream_start
+                    && previous.is_none_or(|at| stream.started_at > at)
+                {
+                    self.went_live(login, stream, cx);
+                }
                 room.update(cx, |room, cx| {
+                    let previous = room.last_stream_start.flatten();
+                    room.last_stream_start =
+                        Some(previous.max(stream.as_ref().map(|s| s.started_at)));
                     if room.stream != stream {
                         room.stream = stream;
                         cx.notify();
@@ -2377,14 +2414,19 @@ impl Session {
         })
     }
 
+    pub fn mark_channel_read(&self, login: &str, cx: &mut App) {
+        self.pings.edit(pings::Action::Read(login.to_owned()));
+        if let Some(room) = self.rooms.get(login) {
+            room.update(cx, |room, cx| room.set_unread(false, cx));
+        }
+    }
+
     pub fn set_visible_rooms(&mut self, logins: HashSet<String>, cx: &mut Context<Self>) {
         if logins == self.visible_rooms {
             return;
         }
-        for login in &logins {
-            if let Some(room) = self.rooms.get(login) {
-                room.update(cx, |room, cx| room.clear_unread(cx));
-            }
+        for login in logins.difference(&self.visible_rooms) {
+            self.mark_channel_read(login, cx);
         }
         self.visible_rooms = logins;
     }
@@ -2399,6 +2441,7 @@ impl Session {
 }
 
 pub struct ChannelPoll {
+    logins: HashSet<String>,
     streams: Option<Vec<peepochat_model::LiveStream>>,
     users: Option<Vec<peepochat_model::TwitchUser>>,
 }
@@ -2431,7 +2474,11 @@ async fn poll_channels(helix: &HelixClient, logins: &[String]) -> ChannelPoll {
             }
         }
     }
-    ChannelPoll { streams, users }
+    ChannelPoll {
+        logins: logins.iter().cloned().collect(),
+        streams,
+        users,
+    }
 }
 
 #[cfg(test)]

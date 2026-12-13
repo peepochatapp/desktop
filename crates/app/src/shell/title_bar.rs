@@ -122,18 +122,73 @@ impl Workspace {
             })
             .child(self.render_logo_button(cx));
 
+        let center = &self.session.read(cx).pings;
+        let count: usize = center
+            .history
+            .unread
+            .values()
+            .chain(center.live.unread.values())
+            .sum();
+        let bell_bounds = self.bell_bounds.clone();
         let bell = icon_button(
-            "do-not-disturb",
+            "notifications",
             if dnd { "bell-off" } else { "bell" },
-            dnd,
+            matches!(self.menu, Some(WorkspaceMenu::Notifications)),
             cx,
         )
+        .relative()
+        .when(dnd, |this| {
+            this.foreground(palette.destructive, palette.destructive)
+        })
+        .child(
+            gpui_kit::canvas(
+                move |mut bounds, window, _| {
+                    bounds.origin.x -= window.viewport_size().width;
+                    bell_bounds.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .when(count > 0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(-2.))
+                    .right(px(-3.))
+                    .min_w(px(16.))
+                    .h(px(16.))
+                    .px_1()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(palette.primary)
+                    .text_color(palette.primary_foreground)
+                    .text_size(px(10.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(if count > 99 {
+                        "99+".to_owned()
+                    } else {
+                        count.to_string()
+                    }),
+            )
+        })
         .app_tooltip(Tooltip::text(if dnd {
-            "Turn off do not disturb"
+            "Notifications · Do not disturb is on"
         } else {
-            "Turn on do not disturb"
+            "Notification Center"
         }))
-        .on_click(cx.listener(|workspace, _, _, cx| workspace.toggle_do_not_disturb(cx)));
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|workspace, _, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                workspace.toggle_do_not_disturb(cx);
+            }),
+        )
+        .on_click(cx.listener(|workspace, _, _, cx| workspace.toggle_notifications(cx)));
 
         let end_controls = draws_end_window_controls(window, cx);
         TitleBar::new()
