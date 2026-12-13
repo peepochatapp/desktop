@@ -272,12 +272,17 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(crate) fn draft(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.set_text(text.to_owned(), text.len(), window, cx);
         self.focus(window, cx);
     }
 
-    pub fn insert_emote(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn append_token(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.input.read(cx).value().to_string();
         let next = insert_emote_at_end(&current, code);
         let caret = next.len();

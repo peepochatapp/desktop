@@ -27,6 +27,7 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         Archive,
+        ArrowDownAZ,
         ArrowRightLeft,
         AtSign,
         BellOff,

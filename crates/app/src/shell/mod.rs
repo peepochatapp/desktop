@@ -237,6 +237,19 @@ impl Workspace {
             .update(cx, |session, cx| session.update_config(cx, update));
     }
 
+    fn show_channel(&mut self, channel: &str, cx: &mut Context<Self>) {
+        self.update_config(cx, |config| {
+            if let Some(split) =
+                peepochat_config::find_split_containing_channel(&config.layout.splits, channel)
+            {
+                ops::select_split(config, &split.id)
+            } else {
+                ops::set_active_channel(config, channel)
+            }
+        });
+        self.close_menu(cx);
+    }
+
     fn prune_panes(&mut self, cx: &App) {
         let logins: HashSet<&str> = self
             .config(cx)
@@ -265,9 +278,21 @@ impl Workspace {
         let session = self.session.clone();
         let login_owned = login.to_owned();
         let pane = cx.new(|cx| ChatPane::new(login_owned, session, room, removable, window, cx));
-        cx.subscribe(
+        cx.subscribe_in(
             &pane,
-            |workspace, pane, event: &PaneEvent, cx| match event {
+            window,
+            |workspace, pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::Mention(token) => {
+                    let login = pane.read(cx).login().to_owned();
+                    if !hotkeys::visible_logins(workspace.config(cx)).contains(&login) {
+                        workspace.show_channel(&login, cx);
+                    }
+                    workspace.pending_composer_focus = Some(login);
+                    let composer = pane.read(cx).composer().clone();
+                    composer.update(cx, |composer, cx| composer.append_token(token, window, cx));
+                    window.activate_window();
+                    cx.notify();
+                }
                 PaneEvent::RemoveFromSplit(login) => {
                     let login = login.clone();
                     workspace.update_config(cx, |config| ops::remove_split_channel(config, &login));

@@ -5,6 +5,7 @@ pub const CHATTER_COMPLETION_MAX: usize = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chatter {
+    pub flags: peepochat_model::MessageFlags,
     pub user_id: Option<String>,
     pub login: String,
     pub display_name: String,
@@ -14,6 +15,7 @@ pub struct Chatter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatterSighting<'a> {
+    pub flags: peepochat_model::MessageFlags,
     pub user_id: Option<&'a str>,
     pub login: &'a str,
     pub display_name: &'a str,
@@ -95,6 +97,7 @@ impl ChatterIndex {
         if let Some(existing) = self.by_login.get_mut(&login) {
             self.order.remove(&existing.last_seen);
             existing.last_seen = seq;
+            existing.flags = sighting.flags;
             existing.display_name = display_name;
 
             if let Some(new_uid) = user_id {
@@ -126,6 +129,7 @@ impl ChatterIndex {
                     login,
                     display_name,
                     color,
+                    flags: sighting.flags,
                     last_seen: seq,
                 },
             );
@@ -150,35 +154,43 @@ impl ChatterIndex {
             let display_name = normalize_display_name(sighting.display_name, &login);
             let user_id = normalize_optional_str(sighting.user_id);
             let color = normalize_optional_str(sighting.color);
-            normalized.push((login, display_name, user_id, color));
+            normalized.push(Chatter {
+                login,
+                display_name,
+                user_id,
+                color,
+                flags: sighting.flags,
+                last_seen: 0,
+            });
         }
 
-        let mut deduped: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        let mut deduped: Vec<Chatter> = Vec::new();
         let mut seen_idx: HashMap<String, usize> = HashMap::new();
-        for (login, display_name, user_id, color) in normalized.into_iter().rev() {
-            if let Some(&idx) = seen_idx.get(&login) {
+        for chatter in normalized.into_iter().rev() {
+            if let Some(&idx) = seen_idx.get(&chatter.login) {
                 let entry = &mut deduped[idx];
-                if entry.2.is_none() {
-                    entry.2 = user_id;
+                if entry.user_id.is_none() {
+                    entry.user_id = chatter.user_id;
                 }
-                if entry.3.is_none() {
-                    entry.3 = color;
+                if entry.color.is_none() {
+                    entry.color = chatter.color;
                 }
             } else {
                 let idx = deduped.len();
-                seen_idx.insert(login.clone(), idx);
-                deduped.push((login, display_name, user_id, color));
+                seen_idx.insert(chatter.login.clone(), idx);
+                deduped.push(chatter);
             }
         }
 
-        for (login, display_name, user_id, color) in deduped {
+        for mut chatter in deduped {
+            let login = &chatter.login;
             if self.by_login.len() >= self.cap {
                 break;
             }
-            if self.by_login.contains_key(&login) {
+            if self.by_login.contains_key(login) {
                 continue;
             }
-            if let Some(ref uid) = user_id
+            if let Some(ref uid) = chatter.user_id
                 && self.by_user_id.contains_key(uid)
             {
                 continue;
@@ -187,30 +199,27 @@ impl ChatterIndex {
             let seq = self.next_historical_seq;
             self.next_historical_seq -= 1;
 
-            if let Some(ref uid) = user_id {
+            if let Some(ref uid) = chatter.user_id {
                 self.by_user_id.insert(uid.clone(), login.clone());
             }
 
             self.order.insert(seq, login.clone());
-            self.by_login.insert(
-                login.clone(),
-                Chatter {
-                    user_id,
-                    login,
-                    display_name,
-                    color,
-                    last_seen: seq,
-                },
-            );
+            chatter.last_seen = seq;
+            self.by_login.insert(login.clone(), chatter);
         }
     }
 
     pub fn recent(&self) -> Vec<&Chatter> {
+        self.recent_matching("").collect()
+    }
+
+    pub fn recent_matching(&self, query: &str) -> impl Iterator<Item = &Chatter> {
+        let normalized = normalize_query(query);
         self.order
             .values()
             .rev()
             .filter_map(|login| self.by_login.get(login))
-            .collect()
+            .filter(move |chatter| matches_prefix(chatter, &normalized))
     }
 
     pub fn search(
@@ -246,10 +255,7 @@ impl ChatterIndex {
             if is_excluded(chatter) {
                 continue;
             }
-            if normalized.is_empty()
-                || chatter.login.starts_with(&normalized)
-                || chatter.display_name.to_lowercase().starts_with(&normalized)
-            {
+            if matches_prefix(chatter, &normalized) {
                 results.push(chatter.clone());
                 if results.len() == limit {
                     break;
@@ -405,6 +411,12 @@ pub fn chatter_suggestions(
     suggestions
 }
 
+fn matches_prefix(chatter: &Chatter, normalized: &str) -> bool {
+    normalized.is_empty()
+        || chatter.login.starts_with(normalized)
+        || chatter.display_name.to_lowercase().starts_with(normalized)
+}
+
 fn normalize_query(input: &str) -> String {
     let trimmed = input.trim();
     let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
@@ -445,6 +457,7 @@ mod tests {
         color: Option<&'a str>,
     ) -> ChatterSighting<'a> {
         ChatterSighting {
+            flags: Default::default(),
             user_id,
             login,
             display_name,
@@ -737,6 +750,7 @@ mod tests {
             login: "forsen".to_owned(),
             display_name: "Forsen".to_owned(),
             color: None,
+            flags: Default::default(),
             last_seen: 1,
         };
         assert_eq!(mention_token(&ascii), "Forsen");
@@ -746,6 +760,7 @@ mod tests {
             login: "faker".to_owned(),
             display_name: "페이커".to_owned(),
             color: None,
+            flags: Default::default(),
             last_seen: 2,
         };
         assert_eq!(mention_token(&cjk), "faker");
@@ -755,6 +770,7 @@ mod tests {
             login: "kato_junichi0817".to_owned(),
             display_name: "加藤純一です".to_owned(),
             color: None,
+            flags: Default::default(),
             last_seen: 3,
         };
         assert_eq!(mention_token(&jp), "kato_junichi0817");
@@ -767,6 +783,7 @@ mod tests {
             login: "faker".to_owned(),
             display_name: "페이커".to_owned(),
             color: Some("#FF0000".to_owned()),
+            flags: Default::default(),
             last_seen: 1,
         };
 

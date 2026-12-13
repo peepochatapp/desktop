@@ -5,7 +5,6 @@ use gpui_kit::{
     ParentElement, StatefulInteractiveElement, Styled, StyledText, Window, div, point,
     prelude::FluentBuilder, px,
 };
-use peepochat_config::ops;
 
 use super::{Workspace, WorkspaceMenu};
 use crate::alerts::{self, Alert};
@@ -131,16 +130,7 @@ impl Workspace {
 
     fn open_notification(&mut self, channel: &str, cx: &mut Context<Self>) {
         self.edit_history(Action::Read(channel.to_owned()), cx);
-        self.update_config(cx, |config| {
-            if let Some(split) =
-                peepochat_config::find_split_containing_channel(&config.layout.splits, channel)
-            {
-                ops::select_split(config, &split.id)
-            } else {
-                ops::set_active_channel(config, channel)
-            }
-        });
-        self.close_menu(cx);
+        self.show_channel(channel, cx);
     }
 
     pub(super) fn toggle_notifications(&mut self, cx: &mut Context<Self>) {

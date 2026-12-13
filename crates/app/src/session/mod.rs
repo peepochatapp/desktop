@@ -1228,12 +1228,14 @@ impl Session {
         let Some(room) = self.rooms.get(login).cloned() else {
             return;
         };
-        let already = room.update(cx, |room, _| {
-            std::mem::replace(&mut room.recent_requested, true)
-        });
-        if already {
+        if room.read(cx).recent_requested {
             return;
         }
+        room.update(cx, |room, cx| {
+            room.recent_requested = true;
+            room.recent_loading = true;
+            cx.notify();
+        });
         let login = login.to_owned();
         let limit = self.config.chat.max_live_messages_per_channel as usize;
         let account = self.active_account_id().map(str::to_owned);
@@ -1249,6 +1251,10 @@ impl Session {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(%error, "recent messages task failed");
+                    room.update(cx, |room, cx| {
+                        room.recent_loading = false;
+                        cx.notify();
+                    });
                     return;
                 }
             };
@@ -1262,6 +1268,7 @@ impl Session {
                 });
             }
             room.update(cx, |room, cx| {
+                room.recent_loading = false;
                 match outcome {
                     Ok(items) => {
                         room.note_historical_chatters(&items);

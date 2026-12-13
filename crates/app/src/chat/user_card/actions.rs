@@ -17,6 +17,51 @@ use crate::theme::ActivePalette;
 use crate::ui::menu::{Menu, MenuItem, popup_at};
 use crate::ui::text::ShadcnRadius;
 
+pub(crate) fn user_links(menu: Menu, channel: &str, login: &str) -> Menu {
+    let card = twitch_viewer_card_url(channel, login);
+    let logs = chatlogs_user_url(channel, login);
+    menu.entry(MenuItem::new("Open viewer card", move |_, cx| cx.open_url(&card)).icon("id-card"))
+        .entry(MenuItem::new("View chatlogs", move |_, cx| cx.open_url(&logs)).icon("scroll-text"))
+}
+
+pub(crate) fn user_safety(
+    menu: Menu,
+    session: &crate::session::Session,
+    login: &str,
+    user_id: Option<&str>,
+    pending: bool,
+    toggle: impl Fn(&mut App) + 'static,
+) -> Menu {
+    if session.account().is_some_and(|account| {
+        account.login.eq_ignore_ascii_case(login) || user_id == Some(&account.id)
+    }) {
+        return menu;
+    }
+    let mut menu = menu.separator();
+    if user_id.is_some() && session.can_manage_blocked_users() {
+        let blocked = session.is_user_blocked(user_id, login);
+        menu = menu.entry(
+            MenuItem::new(
+                if blocked {
+                    "Unblock user"
+                } else {
+                    "Block user"
+                },
+                move |_, cx| toggle(cx),
+            )
+            .icon("user-x")
+            .disabled(pending)
+            .destructive(),
+        );
+    }
+    let report = twitch_report_user_url(login);
+    menu.entry(
+        MenuItem::new("Report user", move |_, cx| cx.open_url(&report))
+            .icon("flag")
+            .destructive(),
+    )
+}
+
 impl UserCard {
     fn toggle_block(&mut self, cx: &mut Context<Self>) {
         let Some(user_id) = self.user_id() else {
@@ -41,19 +86,6 @@ impl UserCard {
             });
         })
         .detach();
-    }
-
-    fn block_action(&self, cx: &App) -> Option<bool> {
-        let session = self.session.read(cx);
-        let user_id = self.user_id()?;
-        let account = session.account()?;
-        if !session.can_manage_blocked_users()
-            || account.id == user_id
-            || account.login.eq_ignore_ascii_case(&self.target.login)
-        {
-            return None;
-        }
-        Some(session.is_user_blocked(Some(user_id), &self.target.login))
     }
 
     fn moderation_flags(&self, cx: &App) -> (bool, bool) {
@@ -85,9 +117,6 @@ impl UserCard {
                 cx.notify();
             });
         };
-        let link = |label: &'static str, icon: &'static str, url: String| {
-            MenuItem::new(label, move |_, cx| cx.open_url(&url)).icon(icon)
-        };
         let copy = |label: &'static str, value: Option<&str>| {
             let value = value.unwrap_or_default().to_owned();
             let disabled = value.is_empty();
@@ -96,50 +125,29 @@ impl UserCard {
                 .disabled(disabled)
         };
         let user_id = self.display_id();
-        let mut menu = Menu::new("card-actions", dismiss)
-            .trigger(bounds)
-            .width(px(224.))
-            .entry(link(
-                "Open viewer card",
-                "id-card",
-                twitch_viewer_card_url(&self.channel, login),
-            ))
-            .entry(link(
-                "View chatlogs",
-                "scroll-text",
-                chatlogs_user_url(&self.channel, login),
-            ))
-            .separator()
-            .entry(copy("Copy username", Some(login)))
-            .entry(copy("Copy user ID", user_id))
-            .entry(copy("Copy profile picture URL", self.avatar()))
-            .entry(copy("Copy banner URL", self.banner()));
-        let is_self = self.session.read(cx).account().is_some_and(|account| {
-            account.login.eq_ignore_ascii_case(login) || user_id == Some(&account.id)
-        });
-        if !is_self {
-            menu = menu.separator();
-            if let Some(blocked) = self.block_action(cx) {
-                let weak = cx.weak_entity();
-                menu = menu.entry(
-                    MenuItem::new(
-                        if blocked {
-                            "Unblock user"
-                        } else {
-                            "Block user"
-                        },
-                        move |_, cx| {
-                            let _ = weak.update(cx, Self::toggle_block);
-                        },
-                    )
-                    .icon("user-x")
-                    .disabled(self.block_pending)
-                    .destructive(),
-                );
-            }
-            menu = menu
-                .entry(link("Report user", "flag", twitch_report_user_url(login)).destructive());
-        }
+        let menu = user_links(
+            Menu::new("card-actions", dismiss)
+                .trigger(bounds)
+                .width(px(224.)),
+            &self.channel,
+            login,
+        )
+        .separator()
+        .entry(copy("Copy username", Some(login)))
+        .entry(copy("Copy user ID", user_id))
+        .entry(copy("Copy profile picture URL", self.avatar()))
+        .entry(copy("Copy banner URL", self.banner()));
+        let weak = cx.weak_entity();
+        let menu = user_safety(
+            menu,
+            self.session.read(cx),
+            login,
+            self.user_id(),
+            self.block_pending,
+            move |cx| {
+                let _ = weak.update(cx, Self::toggle_block);
+            },
+        );
         Some(popup_at(
             bounds.bottom_right() + point(px(0.), px(4.)),
             Anchor::TopRight,

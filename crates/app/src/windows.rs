@@ -390,6 +390,68 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn chatters_reuses_window_mentions_in_original_channel_and_opens_cards(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        let room = session.read_with(cx, |session, _| session.room("channel").unwrap());
+        room.update(cx, |room, _| {
+            room.chatters
+                .note(peepochat_irc::chatters::ChatterSighting {
+                    login: "alice",
+                    display_name: "Alice",
+                    user_id: Some("100"),
+                    color: None,
+                    flags: Default::default(),
+                })
+        });
+        let pane = workspace.read_with(cx, |view, _| view.pane_for("channel").unwrap());
+        let composer = pane.read_with(cx, |pane, _| pane.composer().clone());
+        let mut main_view = VisualTestContext::from_window(main, cx);
+        main_view.update(|window, cx| {
+            composer.update(cx, |composer, cx| composer.set_draft("hi", window, cx))
+        });
+        click(&mut main_view, "pane-chatters");
+        cx.run_until_parked();
+        let handle = secondary(cx, main);
+        click(&mut main_view, "pane-chatters");
+        cx.run_until_parked();
+        assert_eq!(secondary(cx, main), handle);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.simulate_input("z");
+        assert!(view.update(|window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"chatter-alice".into()).is_none()
+        }));
+        view.simulate_keystrokes("backspace");
+        click(&mut view, "chatter-sort");
+        workspace.update(cx, |workspace, cx| {
+            workspace.update_config(cx, |config| ops::set_active_channel(config, "other"))
+        });
+        cx.run_until_parked();
+        let position = view.update(|window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"chatter-alice".into())
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        view.simulate_mouse_down(position, gpui_kit::MouseButton::Right, Modifiers::default());
+        view.simulate_mouse_up(position, gpui_kit::MouseButton::Right, Modifiers::default());
+        view.run_until_parked();
+        click(&mut view, "chatter-menu-0");
+        cx.run_until_parked();
+        assert_eq!(
+            session.read_with(cx, |s, _| peepochat_config::active_channel_login(
+                s.config()
+            )),
+            "channel"
+        );
+        assert_eq!(composer.read_with(cx, |c, cx| c.draft(cx)), "hi @Alice ");
+        click(&mut view, "chatter-alice");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 3);
+    }
+
+    #[gpui_kit::test]
     fn user_card_pin_controls_blur_across_channel_changes(cx: &mut TestAppContext) {
         let (_dir, main, workspace, _) = workspace(cx);
         let pane = workspace.read_with(cx, |view, _| view.pane_for("channel").unwrap());

@@ -97,8 +97,13 @@ fn fixture_lines(channel: &str) -> Vec<String> {
         .enumerate()
         .map(|(index, (login, display, color, badges, text, reply))| {
             let reply = reply.replace("{channel}", channel);
+            let role = match *badges {
+                "moderator/1" => "mod=1;",
+                "vip/1" => "vip=1;",
+                _ => "",
+            };
             format!(
-                "@badge-info=;badges={badges};color={color};display-name={display};emotes={emotes};id=fixture-{channel}-{index};{reply}room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
+                "@badge-info=;badges={badges};{role}color={color};display-name={display};emotes={emotes};id=fixture-{channel}-{index};{reply}room-id=1;tmi-sent-ts={ts};user-id={uid} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
                 ts = now - (chatters.len() - index) as i64 * 4000,
                 uid = 100 + index,
                 emotes = if text.starts_with("LUL ") {
@@ -249,6 +254,20 @@ fn render_screenshots() {
         })
     });
     capture(&mut cx, window, &output, "workspace-dark");
+    cx.update_window(window, |_, window, cx| {
+        let pane = workspace.read(cx).pane_for("lirik").expect("chat pane");
+        pane.update(cx, |pane, cx| {
+            pane.open_chatters("lirik".into(), window, cx)
+        });
+    })
+    .expect("open chatters");
+    cx.run_until_parked();
+    let chatters = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("chatters window");
+    capture(&mut cx, chatters, &output, "chatters-dark");
+    cx.update_window(chatters, |_, window, _| window.remove_window())
+        .expect("close chatters");
     cx.update(|cx| {
         session.update(cx, |session, cx| {
             session.update_config(cx, |current| {

@@ -17,6 +17,7 @@ use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{AutomodHeldMessage, BlockedUsers, ChatMessage, TimelineEntry, TimelineItem};
 
+use super::chatters::Chatters;
 use super::composer::{Composer, ComposerEvent};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
 use super::highlights::PingMatcher;
@@ -35,6 +36,7 @@ use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popup_at};
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::windows;
 
 pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
@@ -55,6 +57,7 @@ pub const SELECTION_KEY_CONTEXT: &str = "ChatPane";
 gpui_kit::actions!(chat_pane, [CopySelection, ClearSelection]);
 
 pub enum PaneEvent {
+    Mention(String),
     RemoveFromSplit(String),
     HeaderPressed(Point<Pixels>),
 }
@@ -152,7 +155,13 @@ struct EnvKey {
     scale_factor: u32,
 }
 
+enum ChattersWindow {
+    Opening,
+    Open(gpui_kit::AnyWindowHandle),
+}
+
 pub struct ChatPane {
+    chatters_window: Option<ChattersWindow>,
     login: String,
     session: Entity<Session>,
     room: Entity<Room>,
@@ -260,6 +269,7 @@ impl ChatPane {
             stream_info_expanded: false,
             removable,
             menu: None,
+            chatters_window: None,
             emote_picker: None,
             reply_tray: None,
             following: true,
@@ -279,7 +289,6 @@ impl ChatPane {
         &self.login
     }
 
-    #[cfg(test)]
     pub(crate) fn composer(&self) -> &Entity<Composer> {
         &self.composer
     }
@@ -319,7 +328,7 @@ impl ChatPane {
                 EmotePickerEvent::Pick(code) => {
                     let code = code.clone();
                     pane.composer
-                        .update(cx, |composer, cx| composer.insert_emote(&code, window, cx));
+                        .update(cx, |composer, cx| composer.append_token(&code, window, cx));
                 }
                 EmotePickerEvent::Dismiss => {
                     pane.emote_picker = None;
@@ -692,7 +701,56 @@ impl ChatPane {
         }
     }
 
-    fn open_user_card(
+    pub(crate) fn open_chatters(
+        &mut self,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.chatters_window {
+            Some(ChattersWindow::Opening) => return,
+            Some(ChattersWindow::Open(handle))
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok() =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let options = windows::secondary_options(
+            window,
+            None,
+            size(px(320.), px(560.)),
+            size(px(280.), px(280.)),
+            cx,
+        );
+        let owner = cx.entity();
+        let session = self.session.clone();
+        let room = self.room.clone();
+        self.chatters_window = Some(ChattersWindow::Opening);
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| Chatters::new(&owner, label, session, room, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.chatters_window = match result {
+                    Ok((handle, _)) => Some(ChattersWindow::Open(handle)),
+                    Err(error) => {
+                        tracing::error!(%error, "failed to open chatters");
+                        pane.session.update(cx, |session, cx| {
+                            session.notice(NoticeLevel::Error, "Could not open chatters.", cx)
+                        });
+                        None
+                    }
+                };
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_user_card(
         &mut self,
         target: UserTarget,
         position: Option<Point<Pixels>>,
@@ -1090,7 +1148,7 @@ impl ChatPane {
                             .tw_text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
-                            .child(label),
+                            .child(label.clone()),
                     )
                     .children(live_badge),
             )
@@ -1112,6 +1170,13 @@ impl ChatPane {
                                 .child("Connecting…"),
                         )
                     })
+                    .child(
+                        icon_button("pane-chatters", "users")
+                            .app_tooltip(Tooltip::text("Chatters"))
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                pane.open_chatters(label.clone(), window, cx)
+                            })),
+                    )
                     .child(
                         icon_button("pane-options", "ellipsis")
                             .relative()

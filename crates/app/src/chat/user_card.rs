@@ -1,4 +1,5 @@
 mod actions;
+pub(super) use actions::{user_links, user_safety};
 mod info;
 
 use std::sync::Arc;

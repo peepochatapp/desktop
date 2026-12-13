@@ -56,6 +56,7 @@ pub struct Room {
     pub stream: Option<LiveStream>,
     pub last_stream_start: Option<Option<peepochat_model::Timestamp>>,
     pub recent_requested: bool,
+    pub recent_loading: bool,
     pub disconnect_anchor: Option<DisconnectTimelineAnchor>,
     pub has_unread: bool,
     pub chatters: ChatterIndex,
@@ -70,6 +71,7 @@ impl EventEmitter<RoomEvent> for Room {}
 
 fn sighting(message: &ChatMessage) -> ChatterSighting<'_> {
     ChatterSighting {
+        flags: message.flags,
         user_id: message.user_id.as_deref(),
         login: &message.user_name,
         display_name: &message.display_name,
@@ -107,6 +109,7 @@ impl Room {
             stream: None,
             last_stream_start: None,
             recent_requested: false,
+            recent_loading: false,
             disconnect_anchor: None,
             has_unread: false,
             chatters: ChatterIndex::new(),
