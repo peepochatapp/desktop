@@ -1,6 +1,7 @@
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
     AnyElement, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels,
     SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
@@ -103,11 +104,8 @@ pub fn render_banner(
         .background
         .opacity(if palette.is_dark { 0.5 } else { 0.8 });
     let card = div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .top(px(BANNER_LIFT * (1. - lift)))
-        .h(px(BANNER_OFFSET + BANNER_OVERLAP * (1. - lift)))
+        .w_full()
+        .pb(px(BANNER_OVERLAP * (1. - lift)))
         .flex()
         .flex_col()
         .rounded(px(8.))
@@ -125,7 +123,8 @@ pub fn render_banner(
                 .items_center()
                 .gap_2()
                 .px_2p5()
-                .h(px(BANNER_OFFSET - 2.))
+                .min_h(px(BANNER_OFFSET - 2.))
+                .py(px(4.))
                 .flex_shrink_0()
                 .child(
                     lucide("info")
@@ -137,7 +136,7 @@ pub fn render_banner(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .truncate()
+                        .when(!hovered, |this| this.truncate())
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(palette.muted_foreground)
@@ -177,12 +176,14 @@ pub fn render_banner(
         );
     div()
         .id("composer-notice-banner")
+        .test_support()
         .absolute()
         .left_0()
         .right_0()
         .bottom_full()
         .mb(px(-BANNER_OVERLAP))
-        .h(px(BANNER_LIFT + BANNER_OFFSET + BANNER_OVERLAP))
+        .pt(px(BANNER_LIFT * (1. - lift)))
+        .pb(px((BANNER_LIFT + BANNER_OVERLAP) * lift))
         .on_hover(on_hover)
         .child(card)
         .into_any_element()
@@ -243,6 +244,57 @@ mod tests {
 
     use super::{BannerTick, BannerTimer};
     use crate::session::ComposerNotice;
+
+    #[gpui_kit::test]
+    fn long_notice_expands_upward_only_on_hover(cx: &mut gpui_kit::TestAppContext) {
+        use crate::theme::{ColorScheme, Palette};
+        use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
+
+        struct NoticeView {
+            hovered: bool,
+        }
+
+        impl Render for NoticeView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hovered = self.hovered;
+                let banner = super::render_banner(
+                    super::BannerProps {
+                        message:
+                            "This notice should wrap across several lines in a narrow chat pane."
+                                .into(),
+                        queue_count: 2,
+                        progress: 0.,
+                        hovered,
+                        lift: if hovered { 1. } else { 0. },
+                    },
+                    &Palette::build(ColorScheme::ALL[0], true),
+                    |_, _, _| {},
+                    |_, _, _| {},
+                );
+                div()
+                    .w(px(200.))
+                    .pt(px(300.))
+                    .child(div().relative().w_full().child(banner))
+            }
+        }
+        let mut bounds = |hovered| {
+            let (_, cx) = cx.add_window_view(|_, _| NoticeView { hovered });
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &"composer-notice-banner".into())
+                    .unwrap()
+                    .bounds()
+            })
+        };
+        let compact = bounds(false);
+        let expanded = bounds(true);
+        assert_eq!(
+            compact.size.height,
+            px(super::BANNER_LIFT + super::BANNER_OFFSET + super::BANNER_OVERLAP)
+        );
+        assert!(expanded.size.height > compact.size.height);
+        assert_eq!(expanded.bottom(), compact.bottom());
+    }
 
     #[test]
     fn timer_accumulates_only_while_active_and_clamps_frame_gaps() {
