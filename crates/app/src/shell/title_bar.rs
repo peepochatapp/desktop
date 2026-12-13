@@ -4,8 +4,9 @@ use gpui_kit::{
     ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
     prelude::FluentBuilder, px, svg,
 };
+use peepochat_config::AppConfig;
 
-use super::{Workspace, WorkspaceMenu};
+use super::{Workspace, WorkspaceMenu, sidebar::channel_label};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
@@ -55,7 +56,38 @@ pub(super) fn icon_button(
         .child(lucide(icon).size(px(16.)))
 }
 
+fn window_title(config: &AppConfig, logins: &[String]) -> String {
+    let label = |login: &String| {
+        config
+            .twitch
+            .channels
+            .iter()
+            .find(|channel| channel.login == *login)
+            .map(channel_label)
+            .unwrap_or_else(|| login.clone())
+    };
+    match logins {
+        [] => "Peepochat".to_owned(),
+        [one] => format!("{} - Peepochat", label(one)),
+        [one, two] => format!("{} and {} - Peepochat", label(one), label(two)),
+        [first, rest @ ..] => format!("{} and {} more... - Peepochat", label(first), rest.len()),
+    }
+}
+
 impl Workspace {
+    pub(super) fn update_title(
+        &mut self,
+        config: &AppConfig,
+        logins: &[String],
+        window: &mut Window,
+    ) {
+        let title = window_title(config, logins);
+        if self.title != title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+    }
+
     fn render_logo_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let bounds = self.logo_bounds.clone();
@@ -314,5 +346,31 @@ fn draws_end_window_controls(window: &Window, cx: &App) -> bool {
     {
         let _ = (window, cx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peepochat_config::ops;
+
+    #[test]
+    fn title_uses_visible_channels_in_split_order() {
+        let mut config = AppConfig::default();
+        let logins = ["one", "two", "three", "four"].map(String::from);
+        for login in &logins {
+            config = ops::set_active_channel(&config, login);
+        }
+        config.twitch.channels[0].display_name = Some("One".into());
+        assert_eq!(window_title(&config, &[]), "Peepochat");
+        assert_eq!(window_title(&config, &logins[..1]), "One - Peepochat");
+        assert_eq!(
+            window_title(&config, &logins[..2]),
+            "One and two - Peepochat"
+        );
+        assert_eq!(
+            window_title(&config, &logins),
+            "One and 3 more... - Peepochat"
+        );
     }
 }

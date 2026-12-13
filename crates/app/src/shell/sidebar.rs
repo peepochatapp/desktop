@@ -123,7 +123,7 @@ pub(super) fn sidebar_entries(config: &AppConfig) -> Vec<(String, SidebarEntry)>
         .collect()
 }
 
-fn channel_label(channel: &TwitchChannel) -> String {
+pub(super) fn channel_label(channel: &TwitchChannel) -> String {
     channel
         .display_name
         .clone()

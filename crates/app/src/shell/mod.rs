@@ -85,6 +85,7 @@ pub struct PaneDrag {
 }
 
 pub struct Workspace {
+    title: String,
     session: Entity<Session>,
     panes: HashMap<String, Entity<ChatPane>>,
     sidebar_visible: bool,
@@ -154,6 +155,7 @@ impl Workspace {
             }),
         ];
         Self {
+            title: String::new(),
             session,
             panes: HashMap::new(),
             sidebar_visible,
@@ -524,6 +526,7 @@ impl Workspace {
         let palette = *cx.palette();
         let config = self.config(cx).clone();
         if config.twitch.channels.is_empty() {
+            self.update_title(&config, &[], window);
             self.session.update(cx, |session, cx| {
                 session.set_visible_rooms(HashSet::new(), cx)
             });
@@ -538,6 +541,7 @@ impl Workspace {
                 .into_any_element();
         }
         if let Some(split) = active_split(&config).cloned() {
+            self.update_title(&config, &split.channels, window);
             let visible: HashSet<String> = split.channels.iter().cloned().collect();
             self.session
                 .update(cx, |session, cx| session.set_visible_rooms(visible, cx));
@@ -554,6 +558,7 @@ impl Workspace {
         } else {
             config.twitch.channels[0].login.clone()
         };
+        self.update_title(&config, std::slice::from_ref(&login), window);
         self.session.update(cx, |session, cx| {
             session.set_visible_rooms(HashSet::from([login.clone()]), cx)
         });
