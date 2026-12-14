@@ -78,7 +78,6 @@ const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const EVENT_BATCH_LIMIT: usize = 512;
-const MAX_USER_CACHE: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
@@ -231,7 +230,7 @@ pub struct Session {
     send_connected: bool,
     _poll_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
-    user_cache: IndexMap<String, Arc<TwitchUser>>,
+    user_cache: HashMap<String, Arc<TwitchUser>>,
     card_cache: Option<cards::CardCache>,
     visible_rooms: HashSet<String>,
     last_sent_at: HashMap<String, chrono::DateTime<Utc>>,
@@ -380,7 +379,7 @@ impl Session {
             _read_task: read_task,
             _poll_task: None,
             refresh_task: None,
-            user_cache: IndexMap::new(),
+            user_cache: HashMap::new(),
             card_cache: None,
             visible_rooms: HashSet::new(),
             last_sent_at: HashMap::new(),
@@ -1430,10 +1429,7 @@ impl Session {
                             Err(error) => tracing::warn!(%error, channel = %login, "failed to load channel twitch emotes"),
                         }
                         match user_emotes {
-                            Ok(emotes) => {
-                                assets.twitch_user_emotes =
-                                    picker::dedupe_room_user_emotes(emotes, &session.user_emotes);
-                            }
+                            Ok(emotes) => assets.twitch_user_emotes = emotes,
                             Err(error) => tracing::warn!(%error, channel = %login, "failed to load twitch emotes"),
                         }
                         missing_owner_ids = picker::collect_missing_owner_ids(
@@ -1549,14 +1545,6 @@ impl Session {
             .map(|emote| Arc::new(emote.to_catalog_emote()))
             .collect();
         self.global_twitch_emotes = emotes;
-    }
-
-    fn cache_user(&mut self, login: String, user: Arc<TwitchUser>) {
-        self.user_cache.shift_remove(&login);
-        self.user_cache.insert(login, user);
-        while self.user_cache.len() > MAX_USER_CACHE {
-            self.user_cache.shift_remove_index(0);
-        }
     }
 
     pub fn picker_platforms(&self, login: &str, cx: &App) -> Vec<EmotePickerPlatform> {
@@ -1785,16 +1773,7 @@ impl Session {
                     Err(error) => tracing::warn!(%error, "failed to load global badges"),
                 }
                 match emotes {
-                    Ok(emotes) => {
-                        session.set_user_emotes(emotes);
-                        for assets in session.room_assets.values_mut() {
-                            if !assets.twitch_user_emotes.is_empty() {
-                                let existing = std::mem::take(&mut assets.twitch_user_emotes);
-                                assets.twitch_user_emotes =
-                                    picker::dedupe_room_user_emotes(existing, &session.user_emotes);
-                            }
-                        }
-                    }
+                    Ok(emotes) => session.set_user_emotes(emotes),
                     Err(error) => tracing::warn!(%error, "failed to load user emotes"),
                 }
                 match global_emotes {
@@ -2374,7 +2353,7 @@ impl Session {
                 Err(_) => return None,
             };
             let _ = this.update(cx, |session, _| {
-                session.cache_user(login, user.clone());
+                session.user_cache.insert(login, user.clone());
                 if session.auth_generation == generation {
                     session.resolved_profile_ids.insert(user.id.clone());
                     session
@@ -2546,8 +2525,8 @@ mod tests {
     use super::roster::AccountRosterStore;
     use super::secrets::AccountSecrets;
     use super::{
-        AuthState, ComposerNotice, ComposerNoticeKind, ConfigWriter, MAX_USER_CACHE, PendingSend,
-        SavedAccount, SendBlock, Session,
+        AuthState, ComposerNotice, ComposerNoticeKind, ConfigWriter, PendingSend, SavedAccount,
+        SendBlock, Session,
     };
     use crate::runtime;
 
@@ -2932,41 +2911,6 @@ mod tests {
             None
         );
         assert!(!AccountRosterStore::new(dir.path().to_path_buf()).exists());
-    }
-
-    #[gpui_kit::test]
-    fn user_cache_bounds_entries_and_evicts_oldest(cx: &mut TestAppContext) {
-        runtime::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let session =
-            cx.update(|cx| Session::offline(dir.path().into(), create_default_config(), cx));
-
-        session.update(cx, |session, _| {
-            for i in 0..(MAX_USER_CACHE + 25) {
-                let login = format!("user{i}");
-                session.cache_user(
-                    login.clone(),
-                    Arc::new(TwitchUser {
-                        id: i.to_string(),
-                        login,
-                        display_name: format!("User {i}"),
-                        profile_image_url: String::new(),
-                        description: String::new(),
-                        created_at: None,
-                        broadcaster_type: String::new(),
-                    }),
-                );
-            }
-            assert_eq!(session.user_cache.len(), MAX_USER_CACHE);
-            assert!(!session.user_cache.contains_key("user0"));
-            assert!(!session.user_cache.contains_key("user24"));
-            assert!(session.user_cache.contains_key("user25"));
-            assert!(
-                session
-                    .user_cache
-                    .contains_key(&format!("user{}", MAX_USER_CACHE + 24))
-            );
-        });
     }
 
     #[gpui_kit::test]

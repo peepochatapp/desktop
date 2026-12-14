@@ -85,6 +85,7 @@ impl Element for RemoteImage {
         cx: &mut App,
     ) {
         if bounds.intersect(&window.content_mask().bounds).is_empty() {
+            let _ = ImageStore::get(&self.url, cx);
             return;
         }
         let style = self.resolved_style();

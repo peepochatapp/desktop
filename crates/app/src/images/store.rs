@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,10 +16,8 @@ const MEMORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 const MEMORY_EVICT_TARGET_BYTES: usize = 64 * 1024 * 1024;
 const EVICTION_IDLE: Duration = Duration::from_secs(10);
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
-const ANIMATED_IDLE_EVICT: Duration = Duration::from_secs(45);
+const ANIMATED_IDLE_EVICT: Duration = Duration::from_secs(120);
 const FAILED_IDLE_EVICT: Duration = Duration::from_secs(180);
-const MAX_IMAGE_SIZES: usize = 16_384;
-const MAX_PENDING_SIZES: usize = 4_096;
 const MAX_DOWNLOAD_BYTES: usize = 24 * 1024 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(45);
 const MAX_ATTEMPTS: u32 = 4;
@@ -107,8 +105,6 @@ impl Global for ImageStore {}
 
 static IMAGE_SIZES: LazyLock<RwLock<HashMap<SharedString, (u32, u32)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-static PENDING_SIZES: LazyLock<RwLock<HashSet<SharedString>>> =
-    LazyLock::new(|| RwLock::new(HashSet::new()));
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 impl ImageStore {
@@ -132,26 +128,12 @@ impl ImageStore {
     }
 
     pub fn peek_size(url: &SharedString) -> Option<(u32, u32)> {
-        if let Some(size) = IMAGE_SIZES.read().get(url).copied() {
-            return Some(size);
-        }
-        let mut pending = PENDING_SIZES.write();
-        if pending.len() < MAX_PENDING_SIZES {
-            pending.insert(url.clone());
-        }
-        None
+        IMAGE_SIZES.read().get(url).copied()
     }
 
     fn record_size(url: &SharedString, size: (u32, u32)) {
-        let prev = {
-            let mut sizes = IMAGE_SIZES.write();
-            if sizes.len() >= MAX_IMAGE_SIZES && !sizes.contains_key(url) {
-                sizes.clear();
-            }
-            sizes.insert(url.clone(), size)
-        };
-        let was_pending = PENDING_SIZES.write().remove(url);
-        if prev != Some(size) && (prev.is_some() || was_pending) {
+        let prev = IMAGE_SIZES.write().insert(url.clone(), size);
+        if prev != Some(size) {
             GENERATION.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -635,19 +617,18 @@ mod tests {
     }
 
     #[test]
-    fn record_size_only_bumps_generation_when_needed_for_layout() {
-        let unqueried = SharedString::from("https://test.invalid/unqueried-gen-check");
+    fn record_size_bumps_generation_only_when_size_is_new_or_changed() {
+        let url = SharedString::from("https://test.invalid/generation-check");
         let before = ImageStore::generation();
-        ImageStore::record_size(&unqueried, (64, 64));
-        assert_eq!(ImageStore::generation(), before);
+        ImageStore::record_size(&url, (128, 64));
+        let first = ImageStore::generation();
+        assert!(first > before);
+        assert_eq!(ImageStore::peek_size(&url), Some((128, 64)));
 
-        let queried = SharedString::from("https://test.invalid/queried-gen-check");
-        assert_eq!(ImageStore::peek_size(&queried), None);
-        ImageStore::record_size(&queried, (128, 64));
-        let after_first = ImageStore::generation();
-        assert!(after_first > before);
+        ImageStore::record_size(&url, (128, 64));
+        assert_eq!(ImageStore::generation(), first);
 
-        ImageStore::record_size(&queried, (128, 64));
-        assert_eq!(ImageStore::generation(), after_first);
+        ImageStore::record_size(&url, (64, 64));
+        assert!(ImageStore::generation() > first);
     }
 }

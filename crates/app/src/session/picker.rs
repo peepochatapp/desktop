@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use peepochat_config::TwitchChannel;
 use peepochat_emotes::picker::{TwitchPickerEmote, TwitchPickerSources};
 use peepochat_model::{CatalogEmote, EmoteOwner, TwitchUser, normalize_login};
@@ -71,23 +70,6 @@ pub(super) fn build_twitch_picker_sources(
     }
 }
 
-pub(super) fn dedupe_room_user_emotes(
-    room_user_emotes: Vec<TwitchEmote>,
-    user_all_emotes: &[TwitchEmote],
-) -> Vec<TwitchEmote> {
-    if user_all_emotes.is_empty() {
-        return room_user_emotes;
-    }
-    let user_by_id: HashMap<&str, &TwitchEmote> = user_all_emotes
-        .iter()
-        .map(|emote| (emote.id.as_str(), emote))
-        .collect();
-    room_user_emotes
-        .into_iter()
-        .filter(|emote| user_by_id.get(emote.id.as_str()).copied() != Some(emote))
-        .collect()
-}
-
 pub(super) fn build_twitch_catalog_emotes(
     user_all_emotes: &[Arc<CatalogEmote>],
     room_user_emotes: &[TwitchEmote],
@@ -154,7 +136,7 @@ pub(super) fn resolve_current_channel_profile(
     room_id: Option<&str>,
     login: &str,
     broadcaster_profiles: &HashMap<String, TwitchUser>,
-    user_cache: &IndexMap<String, Arc<TwitchUser>>,
+    user_cache: &HashMap<String, Arc<TwitchUser>>,
     channels: &[TwitchChannel],
 ) -> Option<TwitchUser> {
     let normalized_login = normalize_login(login);
@@ -494,7 +476,7 @@ mod tests {
             Some("100"),
             "forsen",
             &HashMap::new(),
-            &IndexMap::new(),
+            &HashMap::new(),
             &channels,
         )
         .unwrap();
@@ -514,7 +496,7 @@ mod tests {
             Some("100"),
             "forsen",
             &profiles,
-            &IndexMap::new(),
+            &HashMap::new(),
             &channels,
         )
         .unwrap();
@@ -539,24 +521,5 @@ mod tests {
         assert_eq!(ids, vec!["1", "2", "3"]);
         assert!(Arc::ptr_eq(&catalog[0], &user_all[0]));
         assert!(Arc::ptr_eq(&catalog[2], &global[1]));
-    }
-
-    #[test]
-    fn dedupe_room_user_emotes_drops_exact_duplicates_of_user_emotes() {
-        let user_all = vec![
-            raw_twitch_emote("1", "A", Some("subscriptions"), Some("1000"), Some("100")),
-            raw_twitch_emote("2", "B", Some("globals"), None, Some("0")),
-        ];
-        let room_user = vec![
-            raw_twitch_emote("1", "A", Some("subscriptions"), Some("1000"), Some("100")),
-            raw_twitch_emote("2", "B", Some("follower"), None, Some("100")),
-            raw_twitch_emote("3", "C", Some("follower"), None, Some("100")),
-        ];
-        let deduped = dedupe_room_user_emotes(room_user.clone(), &user_all);
-        let ids: Vec<&str> = deduped.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["2", "3"]);
-
-        let untouched = dedupe_room_user_emotes(room_user, &[]);
-        assert_eq!(untouched.len(), 3);
     }
 }
