@@ -393,6 +393,7 @@ impl RowEnv {
     fn badge_atom(&self, url: &str, title: &str) -> Atom {
         let size = self.metrics.badge_size;
         let title = SharedString::from(title.to_owned());
+        let image = SharedString::from(url.to_owned());
         Atom::new(
             size,
             size,
@@ -400,9 +401,10 @@ impl RowEnv {
                 .id(SharedString::from(format!("badge-{url}")))
                 .size(size)
                 .app_tooltip(Tooltip::text(title).chat_hover())
-                .child(remote_image(url.to_owned()).size(size)),
+                .child(remote_image(image.clone()).size(size)),
         )
         .margin_x(px(0.), px(2.))
+        .preload(vec![image])
     }
 
     fn badge_items(&self, message: &ChatMessage, items: &mut Vec<FlowItem>) {
@@ -458,6 +460,8 @@ impl RowEnv {
             scale,
             emote.image.best_for_scale(scale),
         );
+        let image = SharedString::from(emote.image.best_for_scale(scale).to_owned());
+        let mut images = vec![image.clone()];
         let mut container = div()
             .id(SharedString::from(format!(
                 "emote-{}-{}",
@@ -469,11 +473,7 @@ impl RowEnv {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                remote_image(emote.image.best_for_scale(scale).to_owned())
-                    .w(width)
-                    .h(height),
-            );
+            .child(remote_image(image).w(width).h(height));
         for overlay in &emote.overlays {
             let overlay_width = emote_width(
                 &overlay.image,
@@ -481,6 +481,8 @@ impl RowEnv {
                 scale,
                 overlay.image.best_for_scale(scale),
             );
+            let overlay_image = SharedString::from(overlay.image.best_for_scale(scale).to_owned());
+            images.push(overlay_image.clone());
             container = container.child(
                 div()
                     .absolute()
@@ -488,11 +490,7 @@ impl RowEnv {
                     .left((width - overlay_width) / 2.0)
                     .w(overlay_width)
                     .h(height)
-                    .child(
-                        remote_image(overlay.image.best_for_scale(scale).to_owned())
-                            .w(overlay_width)
-                            .h(height),
-                    ),
+                    .child(remote_image(overlay_image).w(overlay_width).h(height)),
             );
         }
         let container =
@@ -514,6 +512,7 @@ impl RowEnv {
         )
         .margin_y(self.metrics.emote_margin)
         .copy_text(copy)
+        .preload(images)
     }
 
     fn gif_atom(&self, gif: &ChatGif) -> Atom {
@@ -534,9 +533,15 @@ impl RowEnv {
                 .h(height)
                 .rounded(px(4.))
                 .overflow_hidden()
-                .child(remote_image(url).w(width).h(height).corner_radius(px(4.))),
+                .child(
+                    remote_image(url.clone())
+                        .w(width)
+                        .h(height)
+                        .corner_radius(px(4.)),
+                ),
         )
         .copy_text(gif.url.clone())
+        .preload(vec![url])
     }
 
     fn push_span(

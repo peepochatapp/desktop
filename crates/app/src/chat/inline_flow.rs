@@ -11,6 +11,8 @@ use gpui_kit::{
     Window, fill, font, point, px, size,
 };
 
+use crate::images::ImageStore;
+
 use super::selection::{
     ChatSelection, FlowGeometry, FragmentCarets, FragmentGeometry, LineGeometry,
 };
@@ -124,6 +126,7 @@ pub struct Atom {
     pub margin_right: Pixels,
     pub margin_y: Pixels,
     pub element: AnyElement,
+    images: Vec<SharedString>,
 }
 
 impl Atom {
@@ -136,7 +139,13 @@ impl Atom {
             margin_right: Pixels::ZERO,
             margin_y: Pixels::ZERO,
             element: element.into_any_element(),
+            images: Vec::new(),
         }
+    }
+
+    pub fn preload(mut self, images: Vec<SharedString>) -> Self {
+        self.images = images;
+        self
     }
 
     pub fn copy_text(mut self, text: impl Into<SharedString>) -> Self {
@@ -530,6 +539,13 @@ impl Element for InlineFlow {
         cx: &mut App,
     ) {
         if prepaint.clipped {
+            for item in &self.items {
+                if let FlowItem::Atom(atom) = item {
+                    for url in &atom.images {
+                        let _ = ImageStore::get(url, cx);
+                    }
+                }
+            }
             return;
         }
 
@@ -979,8 +995,63 @@ fn word_chunks(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FragmentKind, Line, LineBuilder, VerticalExtent, word_chunks};
-    use gpui_kit::{Pixels, px};
+    use super::{Atom, FragmentKind, Line, LineBuilder, TextSpan, VerticalExtent, word_chunks};
+    use crate::images::{ImageStore, remote_image};
+    use gpui_kit::{
+        Context, IntoElement, ParentElement, Pixels, Render, SharedString, Styled, TestAppContext,
+        Window, div, px,
+    };
+    use std::time::{Duration, Instant};
+
+    struct Flows;
+
+    impl Render for Flows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let flow = |id: &'static str, url: &'static str| {
+                super::inline_flow(id, "Outfit", px(13.), px(18.))
+                    .items(vec![
+                        TextSpan::new("hello ", gpui_kit::black()).into(),
+                        Atom::new(px(28.), px(28.), remote_image(url).size(px(28.)))
+                            .preload(vec![SharedString::from(url)])
+                            .into(),
+                    ])
+                    .into_any_element()
+            };
+            div().size_full().child(
+                div()
+                    .h(px(100.))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(flow("visible", "https://example.com/visible"))
+                    .child(div().flex_shrink_0().h(px(400.)))
+                    .child(flow("clipped", "https://example.com/clipped")),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn clipped_flows_still_request_their_images(cx: &mut TestAppContext) {
+        let stale = Instant::now() - Duration::from_secs(3600);
+        cx.update(|cx| {
+            ImageStore::install_failed_for_tests(
+                &["https://example.com/visible", "https://example.com/clipped"],
+                stale,
+                cx,
+            )
+        });
+        let window = cx.add_window(|_, _| Flows);
+        cx.run_until_parked();
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        for url in ["https://example.com/visible", "https://example.com/clipped"] {
+            let used = cx.update(|cx| ImageStore::last_used_for_tests(url, cx));
+            assert!(
+                used.is_some_and(|used| used > stale),
+                "{url} was not requested"
+            );
+        }
+    }
 
     fn outfit(font_size: f32, line_height: f32) -> VerticalExtent {
         VerticalExtent::text(px(font_size), px(-0.26 * font_size), px(line_height))
