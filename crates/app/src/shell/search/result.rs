@@ -237,7 +237,7 @@ impl Search {
         let row_id = &self.row_ids[index];
         let body = match self.bodies.get(row_id) {
             Some(cached)
-                if cached.item_ptr == ptr
+                if item_ptr(&cached.item) == ptr
                     && cached.catalog_version == version
                     && cached.zero_width == zero_width =>
             {
@@ -259,7 +259,7 @@ impl Search {
                 self.bodies.insert(
                     row_id.clone(),
                     CachedBody {
-                        item_ptr: ptr,
+                        item: item.clone(),
                         catalog_version: version,
                         zero_width,
                         body: built.clone(),

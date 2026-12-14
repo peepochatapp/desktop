@@ -193,7 +193,7 @@ pub(super) struct CachedEnv {
 }
 
 pub(super) struct CachedBody {
-    pub(super) item_ptr: usize,
+    pub(super) item: peepochat_model::TimelineItem,
     pub(super) catalog_version: u64,
     pub(super) zero_width: bool,
     pub(super) body: Option<Rc<BodyModel>>,
