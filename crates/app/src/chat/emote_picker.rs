@@ -260,7 +260,7 @@ impl EmotePicker {
         }
     }
 
-    fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, index: usize, scale_factor: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let mut row = div()
             .w_full()
@@ -278,7 +278,7 @@ impl EmotePicker {
             let width = emote_picker_cell_width_px(ratio_bucket_for_emote(emote)) as f32;
             let (image_width, image_height) = picker_image_size(emote, width - 4.);
             let code = emote.code.clone();
-            let url = emote.image.best_for_scale(2.0).to_owned();
+            let url = emote.image.best_for_scale(scale_factor).to_owned();
             row =
                 row.child(
                     div()
@@ -461,7 +461,9 @@ impl EmotePicker {
         }
         list(
             self.list.clone(),
-            cx.processor(|picker, index, _, cx| picker.render_row(index, cx)),
+            cx.processor(|picker, index, window, cx| {
+                picker.render_row(index, window.scale_factor(), cx)
+            }),
         )
         .flex_1()
         .min_w_0()

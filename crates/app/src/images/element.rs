@@ -84,6 +84,9 @@ impl Element for RemoteImage {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if bounds.intersect(&window.content_mask().bounds).is_empty() {
+            return;
+        }
         let style = self.resolved_style();
         let url = self.url.clone();
         let corners = if self.corner_radius > Pixels::ZERO {

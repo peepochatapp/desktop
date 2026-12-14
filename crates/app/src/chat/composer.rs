@@ -794,12 +794,12 @@ impl Composer {
         cx.notify();
     }
 
-    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_suggestions(&self, scale_factor: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.chatter.suggestions.is_empty() {
             return Some(self.render_chatter_suggestions(cx));
         }
         if !self.colon.suggestions.is_empty() {
-            return Some(self.render_emote_suggestions(cx));
+            return Some(self.render_emote_suggestions(scale_factor, cx));
         }
         if self.command_open() {
             return Some(self.render_command_suggestions(cx));
@@ -807,7 +807,7 @@ impl Composer {
         None
     }
 
-    fn render_emote_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_emote_suggestions(&self, scale_factor: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let current = self.colon.current;
         let rows = self
@@ -816,7 +816,7 @@ impl Composer {
             .iter()
             .enumerate()
             .map(|(index, emote)| {
-                let url = emote.image.best_for_scale(2.0).to_owned();
+                let url = emote.image.best_for_scale(scale_factor).to_owned();
                 suggestion_row(
                     SharedString::from(format!("emote-suggestion-{index}")),
                     index == current,
@@ -1165,7 +1165,7 @@ impl Render for Composer {
         let session = self.session.read(cx);
         let can_send = session.can_send() && self.ban_block(cx).is_none();
         let has_text = !self.input.read(cx).value().trim().is_empty();
-        let suggestions = self.render_suggestions(cx);
+        let suggestions = self.render_suggestions(window.scale_factor(), cx);
         let banner = self.render_banner(window, cx);
         let modes_popover = self.render_modes_popover(cx);
         let modes_select = self.render_modes_select(cx);
