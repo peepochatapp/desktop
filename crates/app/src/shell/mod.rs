@@ -104,6 +104,7 @@ pub struct Workspace {
     pane_drag: Option<PaneDrag>,
     sidebar_drag: Option<sidebar::SidebarDrag>,
     sidebar_generation: u64,
+    watched_rooms: HashMap<String, sidebar::WatchedRoom>,
     geometry: Rc<RefCell<Geometry>>,
     toasts: Entity<ToastLayer>,
     bounds_task: Option<Task<()>>,
@@ -176,6 +177,7 @@ impl Workspace {
             pane_drag: None,
             sidebar_drag: None,
             sidebar_generation: 0,
+            watched_rooms: HashMap::new(),
             geometry: Rc::default(),
             toasts: cx.new(|_| ToastLayer::default()),
             bounds_task: None,
@@ -724,6 +726,7 @@ impl Render for Workspace {
         self.geometry.borrow_mut().panes.clear();
         self.geometry.borrow_mut().containers.clear();
         let main = self.render_main(window, cx);
+        self.sync_watched_rooms(cx);
         self.apply_pending_focus(window, cx);
         self.track_focused_pane(window, cx);
         let sidebar = self
