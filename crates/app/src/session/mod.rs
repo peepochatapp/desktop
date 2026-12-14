@@ -42,8 +42,8 @@ use peepochat_irc::send::{
     slow_mode_remaining_seconds, timeout_composer_notice_id,
 };
 use peepochat_model::{
-    AutomodHeldMessage, AutomodHeldStatus, BlockedUsers, ChatEvent, ConnectionRole, SystemMessage,
-    TimelineItem, TwitchUser, normalize_login,
+    AutomodHeldMessage, AutomodHeldStatus, BlockedUsers, CatalogEmote, ChatEvent, ConnectionRole,
+    SystemMessage, TimelineItem, TwitchUser, normalize_login,
 };
 use peepochat_twitch::badges::{
     BadgeCatalog, fetch_channel_badge_catalog, fetch_global_badge_catalog,
@@ -78,6 +78,7 @@ const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const EVENT_BATCH_LIMIT: usize = 512;
+const MAX_USER_CACHE: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
@@ -215,9 +216,12 @@ pub struct Session {
     auth: AuthState,
     emote_service: ThirdPartyEmoteService,
     global_emotes: Option<Arc<GlobalEmotes>>,
-    global_badges: BadgeCatalog,
+    empty_badges: Arc<BadgeCatalog>,
+    global_badges: Arc<BadgeCatalog>,
     user_emotes: Vec<TwitchEmote>,
+    user_emote_catalog: Vec<Arc<CatalogEmote>>,
     global_twitch_emotes: Vec<TwitchEmote>,
+    global_twitch_catalog: Vec<Arc<CatalogEmote>>,
     broadcaster_profiles: HashMap<String, TwitchUser>,
     resolved_profile_ids: HashSet<String>,
     inflight_profile_ids: HashSet<String>,
@@ -227,7 +231,7 @@ pub struct Session {
     send_connected: bool,
     _poll_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
-    user_cache: HashMap<String, Arc<TwitchUser>>,
+    user_cache: IndexMap<String, Arc<TwitchUser>>,
     card_cache: Option<cards::CardCache>,
     visible_rooms: HashSet<String>,
     last_sent_at: HashMap<String, chrono::DateTime<Utc>>,
@@ -360,9 +364,12 @@ impl Session {
             auth,
             emote_service: ThirdPartyEmoteService::with_client(runtime::http()),
             global_emotes: None,
-            global_badges: BadgeCatalog::default(),
+            empty_badges: Arc::new(BadgeCatalog::default()),
+            global_badges: Arc::new(BadgeCatalog::default()),
             user_emotes: Vec::new(),
+            user_emote_catalog: Vec::new(),
             global_twitch_emotes: Vec::new(),
+            global_twitch_catalog: Vec::new(),
             broadcaster_profiles: HashMap::new(),
             resolved_profile_ids: HashSet::new(),
             inflight_profile_ids: HashSet::new(),
@@ -373,7 +380,7 @@ impl Session {
             _read_task: read_task,
             _poll_task: None,
             refresh_task: None,
-            user_cache: HashMap::new(),
+            user_cache: IndexMap::new(),
             card_cache: None,
             visible_rooms: HashSet::new(),
             last_sent_at: HashMap::new(),
@@ -667,7 +674,7 @@ impl Session {
             .map(|channel| channel.login.clone())
             .collect();
         for login in profile_changed_logins {
-            self.rebuild_room_picker(&login, cx);
+            self.bump_room_picker_revision(&login, cx);
         }
         if previous.chat.max_live_messages_per_channel
             != self.config.chat.max_live_messages_per_channel
@@ -1423,7 +1430,10 @@ impl Session {
                             Err(error) => tracing::warn!(%error, channel = %login, "failed to load channel twitch emotes"),
                         }
                         match user_emotes {
-                            Ok(emotes) => assets.twitch_user_emotes = emotes,
+                            Ok(emotes) => {
+                                assets.twitch_user_emotes =
+                                    picker::dedupe_room_user_emotes(emotes, &session.user_emotes);
+                            }
                             Err(error) => tracing::warn!(%error, channel = %login, "failed to load twitch emotes"),
                         }
                         missing_owner_ids = picker::collect_missing_owner_ids(
@@ -1525,6 +1535,47 @@ impl Session {
         .detach();
     }
 
+    fn set_user_emotes(&mut self, emotes: Vec<TwitchEmote>) {
+        self.user_emote_catalog = emotes
+            .iter()
+            .map(|emote| Arc::new(emote.to_catalog_emote()))
+            .collect();
+        self.user_emotes = emotes;
+    }
+
+    fn set_global_twitch_emotes(&mut self, emotes: Vec<TwitchEmote>) {
+        self.global_twitch_catalog = emotes
+            .iter()
+            .map(|emote| Arc::new(emote.to_catalog_emote()))
+            .collect();
+        self.global_twitch_emotes = emotes;
+    }
+
+    fn cache_user(&mut self, login: String, user: Arc<TwitchUser>) {
+        self.user_cache.shift_remove(&login);
+        self.user_cache.insert(login, user);
+        while self.user_cache.len() > MAX_USER_CACHE {
+            self.user_cache.shift_remove_index(0);
+        }
+    }
+
+    pub fn picker_platforms(&self, login: &str, cx: &App) -> Vec<EmotePickerPlatform> {
+        let Some(room) = self.rooms.get(login) else {
+            return Vec::new();
+        };
+        let empty_global = GlobalEmotes::default();
+        let empty_room = RoomEmotes::default();
+        let global = self.global_emotes.as_deref().unwrap_or(&empty_global);
+        let room_emotes = self
+            .room_assets
+            .get(login)
+            .and_then(|assets| assets.third_party.as_deref())
+            .unwrap_or(&empty_room);
+        let options = self.third_party_options();
+        let room_id = room.read(cx).room_id.clone();
+        self.build_room_picker(login, room_id.as_deref(), global, room_emotes, &options)
+    }
+
     fn build_room_picker(
         &self,
         login: &str,
@@ -1567,27 +1618,13 @@ impl Session {
         build_picker_platforms(&input)
     }
 
-    fn rebuild_room_picker(&mut self, login: &str, cx: &mut Context<Self>) {
+    fn bump_room_picker_revision(&self, login: &str, cx: &mut Context<Self>) {
         let Some(room) = self.rooms.get(login).cloned() else {
             return;
         };
-        let empty_global = GlobalEmotes::default();
-        let empty_room = RoomEmotes::default();
-        let global = self.global_emotes.as_deref().unwrap_or(&empty_global);
-        let room_emotes = self
-            .room_assets
-            .get(login)
-            .and_then(|assets| assets.third_party.as_deref())
-            .unwrap_or(&empty_room);
-        let options = self.third_party_options();
-        let room_id = room.read(cx).room_id.clone();
-        let platforms =
-            self.build_room_picker(login, room_id.as_deref(), global, room_emotes, &options);
         room.update(cx, |room, cx| {
-            if *room.picker != platforms {
-                room.picker = Arc::new(platforms);
-                cx.notify();
-            }
+            room.picker_revision = room.picker_revision.wrapping_add(1);
+            cx.notify();
         });
     }
 
@@ -1622,7 +1659,7 @@ impl Session {
             })
             .collect();
         for login in affected {
-            self.rebuild_room_picker(&login, cx);
+            self.bump_room_picker_revision(&login, cx);
         }
     }
 
@@ -1639,29 +1676,20 @@ impl Session {
             .unwrap_or(&empty_room);
         let options = self.third_party_options();
         let twitch_emotes = picker::build_twitch_catalog_emotes(
-            &self.user_emotes,
+            &self.user_emote_catalog,
             assets
                 .map(|assets| assets.twitch_user_emotes.as_slice())
                 .unwrap_or(&[]),
-            &self.global_twitch_emotes,
+            &self.global_twitch_catalog,
         );
-        let catalog = EmoteCatalog::build(global, room_emotes, &twitch_emotes, &options);
-        let room_id = room.read(cx).room_id.clone();
-        let platforms =
-            self.build_room_picker(login, room_id.as_deref(), global, room_emotes, &options);
+        let sets = ThirdPartyEmoteSets::from_global_and_room(global, room_emotes);
+        let catalog = EmoteCatalog::from_sets_and_twitch(&sets, &twitch_emotes, &options);
         room.update(cx, |room, cx| {
-            let mut changed = false;
             if *room.catalog != catalog {
                 room.catalog = Arc::new(catalog);
-                changed = true;
             }
-            if *room.picker != platforms {
-                room.picker = Arc::new(platforms);
-                changed = true;
-            }
-            if changed {
-                cx.notify();
-            }
+            room.picker_revision = room.picker_revision.wrapping_add(1);
+            cx.notify();
         });
     }
 
@@ -1669,25 +1697,29 @@ impl Session {
         let Some(room) = self.rooms.get(login).cloned() else {
             return;
         };
-        let mut catalog = if self.config.chat.badges.twitch_enabled {
-            self.global_badges.clone()
-        } else {
-            BadgeCatalog::default()
-        };
-        if self.config.chat.badges.twitch_enabled
-            && let Some(channel) = self
-                .room_assets
-                .get(login)
-                .and_then(|assets| assets.channel_badges.as_ref())
+        let next = if !self.config.chat.badges.twitch_enabled {
+            self.empty_badges.clone()
+        } else if let Some(channel) = self
+            .room_assets
+            .get(login)
+            .and_then(|assets| assets.channel_badges.as_ref())
+            .filter(|badges| !badges.is_empty())
         {
+            let mut catalog = (*self.global_badges).clone();
             catalog.extend(
                 channel
                     .iter()
                     .map(|(key, badge)| (key.clone(), badge.clone())),
             );
-        }
+            Arc::new(catalog)
+        } else {
+            self.global_badges.clone()
+        };
         room.update(cx, |room, cx| {
-            room.badges = Arc::new(catalog);
+            if Arc::ptr_eq(&room.badges, &next) || *room.badges == *next {
+                return;
+            }
+            room.badges = next;
             cx.notify();
         });
     }
@@ -1704,7 +1736,9 @@ impl Session {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         let generation = self.auth_generation;
         self.user_emotes.clear();
+        self.user_emote_catalog.clear();
         self.global_twitch_emotes.clear();
+        self.global_twitch_catalog.clear();
         self.inflight_profile_ids.clear();
         for assets in self.room_assets.values_mut() {
             assets.twitch_channel_emotes.clear();
@@ -1747,15 +1781,24 @@ impl Session {
                     return;
                 }
                 match badges {
-                    Ok(badges) => session.global_badges = badges,
+                    Ok(badges) => session.global_badges = Arc::new(badges),
                     Err(error) => tracing::warn!(%error, "failed to load global badges"),
                 }
                 match emotes {
-                    Ok(emotes) => session.user_emotes = emotes,
+                    Ok(emotes) => {
+                        session.set_user_emotes(emotes);
+                        for assets in session.room_assets.values_mut() {
+                            if !assets.twitch_user_emotes.is_empty() {
+                                let existing = std::mem::take(&mut assets.twitch_user_emotes);
+                                assets.twitch_user_emotes =
+                                    picker::dedupe_room_user_emotes(existing, &session.user_emotes);
+                            }
+                        }
+                    }
                     Err(error) => tracing::warn!(%error, "failed to load user emotes"),
                 }
                 match global_emotes {
-                    Ok(emotes) => session.global_twitch_emotes = emotes,
+                    Ok(emotes) => session.set_global_twitch_emotes(emotes),
                     Err(error) => tracing::warn!(%error, "failed to load global twitch emotes"),
                 }
                 let known_room_ids: Vec<String> = session
@@ -2331,7 +2374,7 @@ impl Session {
                 Err(_) => return None,
             };
             let _ = this.update(cx, |session, _| {
-                session.user_cache.insert(login, user.clone());
+                session.cache_user(login, user.clone());
                 if session.auth_generation == generation {
                     session.resolved_profile_ids.insert(user.id.clone());
                     session
@@ -2490,18 +2533,21 @@ async fn poll_channels(helix: &HelixClient, logins: &[String]) -> ChannelPoll {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Instant;
 
+    use gpui_kit::TestAppContext;
     use peepochat_config::{ConfigStore, TwitchAccount, create_default_config, ops};
     use peepochat_irc::send::SendBlockKind;
-    use peepochat_model::{SelfChatState, TwitchUser};
+    use peepochat_model::{EmoteImage, ResolvedBadge, SelfChatState, TwitchUser};
     use peepochat_twitch::auth::{TokenSet, ValidatedToken};
+    use peepochat_twitch::badges::BadgeCatalog;
 
     use super::roster::AccountRosterStore;
     use super::secrets::AccountSecrets;
     use super::{
-        AuthState, ComposerNotice, ComposerNoticeKind, ConfigWriter, PendingSend, SavedAccount,
-        SendBlock, Session,
+        AuthState, ComposerNotice, ComposerNoticeKind, ConfigWriter, MAX_USER_CACHE, PendingSend,
+        SavedAccount, SendBlock, Session,
     };
     use crate::runtime;
 
@@ -2886,5 +2932,80 @@ mod tests {
             None
         );
         assert!(!AccountRosterStore::new(dir.path().to_path_buf()).exists());
+    }
+
+    #[gpui_kit::test]
+    fn user_cache_bounds_entries_and_evicts_oldest(cx: &mut TestAppContext) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            cx.update(|cx| Session::offline(dir.path().into(), create_default_config(), cx));
+
+        session.update(cx, |session, _| {
+            for i in 0..(MAX_USER_CACHE + 25) {
+                let login = format!("user{i}");
+                session.cache_user(
+                    login.clone(),
+                    Arc::new(TwitchUser {
+                        id: i.to_string(),
+                        login,
+                        display_name: format!("User {i}"),
+                        profile_image_url: String::new(),
+                        description: String::new(),
+                        created_at: None,
+                        broadcaster_type: String::new(),
+                    }),
+                );
+            }
+            assert_eq!(session.user_cache.len(), MAX_USER_CACHE);
+            assert!(!session.user_cache.contains_key("user0"));
+            assert!(!session.user_cache.contains_key("user24"));
+            assert!(session.user_cache.contains_key("user25"));
+            assert!(
+                session
+                    .user_cache
+                    .contains_key(&format!("user{}", MAX_USER_CACHE + 24))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rooms_share_global_badge_catalog_and_bump_picker_revision_lazily(cx: &mut TestAppContext) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = create_default_config();
+        config.twitch.channels = vec![
+            peepochat_config::create_twitch_channel("alpha", None, None),
+            peepochat_config::create_twitch_channel("beta", None, None),
+        ];
+        let session = cx.update(|cx| Session::offline(dir.path().into(), config, cx));
+
+        session.update(cx, |session, cx| {
+            let mut global = BadgeCatalog::default();
+            global.insert(
+                "staff/1".into(),
+                ResolvedBadge {
+                    set: "staff".into(),
+                    version: "1".into(),
+                    title: "Staff".into(),
+                    description: None,
+                    image: EmoteImage::single("https://cdn.example/staff.png"),
+                    click_url: None,
+                },
+            );
+            session.global_badges = Arc::new(global);
+            session.rebuild_room_badges("alpha", cx);
+            session.rebuild_room_badges("beta", cx);
+
+            let alpha_badges = session.room("alpha").unwrap().read(cx).badges.clone();
+            let beta_badges = session.room("beta").unwrap().read(cx).badges.clone();
+            assert!(Arc::ptr_eq(&alpha_badges, &beta_badges));
+            assert!(Arc::ptr_eq(&alpha_badges, &session.global_badges));
+
+            let before = session.room("alpha").unwrap().read(cx).picker_revision;
+            session.rebuild_room_catalog("alpha", cx);
+            let after = session.room("alpha").unwrap().read(cx).picker_revision;
+            assert!(after > before);
+        });
     }
 }

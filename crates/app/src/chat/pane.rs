@@ -527,9 +527,10 @@ impl ChatPane {
             cx.notify();
             return false;
         }
+        let session = self.session.clone();
         let room = self.room.clone();
         let trigger = self.composer.read(cx).emote_trigger();
-        let picker = cx.new(|cx| EmotePicker::new(room, trigger, window, cx));
+        let picker = cx.new(|cx| EmotePicker::new(session, room, trigger, window, cx));
         cx.subscribe_in(
             &picker,
             window,

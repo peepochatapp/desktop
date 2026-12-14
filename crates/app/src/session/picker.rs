@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use peepochat_config::TwitchChannel;
 use peepochat_emotes::picker::{TwitchPickerEmote, TwitchPickerSources};
 use peepochat_model::{CatalogEmote, EmoteOwner, TwitchUser, normalize_login};
@@ -70,21 +71,46 @@ pub(super) fn build_twitch_picker_sources(
     }
 }
 
-pub(super) fn build_twitch_catalog_emotes(
+pub(super) fn dedupe_room_user_emotes(
+    room_user_emotes: Vec<TwitchEmote>,
     user_all_emotes: &[TwitchEmote],
+) -> Vec<TwitchEmote> {
+    if user_all_emotes.is_empty() {
+        return room_user_emotes;
+    }
+    let user_by_id: HashMap<&str, &TwitchEmote> = user_all_emotes
+        .iter()
+        .map(|emote| (emote.id.as_str(), emote))
+        .collect();
+    room_user_emotes
+        .into_iter()
+        .filter(|emote| user_by_id.get(emote.id.as_str()).copied() != Some(emote))
+        .collect()
+}
+
+pub(super) fn build_twitch_catalog_emotes(
+    user_all_emotes: &[Arc<CatalogEmote>],
     room_user_emotes: &[TwitchEmote],
-    global_emotes: &[TwitchEmote],
-) -> Vec<CatalogEmote> {
-    let mut known: HashSet<&str> = HashSet::new();
+    global_emotes: &[Arc<CatalogEmote>],
+) -> Vec<Arc<CatalogEmote>> {
+    let mut known: HashSet<&str> = HashSet::with_capacity(
+        user_all_emotes.len() + room_user_emotes.len() + global_emotes.len(),
+    );
     let mut result =
         Vec::with_capacity(user_all_emotes.len() + room_user_emotes.len() + global_emotes.len());
-    for emote in user_all_emotes
-        .iter()
-        .chain(room_user_emotes.iter())
-        .chain(global_emotes.iter())
-    {
+    for emote in user_all_emotes {
         if known.insert(emote.id.as_str()) {
-            result.push(emote.to_catalog_emote());
+            result.push(emote.clone());
+        }
+    }
+    for emote in room_user_emotes {
+        if known.insert(emote.id.as_str()) {
+            result.push(Arc::new(emote.to_catalog_emote()));
+        }
+    }
+    for emote in global_emotes {
+        if known.insert(emote.id.as_str()) {
+            result.push(emote.clone());
         }
     }
     result
@@ -128,7 +154,7 @@ pub(super) fn resolve_current_channel_profile(
     room_id: Option<&str>,
     login: &str,
     broadcaster_profiles: &HashMap<String, TwitchUser>,
-    user_cache: &HashMap<String, Arc<TwitchUser>>,
+    user_cache: &IndexMap<String, Arc<TwitchUser>>,
     channels: &[TwitchChannel],
 ) -> Option<TwitchUser> {
     let normalized_login = normalize_login(login);
@@ -468,7 +494,7 @@ mod tests {
             Some("100"),
             "forsen",
             &HashMap::new(),
-            &HashMap::new(),
+            &IndexMap::new(),
             &channels,
         )
         .unwrap();
@@ -488,7 +514,7 @@ mod tests {
             Some("100"),
             "forsen",
             &profiles,
-            &HashMap::new(),
+            &IndexMap::new(),
             &channels,
         )
         .unwrap();
@@ -496,18 +522,41 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_twitch_catalog_emotes_across_sources() {
-        let user_all = vec![raw_twitch_emote("1", "A", None, None, None)];
+    fn deduplicates_twitch_catalog_emotes_and_shares_arcs_across_sources() {
+        let user_all = vec![Arc::new(
+            raw_twitch_emote("1", "A", None, None, None).to_catalog_emote(),
+        )];
         let room_user = vec![
             raw_twitch_emote("1", "A", None, None, None),
             raw_twitch_emote("2", "B", None, None, None),
         ];
         let global = vec![
-            raw_twitch_emote("2", "B", None, None, None),
-            raw_twitch_emote("3", "C", None, None, None),
+            Arc::new(raw_twitch_emote("2", "B", None, None, None).to_catalog_emote()),
+            Arc::new(raw_twitch_emote("3", "C", None, None, None).to_catalog_emote()),
         ];
         let catalog = build_twitch_catalog_emotes(&user_all, &room_user, &global);
         let ids: Vec<&str> = catalog.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "2", "3"]);
+        assert!(Arc::ptr_eq(&catalog[0], &user_all[0]));
+        assert!(Arc::ptr_eq(&catalog[2], &global[1]));
+    }
+
+    #[test]
+    fn dedupe_room_user_emotes_drops_exact_duplicates_of_user_emotes() {
+        let user_all = vec![
+            raw_twitch_emote("1", "A", Some("subscriptions"), Some("1000"), Some("100")),
+            raw_twitch_emote("2", "B", Some("globals"), None, Some("0")),
+        ];
+        let room_user = vec![
+            raw_twitch_emote("1", "A", Some("subscriptions"), Some("1000"), Some("100")),
+            raw_twitch_emote("2", "B", Some("follower"), None, Some("100")),
+            raw_twitch_emote("3", "C", Some("follower"), None, Some("100")),
+        ];
+        let deduped = dedupe_room_user_emotes(room_user.clone(), &user_all);
+        let ids: Vec<&str> = deduped.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["2", "3"]);
+
+        let untouched = dedupe_room_user_emotes(room_user, &[]);
+        assert_eq!(untouched.len(), 3);
     }
 }
