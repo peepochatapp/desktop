@@ -82,6 +82,16 @@ fn provider_sort_priority(provider: EmoteProvider) -> u8 {
 }
 
 pub(crate) fn compare_codes_case_insensitive(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        for (l, r) in left.bytes().zip(right.bytes()) {
+            let ord = l.to_ascii_lowercase().cmp(&r.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+    }
+
     left.to_lowercase()
         .cmp(&right.to_lowercase())
         .then_with(|| left.cmp(right))
@@ -95,16 +105,43 @@ fn clamp_floor_char_boundary(text: &str, index: usize) -> usize {
     pos
 }
 
-fn test_token(token: &str, query: &str, mode: EmoteCompletionSearchMode) -> bool {
-    let normalized = query.to_lowercase();
-    if normalized.is_empty() {
+fn ascii_contains_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
         return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
+fn test_token(
+    token: &str,
+    normalized_query: &str,
+    query_is_ascii: bool,
+    mode: EmoteCompletionSearchMode,
+) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+
+    if query_is_ascii && token.is_ascii() {
+        let tb = token.as_bytes();
+        let qb = normalized_query.as_bytes();
+        return match mode {
+            EmoteCompletionSearchMode::StartsWith => {
+                tb.len() >= qb.len() && tb[..qb.len()].eq_ignore_ascii_case(qb)
+            }
+            EmoteCompletionSearchMode::Includes => ascii_contains_ignore_case(tb, qb),
+        };
     }
 
     let haystack = token.to_lowercase();
     match mode {
-        EmoteCompletionSearchMode::StartsWith => haystack.starts_with(&normalized),
-        EmoteCompletionSearchMode::Includes => haystack.contains(&normalized),
+        EmoteCompletionSearchMode::StartsWith => haystack.starts_with(normalized_query),
+        EmoteCompletionSearchMode::Includes => haystack.contains(normalized_query),
     }
 }
 
@@ -118,12 +155,14 @@ pub fn complete_emotes(
         return Vec::new();
     }
 
+    let normalized_query = query.to_lowercase();
+    let query_is_ascii = normalized_query.is_ascii();
     let mut used: HashSet<&str> = HashSet::new();
     let mut matches: Vec<Arc<CatalogEmote>> = Vec::new();
 
     for emote in candidates {
         let token = emote.code.as_str();
-        if used.contains(token) || !test_token(token, query, mode) {
+        if used.contains(token) || !test_token(token, &normalized_query, query_is_ascii, mode) {
             continue;
         }
         used.insert(token);

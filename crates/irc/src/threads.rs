@@ -100,7 +100,7 @@ pub fn reply_in_thread(message: &ChatMessage, thread_id: &str) -> ChatReply {
         parent_display_name: message.display_name.clone(),
         parent_user_name: message.user_name.clone(),
         parent_body: message.text.clone(),
-        parent_color: message.color.clone(),
+        parent_color: message.color.as_deref().map(str::to_owned),
     }
 }
 
@@ -127,7 +127,7 @@ pub fn build_reply_thread(items: &[TimelineItem], reply: &ChatReply) -> ReplyThr
     } else {
         let source_reply = members
             .iter()
-            .filter_map(|message| message.reply.as_ref())
+            .filter_map(|message| message.reply.as_deref())
             .find(|member_reply| member_reply.parent_message_id == thread_id)
             .unwrap_or(reply);
         ReplyThreadRoot::Snapshot(snapshot_from_reply(thread_id, source_reply))
@@ -157,7 +157,7 @@ fn snapshot_from_message(message: &ChatMessage) -> ReplyThreadSnapshot {
         display_name: message.display_name.clone(),
         user_name: message.user_name.clone(),
         body: message.text.clone(),
-        color: message.color.clone(),
+        color: message.color.as_deref().map(str::to_owned),
     }
 }
 
@@ -220,20 +220,20 @@ mod tests {
     ) -> ChatMessage {
         ChatMessage {
             id: id.to_owned(),
-            channel: "chan".to_owned(),
-            room_id: Some("1".to_owned()),
+            channel: "chan".into(),
+            room_id: Some("1".into()),
             source_room_id: None,
             user_id: Some(format!("uid-{user_name}")),
             user_name: user_name.to_owned(),
             display_name: display_name.to_owned(),
             text: text.to_owned(),
-            color: color.map(str::to_owned),
+            color: color.map(Into::into),
             received_at: ts(ts_ms),
             badges: Vec::new(),
             badge_info: Vec::new(),
             emotes: Vec::new(),
             gifs: Vec::new(),
-            reply,
+            reply: reply.map(Box::new),
             bits: None,
             deleted_at: None,
             flags: MessageFlags::default(),

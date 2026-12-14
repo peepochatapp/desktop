@@ -9,6 +9,14 @@ pub fn code_point_range_to_byte_range(
         return None;
     }
 
+    if text.is_ascii() {
+        if code_point_start >= text.len() {
+            return None;
+        }
+        let end = code_point_end_inclusive.saturating_add(1).min(text.len());
+        return (code_point_start < end).then_some(code_point_start..end);
+    }
+
     let mut byte_start = None;
     let mut byte_end = None;
     let mut last_end = 0;

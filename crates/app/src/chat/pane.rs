@@ -1602,7 +1602,7 @@ mod tests {
         TimelineItem::chat(
             ChatMessage {
                 id: id.to_owned(),
-                channel: "forsen".to_owned(),
+                channel: "forsen".into(),
                 room_id: None,
                 source_room_id: None,
                 user_id: Some(user_id.to_owned()),

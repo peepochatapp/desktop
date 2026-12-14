@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -89,13 +91,88 @@ impl ThirdPartyEmoteSets {
     }
 }
 
+#[derive(Debug, Clone)]
+#[repr(transparent)]
+struct EmoteByCode(Arc<CatalogEmote>);
+
+impl Borrow<str> for EmoteByCode {
+    fn borrow(&self) -> &str {
+        &self.0.code
+    }
+}
+
+impl PartialEq for EmoteByCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.code == other.0.code
+    }
+}
+
+impl Eq for EmoteByCode {}
+
+impl Hash for EmoteByCode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.code.hash(state);
+    }
+}
+
+#[derive(Debug, Clone)]
+#[repr(transparent)]
+struct EmoteById(Arc<CatalogEmote>);
+
+impl Borrow<str> for EmoteById {
+    fn borrow(&self) -> &str {
+        &self.0.id
+    }
+}
+
+impl PartialEq for EmoteById {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+
+impl Eq for EmoteById {}
+
+impl Hash for EmoteById {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.id.hash(state);
+    }
+}
+
+fn third_party_slot(provider: EmoteProvider) -> Option<usize> {
+    match provider {
+        EmoteProvider::Bttv => Some(0),
+        EmoteProvider::Ffz => Some(1),
+        EmoteProvider::SevenTv => Some(2),
+        EmoteProvider::Twitch => None,
+    }
+}
+
+fn emote_by_code_sets_eq(left: &HashSet<EmoteByCode>, right: &HashSet<EmoteByCode>) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|entry| {
+            right
+                .get(entry.0.code.as_str())
+                .is_some_and(|other| Arc::ptr_eq(&entry.0, &other.0) || entry.0 == other.0)
+        })
+}
+
+fn emote_by_id_sets_eq(left: &HashSet<EmoteById>, right: &HashSet<EmoteById>) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|entry| {
+            right
+                .get(entry.0.id.as_str())
+                .is_some_and(|other| Arc::ptr_eq(&entry.0, &other.0) || entry.0 == other.0)
+        })
+}
+
 #[derive(Debug)]
 struct EmoteCatalogInner {
     version: u64,
-    third_party_by_code: HashMap<String, Arc<CatalogEmote>>,
-    twitch_by_code: HashMap<String, Arc<CatalogEmote>>,
-    twitch_by_id: HashMap<String, Arc<CatalogEmote>>,
-    third_party_by_id: HashMap<(EmoteProvider, String), Arc<CatalogEmote>>,
+    third_party_by_code: HashSet<EmoteByCode>,
+    twitch_by_code: HashSet<EmoteByCode>,
+    twitch_by_id: HashSet<EmoteById>,
+    third_party_by_id: [HashSet<EmoteById>; 3],
     completion_candidates: Vec<Arc<CatalogEmote>>,
 }
 
@@ -109,10 +186,17 @@ impl PartialEq for EmoteCatalog {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return true;
         }
-        self.inner.third_party_by_code == other.inner.third_party_by_code
-            && self.inner.twitch_by_code == other.inner.twitch_by_code
-            && self.inner.twitch_by_id == other.inner.twitch_by_id
-            && self.inner.third_party_by_id == other.inner.third_party_by_id
+        emote_by_code_sets_eq(
+            &self.inner.third_party_by_code,
+            &other.inner.third_party_by_code,
+        ) && emote_by_code_sets_eq(&self.inner.twitch_by_code, &other.inner.twitch_by_code)
+            && emote_by_id_sets_eq(&self.inner.twitch_by_id, &other.inner.twitch_by_id)
+            && self
+                .inner
+                .third_party_by_id
+                .iter()
+                .zip(other.inner.third_party_by_id.iter())
+                .all(|(l, r)| emote_by_id_sets_eq(l, r))
     }
 }
 
@@ -129,10 +213,10 @@ impl EmoteCatalog {
         Self {
             inner: Arc::new(EmoteCatalogInner {
                 version: next_version(),
-                third_party_by_code: HashMap::new(),
-                twitch_by_code: HashMap::new(),
-                twitch_by_id: HashMap::new(),
-                third_party_by_id: HashMap::new(),
+                third_party_by_code: HashSet::new(),
+                twitch_by_code: HashSet::new(),
+                twitch_by_id: HashSet::new(),
+                third_party_by_id: std::array::from_fn(|_| HashSet::new()),
                 completion_candidates: Vec::new(),
             }),
         }
@@ -162,22 +246,26 @@ impl EmoteCatalog {
         twitch_emotes: &[Arc<CatalogEmote>],
         options: &ThirdPartyEmoteFetchOptions,
     ) -> Self {
-        let mut third_party_by_code = HashMap::new();
-        let mut third_party_by_id = HashMap::new();
-        let mut twitch_by_code = HashMap::new();
-        let mut twitch_by_id = HashMap::new();
-        let mut completion_candidates = Vec::new();
+        let third_party_est: usize = EmoteProvider::THIRD_PARTY
+            .iter()
+            .filter(|&&p| options.is_provider_enabled(p))
+            .filter_map(|&p| sets.for_provider(p))
+            .map(|s| s.channel.len() + s.global.len())
+            .sum();
+
+        let mut third_party_by_code = HashSet::with_capacity(third_party_est);
+        let mut third_party_by_id: [HashSet<EmoteById>; 3] =
+            std::array::from_fn(|_| HashSet::new());
+        let mut twitch_by_code = HashSet::with_capacity(twitch_emotes.len());
+        let mut twitch_by_id = HashSet::with_capacity(twitch_emotes.len());
+        let mut completion_candidates = Vec::with_capacity(twitch_emotes.len() + third_party_est);
 
         for emote in twitch_emotes {
             if emote.provider != EmoteProvider::Twitch {
                 continue;
             }
-            twitch_by_id
-                .entry(emote.id.clone())
-                .or_insert_with(|| emote.clone());
-            twitch_by_code
-                .entry(emote.code.clone())
-                .or_insert_with(|| emote.clone());
+            twitch_by_id.insert(EmoteById(emote.clone()));
+            twitch_by_code.insert(EmoteByCode(emote.clone()));
             completion_candidates.push(emote.clone());
         }
 
@@ -188,6 +276,11 @@ impl EmoteCatalog {
             let Some(provider_sets) = sets.for_provider(provider) else {
                 continue;
             };
+            let Some(slot) = third_party_slot(provider) else {
+                continue;
+            };
+            third_party_by_id[slot]
+                .reserve(provider_sets.channel.len() + provider_sets.global.len());
 
             for emote in provider_sets
                 .channel
@@ -200,15 +293,21 @@ impl EmoteCatalog {
                 {
                     continue;
                 }
-                third_party_by_code
-                    .entry(emote.code.clone())
-                    .or_insert_with(|| emote.clone());
-                third_party_by_id
-                    .entry((emote.provider, emote.id.clone()))
-                    .or_insert_with(|| emote.clone());
+                third_party_by_code.insert(EmoteByCode(emote.clone()));
+                if let Some(emote_slot) = third_party_slot(emote.provider) {
+                    third_party_by_id[emote_slot].insert(EmoteById(emote.clone()));
+                }
                 completion_candidates.push(emote.clone());
             }
         }
+
+        third_party_by_code.shrink_to_fit();
+        twitch_by_code.shrink_to_fit();
+        twitch_by_id.shrink_to_fit();
+        for set in &mut third_party_by_id {
+            set.shrink_to_fit();
+        }
+        completion_candidates.shrink_to_fit();
 
         Self {
             inner: Arc::new(EmoteCatalogInner {
@@ -230,27 +329,42 @@ impl EmoteCatalog {
             return catalogs[0].clone();
         }
 
-        let mut third_party_by_code = HashMap::new();
-        let mut twitch_by_code = HashMap::new();
-        let mut twitch_by_id = HashMap::new();
-        let mut third_party_by_id = HashMap::new();
-        let mut completion_candidates = Vec::new();
+        let mut third_party_by_code = HashSet::new();
+        let mut twitch_by_code = HashSet::new();
+        let mut twitch_by_id = HashSet::new();
+        let mut third_party_by_id: [HashSet<EmoteById>; 3] =
+            std::array::from_fn(|_| HashSet::new());
+        let total_candidates: usize = catalogs
+            .iter()
+            .map(|c| c.inner.completion_candidates.len())
+            .sum();
+        let mut completion_candidates = Vec::with_capacity(total_candidates);
 
         for catalog in catalogs {
-            for (k, v) in &catalog.inner.third_party_by_code {
-                third_party_by_code.insert(k.clone(), v.clone());
+            for entry in &catalog.inner.third_party_by_code {
+                third_party_by_code.replace(entry.clone());
             }
-            for (k, v) in &catalog.inner.twitch_by_code {
-                twitch_by_code.insert(k.clone(), v.clone());
+            for entry in &catalog.inner.twitch_by_code {
+                twitch_by_code.replace(entry.clone());
             }
-            for (k, v) in &catalog.inner.twitch_by_id {
-                twitch_by_id.insert(k.clone(), v.clone());
+            for entry in &catalog.inner.twitch_by_id {
+                twitch_by_id.replace(entry.clone());
             }
-            for (k, v) in &catalog.inner.third_party_by_id {
-                third_party_by_id.insert(k.clone(), v.clone());
+            for (slot, set) in catalog.inner.third_party_by_id.iter().enumerate() {
+                for entry in set {
+                    third_party_by_id[slot].replace(entry.clone());
+                }
             }
             completion_candidates.extend(catalog.inner.completion_candidates.iter().cloned());
         }
+
+        third_party_by_code.shrink_to_fit();
+        twitch_by_code.shrink_to_fit();
+        twitch_by_id.shrink_to_fit();
+        for set in &mut third_party_by_id {
+            set.shrink_to_fit();
+        }
+        completion_candidates.shrink_to_fit();
 
         Self {
             inner: Arc::new(EmoteCatalogInner {
@@ -285,18 +399,22 @@ impl EmoteCatalog {
             .third_party_by_code
             .get(code)
             .or_else(|| self.inner.twitch_by_code.get(code))
+            .map(|entry| &entry.0)
     }
 
     pub fn get_third_party(&self, code: &str) -> Option<&Arc<CatalogEmote>> {
-        self.inner.third_party_by_code.get(code)
+        self.inner
+            .third_party_by_code
+            .get(code)
+            .map(|entry| &entry.0)
     }
 
     pub fn get_twitch_by_code(&self, code: &str) -> Option<&Arc<CatalogEmote>> {
-        self.inner.twitch_by_code.get(code)
+        self.inner.twitch_by_code.get(code).map(|entry| &entry.0)
     }
 
     pub fn get_twitch_by_id(&self, id: &str) -> Option<&Arc<CatalogEmote>> {
-        self.inner.twitch_by_id.get(id)
+        self.inner.twitch_by_id.get(id).map(|entry| &entry.0)
     }
 
     pub fn get_third_party_by_id(
@@ -304,9 +422,10 @@ impl EmoteCatalog {
         provider: EmoteProvider,
         id: &str,
     ) -> Option<&Arc<CatalogEmote>> {
-        self.inner
-            .third_party_by_id
-            .get(&(provider, id.to_string()))
+        let slot = third_party_slot(provider)?;
+        self.inner.third_party_by_id[slot]
+            .get(id)
+            .map(|entry| &entry.0)
     }
 
     pub fn completion_candidates(&self) -> &[Arc<CatalogEmote>] {
@@ -465,5 +584,53 @@ mod tests {
 
         let all_enabled = sets.filtered(&ThirdPartyEmoteFetchOptions::default());
         assert_eq!(all_enabled, sets);
+    }
+
+    #[test]
+    fn equality_checks_emote_metadata_and_merge_replaces_later_entries() {
+        let e1 = catalog_emote("id-1", "PogU", EmoteProvider::SevenTv);
+        let mut e1_updated = (*e1).clone();
+        e1_updated.image = EmoteImage::single("https://example.test/id-1-v2.webp");
+        let e1_updated = Arc::new(e1_updated);
+
+        let opts = ThirdPartyEmoteFetchOptions::default();
+        let c1 = EmoteCatalog::from_third_party_sets(
+            &ThirdPartyEmoteSets {
+                seventv: ThirdPartyProviderEmotes {
+                    channel: vec![e1.clone()],
+                    global: vec![],
+                },
+                ..Default::default()
+            },
+            &opts,
+        );
+        let c2 = EmoteCatalog::from_third_party_sets(
+            &ThirdPartyEmoteSets {
+                seventv: ThirdPartyProviderEmotes {
+                    channel: vec![e1_updated.clone()],
+                    global: vec![],
+                },
+                ..Default::default()
+            },
+            &opts,
+        );
+
+        assert_ne!(c1, c2);
+        assert_eq!(
+            c1.get_third_party_by_id(EmoteProvider::SevenTv, "id-1")
+                .map(|e| &*e.image.url_1x),
+            Some("https://example.test/id-1.webp")
+        );
+        assert!(
+            c1.get_third_party_by_id(EmoteProvider::Twitch, "id-1")
+                .is_none()
+        );
+
+        let merged = EmoteCatalog::merge(&[c1, c2.clone()]);
+        assert_eq!(merged, c2);
+        assert_eq!(
+            &*merged.get("PogU").unwrap().image.url_1x,
+            "https://example.test/id-1-v2.webp"
+        );
     }
 }

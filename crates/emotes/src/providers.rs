@@ -454,6 +454,13 @@ struct BttvChannelOwner<'a> {
 }
 
 fn bttv_cdn_url(emote_id: &str, scale: &str) -> String {
+    if !emote_id.is_empty()
+        && emote_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return format!("https://cdn.betterttv.net/emote/{emote_id}/{scale}.webp");
+    }
     if let Ok(mut parsed) = Url::parse("https://cdn.betterttv.net/emote") {
         if let Ok(mut segments) = parsed.path_segments_mut() {
             segments.push(emote_id);
@@ -487,9 +494,9 @@ fn map_bttv_emote(
         code: code.to_string(),
         provider: EmoteProvider::Bttv,
         image: EmoteImage {
-            url_1x: bttv_cdn_url(id, "1x"),
-            url_2x: Some(bttv_cdn_url(id, "2x")),
-            url_4x: Some(bttv_cdn_url(id, "3x")),
+            url_1x: bttv_cdn_url(id, "1x").into(),
+            url_2x: Some(bttv_cdn_url(id, "2x").into()),
+            url_4x: Some(bttv_cdn_url(id, "3x").into()),
             size_1x: size_if_positive(emote.width, emote.height),
         },
         zero_width: false,
@@ -542,10 +549,12 @@ fn resolve_bttv_owner(
 
 pub fn parse_bttv_global_response(body: &str) -> Result<Vec<Arc<CatalogEmote>>, serde_json::Error> {
     let payload: Vec<BetterTtvEmotePayload> = serde_json::from_str(body)?;
-    Ok(payload
+    let mut emotes: Vec<Arc<CatalogEmote>> = payload
         .iter()
         .filter_map(|emote| map_bttv_emote(emote, None).map(Arc::new))
-        .collect())
+        .collect();
+    emotes.shrink_to_fit();
+    Ok(emotes)
 }
 
 pub fn parse_bttv_room_response(
@@ -569,12 +578,14 @@ pub fn parse_bttv_room_response(
         login: login.as_str(),
     });
 
-    Ok(payload
+    let mut emotes: Vec<Arc<CatalogEmote>> = payload
         .channel_emotes
         .iter()
         .chain(payload.shared_emotes.iter())
         .filter_map(|emote| map_bttv_emote(emote, owner_ref.as_ref()).map(Arc::new))
-        .collect())
+        .collect();
+    emotes.shrink_to_fit();
+    Ok(emotes)
 }
 
 fn pick_ffz_scale(
@@ -625,9 +636,9 @@ fn map_ffz_emote(emote: &FfzEmotePayload) -> Option<CatalogEmote> {
         code: code.to_string(),
         provider: EmoteProvider::Ffz,
         image: EmoteImage {
-            url_1x,
-            url_2x,
-            url_4x,
+            url_1x: url_1x.into(),
+            url_2x: url_2x.map(Into::into),
+            url_4x: url_4x.map(Into::into),
             size_1x: size_if_positive(emote.width, emote.height),
         },
         zero_width: false,
@@ -661,6 +672,7 @@ pub fn parse_ffz_global_response(body: &str) -> Result<Vec<Arc<CatalogEmote>>, s
         }
     }
 
+    emotes.shrink_to_fit();
     Ok(emotes)
 }
 
@@ -677,11 +689,26 @@ pub fn parse_ffz_room_response(body: &str) -> Result<Vec<Arc<CatalogEmote>>, ser
             }
         }
     }
+    emotes.shrink_to_fit();
     Ok(emotes)
 }
 
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.is_char_boundary(prefix.len())
+        && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    if haystack.len() < suffix.len() {
+        return false;
+    }
+    let start = haystack.len() - suffix.len();
+    haystack.is_char_boundary(start) && haystack[start..].eq_ignore_ascii_case(suffix)
+}
+
 fn is_avif_file(file: &SevenTvFile) -> bool {
-    file.name.to_ascii_lowercase().ends_with(".avif")
+    ends_with_ignore_ascii_case(&file.name, ".avif")
         || file
             .format
             .as_deref()
@@ -692,27 +719,25 @@ fn is_supported_seventv_file(file: &SevenTvFile) -> bool {
     if file.name.trim().is_empty() || is_avif_file(file) {
         return false;
     }
-    let lower = file.name.to_ascii_lowercase();
-    lower.ends_with(".webp") || lower.ends_with(".gif") || lower.ends_with(".png")
+    ends_with_ignore_ascii_case(&file.name, ".webp")
+        || ends_with_ignore_ascii_case(&file.name, ".gif")
+        || ends_with_ignore_ascii_case(&file.name, ".png")
 }
 
 fn pick_seventv_scale_file<'a>(
     files: &'a [SevenTvFile],
     scale_prefix: &str,
 ) -> Option<&'a SevenTvFile> {
-    let webp_name = format!("{scale_prefix}webp");
-    if let Some(file) = files
-        .iter()
-        .find(|f| f.name.eq_ignore_ascii_case(&webp_name))
-    {
+    if let Some(file) = files.iter().find(|f| {
+        f.name.len() == scale_prefix.len() + 4
+            && starts_with_ignore_ascii_case(&f.name, scale_prefix)
+            && ends_with_ignore_ascii_case(&f.name, "webp")
+    }) {
         return Some(file);
     }
 
     files.iter().find(|f| {
-        is_supported_seventv_file(f)
-            && f.name
-                .to_ascii_lowercase()
-                .starts_with(&scale_prefix.to_ascii_lowercase())
+        is_supported_seventv_file(f) && starts_with_ignore_ascii_case(&f.name, scale_prefix)
     })
 }
 
@@ -742,14 +767,14 @@ fn build_seventv_image(host: &SevenTvHost) -> Option<EmoteImage> {
         .or_else(|| {
             host.files
                 .iter()
-                .find(|f| f.name.to_ascii_lowercase().starts_with("1x."))
+                .find(|f| starts_with_ignore_ascii_case(&f.name, "1x."))
                 .and_then(|f| size_if_positive(f.width, f.height))
         });
 
     Some(EmoteImage {
-        url_1x,
-        url_2x,
-        url_4x,
+        url_1x: url_1x.into(),
+        url_2x: url_2x.map(Into::into),
+        url_4x: url_4x.map(Into::into),
         size_1x,
     })
 }
@@ -816,11 +841,12 @@ pub fn parse_seventv_emote_set_response(
     body: &str,
 ) -> Result<ParsedSevenTvEmoteSet, serde_json::Error> {
     let payload: SevenTvEmoteSetPayload = serde_json::from_str(body)?;
-    let emotes = payload
+    let mut emotes: Vec<Arc<CatalogEmote>> = payload
         .emotes
         .iter()
         .filter_map(|e| map_seventv_active_emote(e).map(Arc::new))
         .collect();
+    emotes.shrink_to_fit();
     let name =
         non_empty_trimmed(payload.name.as_deref()).unwrap_or_else(|| "emote set".to_string());
 
@@ -865,7 +891,7 @@ pub fn parse_seventv_room_response(body: &str) -> Result<ParsedSevenTvRoom, serd
         None
     };
 
-    let emotes = payload
+    let mut emotes: Vec<Arc<CatalogEmote>> = payload
         .emote_set
         .as_ref()
         .map(|set| {
@@ -875,6 +901,7 @@ pub fn parse_seventv_room_response(body: &str) -> Result<ParsedSevenTvRoom, serd
                 .collect()
         })
         .unwrap_or_default();
+    emotes.shrink_to_fit();
 
     Ok(ParsedSevenTvRoom { binding, emotes })
 }
@@ -1001,6 +1028,19 @@ impl ServiceState {
 
     fn get_room_seventv_emotes(&self, room_id: &str) -> Option<&Vec<Arc<CatalogEmote>>> {
         match self.cache.get(&CacheKey::Room(
+            room_id.to_string(),
+            ThirdPartyProvider::SevenTv,
+        )) {
+            Some(CacheEntry::Ok(emotes)) => Some(emotes),
+            _ => None,
+        }
+    }
+
+    fn get_room_seventv_emotes_mut(
+        &mut self,
+        room_id: &str,
+    ) -> Option<&mut Vec<Arc<CatalogEmote>>> {
+        match self.cache.get_mut(&CacheKey::Room(
             room_id.to_string(),
             ThirdPartyProvider::SevenTv,
         )) {
@@ -1454,15 +1494,11 @@ impl ThirdPartyEmoteService {
         show_unlisted_emotes: bool,
     ) -> Option<Arc<CatalogEmote>> {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let current = state.get_room_seventv_emotes(room_id)?.clone();
+        let current = state.get_room_seventv_emotes_mut(room_id)?;
 
         let entry = Arc::new(map_seventv_active_emote(raw)?);
-        let mut next: Vec<Arc<CatalogEmote>> = current
-            .into_iter()
-            .filter(|emote| emote.id != entry.id)
-            .collect();
-        next.push(entry.clone());
-        state.set_room_seventv_emotes(room_id, next);
+        current.retain(|emote| emote.id != entry.id);
+        current.push(entry.clone());
 
         if !show_unlisted_emotes && !entry.listed {
             return None;
@@ -1476,14 +1512,11 @@ impl ThirdPartyEmoteService {
         emote_id: &str,
     ) -> Option<Arc<CatalogEmote>> {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let current = state.get_room_seventv_emotes(room_id)?.clone();
+        let current = state.get_room_seventv_emotes_mut(room_id)?;
 
-        let existing = current.iter().find(|emote| emote.id == emote_id)?.clone();
-        let next: Vec<Arc<CatalogEmote>> = current
-            .into_iter()
-            .filter(|emote| emote.id != emote_id)
-            .collect();
-        state.set_room_seventv_emotes(room_id, next);
+        let index = current.iter().position(|emote| emote.id == emote_id)?;
+        let existing = current.remove(index);
+        current.retain(|emote| emote.id != emote_id);
         Some(existing)
     }
 
@@ -1494,7 +1527,7 @@ impl ThirdPartyEmoteService {
         new_name: &str,
     ) -> Option<(Arc<CatalogEmote>, Arc<CatalogEmote>)> {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut current = state.get_room_seventv_emotes(room_id)?.clone();
+        let current = state.get_room_seventv_emotes_mut(room_id)?;
 
         let index = current.iter().position(|emote| emote.id == emote_id)?;
         let previous = current[index].clone();
@@ -1506,7 +1539,6 @@ impl ThirdPartyEmoteService {
         updated.code = new_name.to_string();
         let next = Arc::new(updated);
         current[index] = next.clone();
-        state.set_room_seventv_emotes(room_id, current);
         Some((previous, next))
     }
 
@@ -1645,7 +1677,7 @@ mod tests {
 
         assert_eq!(emotes[0].code, "SourPls");
         assert_eq!(
-            emotes[0].image.url_1x,
+            &*emotes[0].image.url_1x,
             "https://cdn.betterttv.net/emote/55028cd2135896936880fdd7/1x.webp"
         );
         assert_eq!(
@@ -1729,7 +1761,7 @@ mod tests {
         assert_eq!(emotes.len(), 1);
         assert_eq!(emotes[0].code, "CatBag");
         assert_eq!(
-            emotes[0].image.url_1x,
+            &*emotes[0].image.url_1x,
             "https://cdn.frankerfacez.com/emote/25927/animated/1.webp"
         );
         assert_eq!(
@@ -1819,7 +1851,7 @@ mod tests {
         assert!(!emote.listed);
         assert_eq!(emote.animated, Some(true));
         assert_eq!(emote.aliases, vec!["hazmat"]);
-        assert_eq!(emote.image.url_1x, "https://cdn.7tv.app/emote/e1/1x.webp");
+        assert_eq!(&*emote.image.url_1x, "https://cdn.7tv.app/emote/e1/1x.webp");
         assert_eq!(
             emote.image.url_2x.as_deref(),
             Some("https://cdn.7tv.app/emote/e1/2x.webp")
@@ -2298,7 +2330,7 @@ mod tests {
         let parsed = parse_seventv_emote_set_response(avif_only).unwrap();
         assert_eq!(parsed.emotes.len(), 1);
         assert_eq!(
-            parsed.emotes[0].image.url_1x,
+            &*parsed.emotes[0].image.url_1x,
             "https://cdn.7tv.app/emote/a1/1x.webp"
         );
         assert_eq!(

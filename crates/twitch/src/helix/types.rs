@@ -41,9 +41,9 @@ impl ChatBadgeVersion {
             title: self.title.clone(),
             description,
             image: EmoteImage {
-                url_1x: self.image_url_1x.clone(),
-                url_2x,
-                url_4x,
+                url_1x: self.image_url_1x.as_str().into(),
+                url_2x: url_2x.map(Into::into),
+                url_4x: url_4x.map(Into::into),
                 size_1x: Some(ImageSize {
                     width: 18,
                     height: 18,
@@ -186,19 +186,26 @@ impl TwitchEmote {
                     TwitchEmoteAnimationSetting::Default,
                     "dark",
                     "1.0",
+                )
+                .into(),
+                url_2x: Some(
+                    build_twitch_emote_cdn_url(
+                        &self.id,
+                        TwitchEmoteAnimationSetting::Default,
+                        "dark",
+                        "2.0",
+                    )
+                    .into(),
                 ),
-                url_2x: Some(build_twitch_emote_cdn_url(
-                    &self.id,
-                    TwitchEmoteAnimationSetting::Default,
-                    "dark",
-                    "2.0",
-                )),
-                url_4x: Some(build_twitch_emote_cdn_url(
-                    &self.id,
-                    TwitchEmoteAnimationSetting::Default,
-                    "dark",
-                    "3.0",
-                )),
+                url_4x: Some(
+                    build_twitch_emote_cdn_url(
+                        &self.id,
+                        TwitchEmoteAnimationSetting::Default,
+                        "dark",
+                        "3.0",
+                    )
+                    .into(),
+                ),
                 size_1x: Some(ImageSize {
                     width: 28,
                     height: 28,

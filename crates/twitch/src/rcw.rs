@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use peepochat_model::{EmoteImage, ResolvedBadge};
@@ -47,10 +48,10 @@ pub struct RcwMemberAssignment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedMemberBadge {
-    pub id: String,
-    pub title: String,
-    pub description: String,
-    pub image_url: String,
+    pub id: Arc<str>,
+    pub title: Arc<str>,
+    pub description: Arc<str>,
+    pub image_url: Arc<str>,
 }
 
 impl ResolvedMemberBadge {
@@ -58,14 +59,14 @@ impl ResolvedMemberBadge {
         let description = if self.description.trim().is_empty() {
             None
         } else {
-            Some(self.description.clone())
+            Some(self.description.to_string())
         };
         ResolvedBadge {
             set: "rcw-member".to_string(),
-            version: self.id.clone(),
-            title: self.title.clone(),
+            version: self.id.to_string(),
+            title: self.title.to_string(),
             description,
-            image: EmoteImage::single(self.image_url.clone()),
+            image: EmoteImage::single(Arc::clone(&self.image_url)),
             click_url: None,
         }
     }
@@ -89,10 +90,10 @@ pub fn build_member_badge_catalog(
         catalog.insert(
             def.id,
             ResolvedMemberBadge {
-                id: def.id.to_string(),
-                title: def.name.clone(),
-                description: def.description.clone(),
-                image_url: def.image.clone(),
+                id: Arc::from(def.id.to_string()),
+                title: Arc::from(def.name.as_str()),
+                description: Arc::from(def.description.as_str()),
+                image_url: Arc::from(def.image.as_str()),
             },
         );
     }
@@ -103,7 +104,7 @@ pub fn build_member_badge_index(
     assignments: &[RcwMemberAssignment],
     catalog: &HashMap<i64, ResolvedMemberBadge>,
 ) -> HashMap<String, ResolvedMemberBadge> {
-    let mut index = HashMap::new();
+    let mut index = HashMap::with_capacity(assignments.len());
     for assignment in assignments {
         let Some(raw_badge) = assignment.badge.as_deref() else {
             continue;
@@ -115,6 +116,7 @@ pub fn build_member_badge_index(
             index.insert(assignment.user_id.clone(), badge.clone());
         }
     }
+    index.shrink_to_fit();
     index
 }
 
@@ -216,10 +218,10 @@ mod tests {
         assert_eq!(
             catalog.get(&1),
             Some(&ResolvedMemberBadge {
-                id: "1".to_string(),
-                title: "OG".to_string(),
-                description: "Early supporter".to_string(),
-                image_url: "https://x/1.png".to_string(),
+                id: Arc::from("1"),
+                title: Arc::from("OG"),
+                description: Arc::from("Early supporter"),
+                image_url: Arc::from("https://x/1.png"),
             })
         );
 
@@ -227,6 +229,10 @@ mod tests {
             &[
                 RcwMemberAssignment {
                     user_id: "a".to_string(),
+                    badge: Some("1".to_string()),
+                },
+                RcwMemberAssignment {
+                    user_id: "a2".to_string(),
                     badge: Some("1".to_string()),
                 },
                 RcwMemberAssignment {
@@ -249,9 +255,13 @@ mod tests {
             &catalog,
         );
 
-        assert_eq!(index.len(), 2);
+        assert_eq!(index.len(), 3);
+        let a_badge = resolve_member_badge(Some("a"), &index).unwrap();
+        let a2_badge = resolve_member_badge(Some("a2"), &index).unwrap();
+        assert!(Arc::ptr_eq(&a_badge.title, &a2_badge.title));
+        assert!(Arc::ptr_eq(&a_badge.image_url, &a2_badge.image_url));
         assert_eq!(
-            resolve_member_badge(Some("b"), &index).map(|b| b.title.as_str()),
+            resolve_member_badge(Some("b"), &index).map(|b| &*b.title),
             Some("Dev")
         );
         assert_eq!(resolve_member_badge(Some("c"), &index), None);

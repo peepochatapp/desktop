@@ -7,7 +7,8 @@ use peepochat_irc::send::SelfModerationRestriction;
 use peepochat_model::{
     AutomodHeldMessage, AutomodHeldStatus, Badge, ChatMessage, Emote, EmoteProvider, MessageFlags,
     ModActionKind, NoticeActor, SuspiciousUserMessage, SuspiciousUserStatus, SystemEventKind,
-    SystemLevel, SystemMessage, Timestamp, automod_held_timeline_id, normalize_login,
+    SystemLevel, SystemMessage, Timestamp, automod_held_timeline_id, intern_channel,
+    intern_room_id, normalize_login,
 };
 use serde_json::{Map, Value};
 
@@ -373,22 +374,19 @@ fn badges_from_event_sub(value: Option<&Value>) -> Vec<Badge> {
             let alt = as_str(record.get("version")).trim();
             if !alt.is_empty() { alt } else { "1" }
         };
-        badges.push(Badge {
-            set: set.to_owned(),
-            version: version.to_owned(),
-        });
+        badges.push(Badge::interned(set, version));
     }
     badges
 }
 
 fn flags_from_badges(badges: &[Badge]) -> MessageFlags {
     MessageFlags {
-        is_broadcaster: badges.iter().any(|badge| badge.set == "broadcaster"),
-        is_moderator: badges.iter().any(|badge| badge.set == "moderator"),
+        is_broadcaster: badges.iter().any(|badge| &*badge.set == "broadcaster"),
+        is_moderator: badges.iter().any(|badge| &*badge.set == "moderator"),
         is_subscriber: badges
             .iter()
-            .any(|badge| badge.set == "subscriber" || badge.set == "founder"),
-        is_vip: badges.iter().any(|badge| badge.set == "vip"),
+            .any(|badge| &*badge.set == "subscriber" || &*badge.set == "founder"),
+        is_vip: badges.iter().any(|badge| &*badge.set == "vip"),
         is_first: false,
         is_action: false,
     }
@@ -457,10 +455,10 @@ fn interpret_automod_hold(
     let flags = flags_from_badges(&badges);
     let timeline_id = automod_held_timeline_id(&channel, &message_id);
 
-    let chat_message = ChatMessage {
+    let mut chat_message = ChatMessage {
         id: message_id,
-        channel: channel.clone(),
-        room_id: resolve_room_id(event),
+        channel: intern_channel(&channel),
+        room_id: resolve_room_id(event).map(|id| intern_room_id(&id)),
         source_room_id: None,
         user_id: Some(user_id),
         user_name,
@@ -477,6 +475,7 @@ fn interpret_automod_hold(
         deleted_at: None,
         flags,
     };
+    chat_message.shrink_to_fit();
 
     Some(EventSubUpdate::AutomodHeld {
         channel,
@@ -604,10 +603,10 @@ fn interpret_suspicious_message(
     let flags = flags_from_badges(&badges);
     let received_at = notification.message_timestamp.unwrap_or(now);
 
-    let chat_message = ChatMessage {
+    let mut chat_message = ChatMessage {
         id: message_id,
-        channel: channel.clone(),
-        room_id: resolve_room_id(event),
+        channel: intern_channel(&channel),
+        room_id: resolve_room_id(event).map(|id| intern_room_id(&id)),
         source_room_id: None,
         user_id: Some(user_id),
         user_name,
@@ -624,6 +623,7 @@ fn interpret_suspicious_message(
         deleted_at: None,
         flags,
     };
+    chat_message.shrink_to_fit();
 
     Some(EventSubUpdate::SuspiciousMessage {
         channel,

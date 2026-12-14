@@ -27,20 +27,20 @@ pub struct MessageFlags {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
-    pub channel: String,
-    pub room_id: Option<String>,
-    pub source_room_id: Option<String>,
+    pub channel: Arc<str>,
+    pub room_id: Option<Arc<str>>,
+    pub source_room_id: Option<Arc<str>>,
     pub user_id: Option<String>,
     pub user_name: String,
     pub display_name: String,
     pub text: String,
-    pub color: Option<String>,
+    pub color: Option<Arc<str>>,
     pub received_at: Timestamp,
     pub badges: Vec<Badge>,
     pub badge_info: Vec<Badge>,
     pub emotes: Vec<Emote>,
     pub gifs: Vec<ChatGif>,
-    pub reply: Option<ChatReply>,
+    pub reply: Option<Box<ChatReply>>,
     pub bits: Option<u64>,
     pub deleted_at: Option<Timestamp>,
     pub flags: MessageFlags,
@@ -52,6 +52,23 @@ impl ChatMessage {
             (Some(source), Some(room)) => source != room,
             _ => false,
         }
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.id.shrink_to_fit();
+        if let Some(user_id) = &mut self.user_id {
+            user_id.shrink_to_fit();
+        }
+        self.user_name.shrink_to_fit();
+        self.display_name.shrink_to_fit();
+        self.text.shrink_to_fit();
+        self.badges.shrink_to_fit();
+        self.badge_info.shrink_to_fit();
+        for emote in &mut self.emotes {
+            emote.shrink_to_fit();
+        }
+        self.emotes.shrink_to_fit();
+        self.gifs.shrink_to_fit();
     }
 }
 
@@ -123,6 +140,22 @@ pub struct SystemMessage {
     pub gift_count: Option<u64>,
     pub sub_plan: Option<String>,
     pub announcement_theme: Option<String>,
+}
+
+impl SystemMessage {
+    pub fn shrink_to_fit(&mut self) {
+        self.id.shrink_to_fit();
+        self.text.shrink_to_fit();
+        self.headline.shrink_to_fit();
+        if let Some(details) = &mut self.details {
+            details.shrink_to_fit();
+        }
+        for emote in &mut self.details_emotes {
+            emote.shrink_to_fit();
+        }
+        self.details_emotes.shrink_to_fit();
+        self.badges.shrink_to_fit();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

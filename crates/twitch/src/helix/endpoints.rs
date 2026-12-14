@@ -1933,7 +1933,7 @@ mod tests {
         let catalog = emotes[0].to_catalog_emote();
         assert_eq!(catalog.provider, EmoteProvider::Twitch);
         assert_eq!(
-            catalog.image.url_1x,
+            &*catalog.image.url_1x,
             "https://static-cdn.jtvnw.net/emoticons/v2/e1/default/dark/1.0"
         );
         assert_eq!(

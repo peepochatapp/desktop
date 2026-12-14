@@ -18,10 +18,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::backoff::{ReconnectBackoffParams, compute_reconnect_delay_ms};
 use crate::join_queue::{DEFAULT_JOIN_BUCKET_CAPACITY, DEFAULT_JOIN_BUCKET_WINDOW, IrcJoinQueue};
-use crate::line::parse_line;
+use crate::line::parse_line_borrowed;
 use crate::parse::{
-    parse_clearchat, parse_clearmsg, parse_notice, parse_privmsg, parse_roomstate,
-    parse_usernotice, parse_userstate,
+    parse_clearchat_borrowed, parse_clearmsg_borrowed, parse_notice_borrowed,
+    parse_privmsg_borrowed, parse_roomstate_borrowed, parse_usernotice_borrowed,
+    parse_userstate_borrowed,
 };
 
 pub const TWITCH_IRC_WS_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
@@ -1046,6 +1047,22 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
         }
     }
 
+    fn is_raw_channel_desired(&self, channel: &str) -> bool {
+        if self.role == ConnectionRole::Read && !self.has_channel_filter {
+            return true;
+        }
+        let trimmed = channel.trim();
+        let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if stripped
+            .bytes()
+            .all(|b| !b.is_ascii_uppercase() && b.is_ascii())
+        {
+            self.is_channel_desired(stripped)
+        } else {
+            self.is_channel_desired(&normalize_login(channel))
+        }
+    }
+
     async fn handle_line(&mut self, raw: &str) {
         self.heartbeat_pong_deadline = None;
 
@@ -1055,17 +1072,18 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
             return;
         }
 
-        let Some(message) = parse_line(raw) else {
+        let Some(message) = parse_line_borrowed(raw) else {
             return;
         };
 
         if message.is_privmsg() {
-            if let Some(chat_msg) = parse_privmsg(&message, Utc::now()) {
-                if self.role == ConnectionRole::Read
-                    && !self.is_channel_desired(&normalize_login(&chat_msg.channel))
-                {
-                    return;
-                }
+            if self.role == ConnectionRole::Read
+                && let Some(ch) = message.channel()
+                && !self.is_raw_channel_desired(ch)
+            {
+                return;
+            }
+            if let Some(chat_msg) = parse_privmsg_borrowed(&message, Utc::now()) {
                 self.emit(ChatEvent::Message(Box::new(chat_msg)));
             }
             return;
@@ -1122,7 +1140,7 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
         }
 
         if message.is_roomstate() {
-            if let Some(state) = parse_roomstate(&message) {
+            if let Some(state) = parse_roomstate_borrowed(&message) {
                 let channel = normalize_login(&state.channel);
                 if self.role == ConnectionRole::Read && !self.is_channel_desired(&channel) {
                     if !self.pending_parts.contains(&channel) {
@@ -1137,7 +1155,7 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
         }
 
         if message.is_userstate() || message.is_globaluserstate() {
-            if let Some(state) = parse_userstate(&message) {
+            if let Some(state) = parse_userstate_borrowed(&message) {
                 let probe_channel = state.channel.clone();
                 self.emit(ChatEvent::SelfState(state));
                 if self.role == ConnectionRole::Send && !probe_channel.is_empty() {
@@ -1148,37 +1166,39 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
         }
 
         if message.is_usernotice() {
-            if let Some(sys_msg) = parse_usernotice(&message, Utc::now()) {
-                if self.role == ConnectionRole::Read
-                    && let Some(ref ch) = sys_msg.channel
-                    && !self.is_channel_desired(&normalize_login(ch))
-                {
-                    return;
-                }
+            if self.role == ConnectionRole::Read
+                && let Some(ch) = message.channel()
+                && !self.is_raw_channel_desired(ch)
+            {
+                return;
+            }
+            if let Some(sys_msg) = parse_usernotice_borrowed(&message, Utc::now()) {
                 self.emit(ChatEvent::System(Box::new(sys_msg)));
             }
             return;
         }
 
         if message.is_clearmsg() {
-            if let Some(clear_msg) = parse_clearmsg(&message) {
-                if self.role == ConnectionRole::Read
-                    && !self.is_channel_desired(&normalize_login(&clear_msg.channel))
-                {
-                    return;
-                }
+            if self.role == ConnectionRole::Read
+                && let Some(ch) = message.channel()
+                && !self.is_raw_channel_desired(ch)
+            {
+                return;
+            }
+            if let Some(clear_msg) = parse_clearmsg_borrowed(&message) {
                 self.emit(ChatEvent::ClearMessage(clear_msg));
             }
             return;
         }
 
         if message.is_clearchat() {
-            if let Some(clear_chat) = parse_clearchat(&message) {
-                if self.role == ConnectionRole::Read
-                    && !self.is_channel_desired(&normalize_login(&clear_chat.channel))
-                {
-                    return;
-                }
+            if self.role == ConnectionRole::Read
+                && let Some(ch) = message.channel()
+                && !self.is_raw_channel_desired(ch)
+            {
+                return;
+            }
+            if let Some(clear_chat) = parse_clearchat_borrowed(&message) {
                 self.emit(ChatEvent::ClearChat(clear_chat));
             }
             return;
@@ -1190,7 +1210,7 @@ impl<T: IrcTransportFactory> IrcClientActor<T> {
         }
 
         if message.is_notice()
-            && let Some(notice_msg) = parse_notice(&message, Utc::now())
+            && let Some(notice_msg) = parse_notice_borrowed(&message, Utc::now())
         {
             let probe_channel = notice_msg.channel.clone();
             self.emit(ChatEvent::System(Box::new(notice_msg)));
