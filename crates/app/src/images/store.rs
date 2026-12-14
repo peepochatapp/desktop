@@ -384,6 +384,45 @@ impl ImageStore {
     }
 }
 
+#[cfg(test)]
+impl ImageStore {
+    pub(crate) fn install_failed_for_tests(urls: &[&str], last_used: Instant, cx: &mut App) {
+        let entries = urls
+            .iter()
+            .map(|url| {
+                (
+                    SharedString::from(url.to_string()),
+                    Entry {
+                        state: EntryState::Failed {
+                            at: last_used,
+                            attempts: MAX_ATTEMPTS,
+                        },
+                        last_used,
+                    },
+                )
+            })
+            .collect();
+        cx.set_global(ImageStore {
+            entries,
+            total_bytes: 0,
+            disk_dir: PathBuf::new(),
+            epoch: last_used,
+            refresh_task: None,
+            sweep_task: None,
+            frame_requests: HashMap::new(),
+            semaphore: Arc::new(Semaphore::new(1)),
+            retired: Vec::new(),
+        });
+    }
+
+    pub(crate) fn last_used_for_tests(url: &str, cx: &App) -> Option<Instant> {
+        cx.global::<ImageStore>()
+            .entries
+            .get(url)
+            .map(|entry| entry.last_used)
+    }
+}
+
 fn cache_key(url: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut hasher);

@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use gpui_kit::base::Placement;
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    Anchor, AnyElement, App, Context, ElementId, Entity, EntityId, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use peepochat_config::sidebar_order::{
     CHANNEL_ORDER_PREFIX, SPLIT_ORDER_PREFIX, normalize_sidebar_order,
@@ -18,6 +18,7 @@ use peepochat_config::{
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::row::lucide;
 use crate::images::remote_image;
+use crate::session::Room;
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
@@ -34,6 +35,27 @@ const ROW_PITCH: Pixels = px(56.);
 const LIST_PADDING: f32 = 12.;
 const SORT_DURATION: Duration = Duration::from_millis(200);
 const DRAG_THRESHOLD: f32 = 4.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RoomIndicators {
+    pub(super) unread: bool,
+    pub(super) live: bool,
+}
+
+impl RoomIndicators {
+    fn of(room: &Room) -> Self {
+        Self {
+            unread: room.has_unread,
+            live: room.stream.is_some(),
+        }
+    }
+}
+
+pub(super) struct WatchedRoom {
+    room: EntityId,
+    indicators: RoomIndicators,
+    _subscription: Subscription,
+}
 
 pub(super) enum SidebarEntry {
     Channel(TwitchChannel),
@@ -421,6 +443,60 @@ impl IndicatorShape {
 }
 
 impl Workspace {
+    pub(super) fn sync_watched_rooms(&mut self, cx: &mut Context<Self>) {
+        let rooms: Vec<(String, Entity<Room>)> = {
+            let session = self.session.read(cx);
+            self.watched_rooms.retain(|login, watched| {
+                session
+                    .room(login)
+                    .is_some_and(|room| room.entity_id() == watched.room)
+            });
+            for login in &self.visible_panes {
+                if let Some(watched) = self.watched_rooms.get_mut(login)
+                    && let Some(room) = session.room(login)
+                {
+                    watched.indicators = RoomIndicators::of(room.read(cx));
+                }
+            }
+            session
+                .config()
+                .twitch
+                .channels
+                .iter()
+                .filter(|channel| !self.watched_rooms.contains_key(&channel.login))
+                .filter_map(|channel| Some((channel.login.clone(), session.room(&channel.login)?)))
+                .collect()
+        };
+        for (login, room) in rooms {
+            let indicators = RoomIndicators::of(room.read(cx));
+            let key = login.clone();
+            let subscription = cx.observe(&room, move |workspace, room, cx| {
+                let indicators = RoomIndicators::of(room.read(cx));
+                if let Some(watched) = workspace.watched_rooms.get_mut(&key)
+                    && watched.room == room.entity_id()
+                    && watched.indicators != indicators
+                {
+                    watched.indicators = indicators;
+                    cx.notify();
+                }
+            });
+            self.watched_rooms.insert(
+                login,
+                WatchedRoom {
+                    room: room.entity_id(),
+                    indicators,
+                    _subscription: subscription,
+                },
+            );
+        }
+    }
+
+    fn room_indicators(&self, login: &str) -> Option<RoomIndicators> {
+        self.watched_rooms
+            .get(login)
+            .map(|watched| watched.indicators)
+    }
+
     pub(super) fn render_sidebar(
         &mut self,
         window: &mut Window,
@@ -446,14 +522,14 @@ impl Workspace {
             let active_split_id = config.layout.active_split_id.as_deref();
             let live_indicators = config.highlights.live_indicators_enabled;
             let room_flags = |login: &str| {
-                session.room(login).map_or((false, false, false), |room| {
-                    let room = room.read(cx);
-                    (
-                        room.has_unread,
-                        session.pings.history.unread.contains_key(login),
-                        live_indicators && room.stream.is_some(),
-                    )
-                })
+                self.room_indicators(login)
+                    .map_or((false, false, false), |indicators| {
+                        (
+                            indicators.unread,
+                            session.pings.history.unread.contains_key(login),
+                            live_indicators && indicators.live,
+                        )
+                    })
             };
             sidebar_entries(config)
                 .into_iter()
@@ -826,8 +902,8 @@ impl Workspace {
         let config = self.config(cx).clone();
         let session = self.session.read(cx);
         let has_news = |login: &str| {
-            session.room(login).is_some_and(|room| {
-                room.read(cx).has_unread
+            self.room_indicators(login).is_some_and(|indicators| {
+                indicators.unread
                     || session.pings.history.unread.contains_key(login)
                     || session.pings.live.unread.contains_key(login)
             })
@@ -1082,6 +1158,86 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::tests::{counted_workspace, push_chat};
+    use gpui_kit::TestAppContext;
+
+    fn indicators(
+        workspace: &Entity<Workspace>,
+        login: &str,
+        cx: &mut TestAppContext,
+    ) -> Option<RoomIndicators> {
+        workspace.read_with(cx, |workspace, _| workspace.room_indicators(login))
+    }
+
+    #[gpui_kit::test]
+    fn hidden_room_activity_redraws_only_when_its_indicators_change(cx: &mut TestAppContext) {
+        let mut config = ops::set_active_channel(&AppConfig::default(), "other");
+        config = ops::set_active_channel(&config, "channel");
+        config.highlights.unread_indicators_enabled = true;
+        config.highlights.live_indicators_enabled = true;
+        let view = counted_workspace(config, cx);
+        push_chat(&view.session, "channel", 0..5, cx);
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators::default())
+        );
+
+        let before = view.draws.get();
+        push_chat(&view.session, "other", 0..20, cx);
+        assert_eq!(view.draws.get() - before, 1);
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators {
+                unread: true,
+                live: false
+            })
+        );
+
+        let room = view
+            .session
+            .read_with(cx, |session, _| session.room("other").unwrap());
+        let before = view.draws.get();
+        room.update(cx, |room, cx| {
+            room.stream = Some(peepochat_model::LiveStream {
+                user_id: "1".into(),
+                user_login: "other".into(),
+                user_name: "Other".into(),
+                title: String::new(),
+                game_name: String::new(),
+                viewer_count: 1,
+                started_at: chrono::Utc::now(),
+                thumbnail_url: String::new(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(view.draws.get() - before, 1);
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators {
+                unread: true,
+                live: true
+            })
+        );
+
+        view.workspace
+            .update(cx, |workspace, cx| workspace.show_channel("other", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators {
+                unread: false,
+                live: true
+            })
+        );
+        assert!(!room.read_with(cx, |room, _| room.has_unread));
+
+        let before = view.draws.get();
+        push_chat(&view.session, "channel", 5..15, cx);
+        assert_eq!(view.draws.get() - before, 1);
+        push_chat(&view.session, "other", 20..30, cx);
+        assert_eq!(view.draws.get() - before, 11);
+    }
 
     #[test]
     fn target_follows_the_dragged_offset() {

@@ -189,7 +189,7 @@ pub(super) struct CachedEnv {
     pub(super) room_id: Option<String>,
     pub(super) self_state: Option<peepochat_model::SelfChatState>,
     pub(super) channel_label: Option<String>,
-    pub(super) env: RowEnv,
+    pub(super) env: Rc<RowEnv>,
 }
 
 pub(super) struct CachedBody {

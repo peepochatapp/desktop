@@ -81,7 +81,7 @@ impl Search {
             room_id,
             self_state,
             channel_label,
-            env,
+            env: Rc::new(env),
         }
     }
 
