@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use gpui_kit::base::Placement;
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    Anchor, AnyElement, App, Context, ElementId, Entity, EntityId, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use peepochat_config::sidebar_order::{
     CHANNEL_ORDER_PREFIX, SPLIT_ORDER_PREFIX, normalize_sidebar_order,
@@ -18,6 +18,7 @@ use peepochat_config::{
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::row::lucide;
 use crate::images::remote_image;
+use crate::session::Room;
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
@@ -34,6 +35,27 @@ const ROW_PITCH: Pixels = px(56.);
 const LIST_PADDING: f32 = 12.;
 const SORT_DURATION: Duration = Duration::from_millis(200);
 const DRAG_THRESHOLD: f32 = 4.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RoomIndicators {
+    pub(super) unread: bool,
+    pub(super) live: bool,
+}
+
+impl RoomIndicators {
+    fn of(room: &Room) -> Self {
+        Self {
+            unread: room.has_unread,
+            live: room.stream.is_some(),
+        }
+    }
+}
+
+pub(super) struct WatchedRoom {
+    room: EntityId,
+    indicators: RoomIndicators,
+    _subscription: Subscription,
+}
 
 pub(super) enum SidebarEntry {
     Channel(TwitchChannel),
@@ -421,51 +443,170 @@ impl IndicatorShape {
 }
 
 impl Workspace {
+    pub(super) fn sync_watched_rooms(&mut self, cx: &mut Context<Self>) {
+        let rooms: Vec<(String, Entity<Room>)> = {
+            let session = self.session.read(cx);
+            self.watched_rooms.retain(|login, watched| {
+                session
+                    .room(login)
+                    .is_some_and(|room| room.entity_id() == watched.room)
+            });
+            for login in &self.visible_panes {
+                if let Some(watched) = self.watched_rooms.get_mut(login)
+                    && let Some(room) = session.room(login)
+                {
+                    watched.indicators = RoomIndicators::of(room.read(cx));
+                }
+            }
+            session
+                .config()
+                .twitch
+                .channels
+                .iter()
+                .filter(|channel| !self.watched_rooms.contains_key(&channel.login))
+                .filter_map(|channel| Some((channel.login.clone(), session.room(&channel.login)?)))
+                .collect()
+        };
+        for (login, room) in rooms {
+            let indicators = RoomIndicators::of(room.read(cx));
+            let key = login.clone();
+            let subscription = cx.observe(&room, move |workspace, room, cx| {
+                let indicators = RoomIndicators::of(room.read(cx));
+                if let Some(watched) = workspace.watched_rooms.get_mut(&key)
+                    && watched.room == room.entity_id()
+                    && watched.indicators != indicators
+                {
+                    watched.indicators = indicators;
+                    cx.notify();
+                }
+            });
+            self.watched_rooms.insert(
+                login,
+                WatchedRoom {
+                    room: room.entity_id(),
+                    indicators,
+                    _subscription: subscription,
+                },
+            );
+        }
+    }
+
+    fn room_indicators(&self, login: &str) -> Option<RoomIndicators> {
+        self.watched_rooms
+            .get(login)
+            .map(|watched| watched.indicators)
+    }
+
     pub(super) fn render_sidebar(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        struct SidebarRow {
+            key: String,
+            active: bool,
+            unread: bool,
+            ping: bool,
+            live: bool,
+            avatars: Vec<(String, Option<String>)>,
+            tooltip: Tooltip,
+            is_split: bool,
+        }
+
         let palette = *cx.palette();
-        let config = self.config(cx).clone();
-        let split_active = is_split_view_active(&config);
-        let active_login = active_channel_login(&config);
-        let active_split_id = config.layout.active_split_id.clone();
-        let live_indicators = config.highlights.live_indicators_enabled;
-        let entries = sidebar_entries(&config);
-        let flags: std::collections::HashMap<String, (bool, bool, bool)> = {
+        let items: Vec<SidebarRow> = {
             let session = self.session.read(cx);
-            entries
-                .iter()
-                .flat_map(|(_, entry)| match entry {
-                    SidebarEntry::Channel(channel) => std::slice::from_ref(channel),
-                    SidebarEntry::Split(_, channels) => channels.as_slice(),
-                })
-                .filter_map(|channel| {
-                    let room = session.room(&channel.login)?.read(cx);
-                    Some((
-                        channel.login.clone(),
+            let config = session.config();
+            let split_active = is_split_view_active(config);
+            let active_login = active_channel_login(config);
+            let active_split_id = config.layout.active_split_id.as_deref();
+            let live_indicators = config.highlights.live_indicators_enabled;
+            let room_flags = |login: &str| {
+                self.room_indicators(login)
+                    .map_or((false, false, false), |indicators| {
                         (
-                            room.has_unread,
-                            session.pings.history.unread.contains_key(&channel.login),
-                            live_indicators && room.stream.is_some(),
-                        ),
-                    ))
+                            indicators.unread,
+                            session.pings.history.unread.contains_key(login),
+                            live_indicators && indicators.live,
+                        )
+                    })
+            };
+            sidebar_entries(config)
+                .into_iter()
+                .map(|(key, entry)| match entry {
+                    SidebarEntry::Channel(channel) => {
+                        let (unread, ping, live) = room_flags(&channel.login);
+                        let unread = unread
+                            && is_unread_indicator_enabled_for_channel(config, &channel.login);
+                        SidebarRow {
+                            key,
+                            active: !split_active && channel.login == active_login,
+                            unread,
+                            ping,
+                            live,
+                            tooltip: Tooltip::text(channel_label(&channel))
+                                .placement(Placement::Right),
+                            avatars: vec![(channel.login, channel.profile_image_url)],
+                            is_split: false,
+                        }
+                    }
+                    SidebarEntry::Split(split, channels) => {
+                        let mut unread = false;
+                        let mut ping = false;
+                        let mut live = false;
+                        let mut avatars = Vec::with_capacity(channels.len());
+                        let mut tooltip_rows = Vec::with_capacity(channels.len());
+                        for channel in channels {
+                            let flags = room_flags(&channel.login);
+                            unread |= flags.0;
+                            ping |= flags.1;
+                            live |= flags.2;
+                            tooltip_rows.push(SplitTooltipRow {
+                                login: channel.login.clone(),
+                                label: channel_label(&channel),
+                                profile_image_url: channel.profile_image_url.clone(),
+                                ping: flags.1,
+                                live: flags.2,
+                            });
+                            avatars.push((channel.login, channel.profile_image_url));
+                        }
+                        let unread =
+                            unread && is_unread_indicator_enabled_for_split(config, &split.id);
+                        SidebarRow {
+                            key,
+                            active: split_active && active_split_id == Some(split.id.as_str()),
+                            unread,
+                            ping,
+                            live,
+                            avatars,
+                            tooltip: split_tooltip(tooltip_rows),
+                            is_split: true,
+                        }
+                    }
                 })
                 .collect()
         };
-        let room_flags = |login: &str| flags.get(login).copied().unwrap_or_default();
 
-        let count = entries.len();
+        let count = items.len();
         let drag_view = self
             .sidebar_drag
             .as_ref()
             .filter(|drag| drag.active && drag.count == count)
             .map(|drag| (drag.key.clone(), drag.origin, drag.target(), drag.offset()));
         let generation = self.sidebar_generation;
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(count);
         let mut dragged_row: Option<AnyElement> = None;
-        for (index, (key, entry)) in entries.into_iter().enumerate() {
+        for (index, item) in items.into_iter().enumerate() {
+            let SidebarRow {
+                key,
+                active,
+                unread,
+                ping,
+                live,
+                avatars,
+                tooltip,
+                is_split,
+            } = item;
             let row_hover = motion::hover(
                 ElementId::Name(format!("sidebar-row-{key}").into()),
                 motion::colors(),
@@ -480,63 +621,6 @@ impl Workspace {
             );
             let row_hovered = row_hover.hovered(cx);
             let tile_hovered = tile_hover.hovered(cx);
-            let (active, unread, ping, live, avatars, tooltip, is_split) = match &entry {
-                SidebarEntry::Channel(channel) => {
-                    let (unread, ping, live) = room_flags(&channel.login);
-                    let unread =
-                        unread && is_unread_indicator_enabled_for_channel(&config, &channel.login);
-                    (
-                        !split_active && channel.login == active_login,
-                        unread,
-                        ping,
-                        live,
-                        vec![(channel.login.clone(), channel.profile_image_url.clone())],
-                        Tooltip::text(channel_label(channel)).placement(Placement::Right),
-                        false,
-                    )
-                }
-                SidebarEntry::Split(split, channels) => {
-                    let mut unread = false;
-                    let mut ping = false;
-                    let mut live = false;
-                    for channel in channels {
-                        let flags = room_flags(&channel.login);
-                        unread |= flags.0;
-                        ping |= flags.1;
-                        live |= flags.2;
-                    }
-                    let unread =
-                        unread && is_unread_indicator_enabled_for_split(&config, &split.id);
-                    (
-                        split_active && active_split_id.as_deref() == Some(split.id.as_str()),
-                        unread,
-                        ping,
-                        live,
-                        channels
-                            .iter()
-                            .map(|channel| {
-                                (channel.login.clone(), channel.profile_image_url.clone())
-                            })
-                            .collect(),
-                        split_tooltip(
-                            channels
-                                .iter()
-                                .map(|channel| {
-                                    let (_, ping, live) = room_flags(&channel.login);
-                                    SplitTooltipRow {
-                                        login: channel.login.clone(),
-                                        label: channel_label(channel),
-                                        profile_image_url: channel.profile_image_url.clone(),
-                                        ping,
-                                        live,
-                                    }
-                                })
-                                .collect(),
-                        ),
-                        true,
-                    )
-                }
-            };
             let tile_policy = || motion::cubic_bezier(TILE_DURATION, 0.3, 0.7, 0.4, 1.);
             let radius = px(motion::value(
                 SharedString::from(format!("sidebar-radius-{key}")),
@@ -818,8 +902,8 @@ impl Workspace {
         let config = self.config(cx).clone();
         let session = self.session.read(cx);
         let has_news = |login: &str| {
-            session.room(login).is_some_and(|room| {
-                room.read(cx).has_unread
+            self.room_indicators(login).is_some_and(|indicators| {
+                indicators.unread
                     || session.pings.history.unread.contains_key(login)
                     || session.pings.live.unread.contains_key(login)
             })
@@ -1074,6 +1158,86 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::tests::{counted_workspace, push_chat};
+    use gpui_kit::TestAppContext;
+
+    fn indicators(
+        workspace: &Entity<Workspace>,
+        login: &str,
+        cx: &mut TestAppContext,
+    ) -> Option<RoomIndicators> {
+        workspace.read_with(cx, |workspace, _| workspace.room_indicators(login))
+    }
+
+    #[gpui_kit::test]
+    fn hidden_room_activity_redraws_only_when_its_indicators_change(cx: &mut TestAppContext) {
+        let mut config = ops::set_active_channel(&AppConfig::default(), "other");
+        config = ops::set_active_channel(&config, "channel");
+        config.highlights.unread_indicators_enabled = true;
+        config.highlights.live_indicators_enabled = true;
+        let view = counted_workspace(config, cx);
+        push_chat(&view.session, "channel", 0..5, cx);
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators::default())
+        );
+
+        let before = view.draws.get();
+        push_chat(&view.session, "other", 0..20, cx);
+        assert_eq!(view.draws.get() - before, 1);
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators {
+                unread: true,
+                live: false
+            })
+        );
+
+        let room = view
+            .session
+            .read_with(cx, |session, _| session.room("other").unwrap());
+        let before = view.draws.get();
+        room.update(cx, |room, cx| {
+            room.stream = Some(peepochat_model::LiveStream {
+                user_id: "1".into(),
+                user_login: "other".into(),
+                user_name: "Other".into(),
+                title: String::new(),
+                game_name: String::new(),
+                viewer_count: 1,
+                started_at: chrono::Utc::now(),
+                thumbnail_url: String::new(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(view.draws.get() - before, 1);
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators {
+                unread: true,
+                live: true
+            })
+        );
+
+        view.workspace
+            .update(cx, |workspace, cx| workspace.show_channel("other", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            indicators(&view.workspace, "other", cx),
+            Some(RoomIndicators {
+                unread: false,
+                live: true
+            })
+        );
+        assert!(!room.read_with(cx, |room, _| room.has_unread));
+
+        let before = view.draws.get();
+        push_chat(&view.session, "channel", 5..15, cx);
+        assert_eq!(view.draws.get() - before, 1);
+        push_chat(&view.session, "other", 20..30, cx);
+        assert_eq!(view.draws.get() - before, 11);
+    }
 
     #[test]
     fn target_follows_the_dragged_offset() {

@@ -33,6 +33,7 @@ use peepochat_twitch::moderation::permissions::{
 use peepochat_twitch::rcw::ResolvedMemberBadge;
 
 use super::emote_tooltip::EmoteTooltip;
+use super::hover_overlay::{HoverOverlay, hover_overlay};
 use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextSpan, inline_flow};
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
 use super::selection::ChatSelection;
@@ -393,6 +394,7 @@ impl RowEnv {
     fn badge_atom(&self, url: &str, title: &str) -> Atom {
         let size = self.metrics.badge_size;
         let title = SharedString::from(title.to_owned());
+        let image = SharedString::from(url.to_owned());
         Atom::new(
             size,
             size,
@@ -400,9 +402,10 @@ impl RowEnv {
                 .id(SharedString::from(format!("badge-{url}")))
                 .size(size)
                 .app_tooltip(Tooltip::text(title).chat_hover())
-                .child(remote_image(url.to_owned()).size(size)),
+                .child(remote_image(image.clone()).size(size)),
         )
         .margin_x(px(0.), px(2.))
+        .preload(vec![image])
     }
 
     fn badge_items(&self, message: &ChatMessage, items: &mut Vec<FlowItem>) {
@@ -458,6 +461,8 @@ impl RowEnv {
             scale,
             emote.image.best_for_scale(scale),
         );
+        let image = SharedString::from(emote.image.best_for_scale(scale).to_owned());
+        let mut images = vec![image.clone()];
         let mut container = div()
             .id(SharedString::from(format!(
                 "emote-{}-{}",
@@ -469,11 +474,7 @@ impl RowEnv {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                remote_image(emote.image.best_for_scale(scale).to_owned())
-                    .w(width)
-                    .h(height),
-            );
+            .child(remote_image(image).w(width).h(height));
         for overlay in &emote.overlays {
             let overlay_width = emote_width(
                 &overlay.image,
@@ -481,6 +482,8 @@ impl RowEnv {
                 scale,
                 overlay.image.best_for_scale(scale),
             );
+            let overlay_image = SharedString::from(overlay.image.best_for_scale(scale).to_owned());
+            images.push(overlay_image.clone());
             container = container.child(
                 div()
                     .absolute()
@@ -488,11 +491,7 @@ impl RowEnv {
                     .left((width - overlay_width) / 2.0)
                     .w(overlay_width)
                     .h(height)
-                    .child(
-                        remote_image(overlay.image.best_for_scale(scale).to_owned())
-                            .w(overlay_width)
-                            .h(height),
-                    ),
+                    .child(remote_image(overlay_image).w(overlay_width).h(height)),
             );
         }
         let container =
@@ -514,6 +513,7 @@ impl RowEnv {
         )
         .margin_y(self.metrics.emote_margin)
         .copy_text(copy)
+        .preload(images)
     }
 
     fn gif_atom(&self, gif: &ChatGif) -> Atom {
@@ -534,9 +534,15 @@ impl RowEnv {
                 .h(height)
                 .rounded(px(4.))
                 .overflow_hidden()
-                .child(remote_image(url).w(width).h(height).corner_radius(px(4.))),
+                .child(
+                    remote_image(url.clone())
+                        .w(width)
+                        .h(height)
+                        .corner_radius(px(4.)),
+                ),
         )
         .copy_text(gif.url.clone())
+        .preload(vec![url])
     }
 
     fn push_span(
@@ -811,7 +817,7 @@ impl RowEnv {
     }
 
     pub fn render_item(
-        &self,
+        self: &Rc<Self>,
         item: &TimelineItem,
         body: Option<&BodyModel>,
         state: &RowState,
@@ -828,7 +834,7 @@ impl RowEnv {
     }
 
     fn render_chat(
-        &self,
+        self: &Rc<Self>,
         message: &Arc<ChatMessage>,
         historical: bool,
         body: Option<&BodyModel>,
@@ -897,14 +903,14 @@ impl RowEnv {
             .into_any_element()
     }
 
-    fn reply_preview(&self, message: &ChatMessage, reply: &ChatReply) -> AnyElement {
+    fn reply_preview(&self, message: &Arc<ChatMessage>, reply: &ChatReply) -> AnyElement {
         let palette = &self.palette;
         let (name, color) = self.visible_identity(
             &reply.parent_user_name,
             &reply.parent_display_name,
             reply.parent_color.as_deref(),
         );
-        let reply_message = Arc::new(message.clone());
+        let reply_message = message.clone();
         let callbacks = self.callbacks.clone();
         let can_reply = self.quick_actions.reply_enabled && message.deleted_at.is_none();
         div()
@@ -964,7 +970,13 @@ impl RowEnv {
             .into_any_element()
     }
 
-    fn quick_actions(&self, message: &Arc<ChatMessage>) -> AnyElement {
+    fn quick_actions(self: &Rc<Self>, message: &Arc<ChatMessage>) -> HoverOverlay {
+        let env = self.clone();
+        let message = message.clone();
+        hover_overlay("quick-actions", move || env.quick_action_strip(&message))
+    }
+
+    fn quick_action_strip(&self, message: &Arc<ChatMessage>) -> AnyElement {
         let palette = &self.palette;
         let config = &self.quick_actions;
         let deleted = message.deleted_at.is_some();
@@ -980,6 +992,7 @@ impl RowEnv {
                 };
                 div()
                     .id(SharedString::from(format!("qa-{label}-{}", message.id)))
+                    .test_support()
                     .size(px(24.))
                     .flex()
                     .items_center()

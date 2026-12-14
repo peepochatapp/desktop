@@ -7,8 +7,8 @@ use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
-use crate::line::parse_line;
-use crate::parse::{empty_system_message, parse_privmsg};
+use crate::line::parse_line_borrowed;
+use crate::parse::{empty_system_message, parse_privmsg_borrowed};
 
 pub const RECENT_MESSAGES_BASE_URL: &str =
     "https://recent-messages.robotty.de/api/v2/recent-messages";
@@ -80,16 +80,16 @@ pub fn create_recent_messages_status_message(
 }
 
 pub fn parse_recent_chat_messages(lines: &[String], now: Timestamp) -> Vec<ChatMessage> {
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(lines.len());
 
     for raw in lines {
-        let Some(irc_message) = parse_line(raw) else {
+        let Some(irc_message) = parse_line_borrowed(raw) else {
             continue;
         };
-        let Some(mut chat_message) = parse_privmsg(&irc_message, now) else {
+        let Some(mut chat_message) = parse_privmsg_borrowed(&irc_message, now) else {
             continue;
         };
-        if irc_message.tag("rm-deleted") == Some("1") {
+        if irc_message.tag("rm-deleted").as_deref() == Some("1") {
             chat_message.deleted_at = Some(chat_message.received_at);
         }
         messages.push(chat_message);
@@ -200,7 +200,7 @@ mod tests {
             .map(|m| (m.id.as_str(), m.text.as_str()))
             .collect();
         assert_eq!(pairs, vec![("a", "hello"), ("b", "world")]);
-        assert_eq!(messages[0].channel, "room");
+        assert_eq!(&*messages[0].channel, "room");
         assert_eq!(messages[0].user_name, "alice");
         assert_eq!(messages[0].display_name, "Alice");
         assert_eq!(messages[0].user_id.as_deref(), Some("42"));

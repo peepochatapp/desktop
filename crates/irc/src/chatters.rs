@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const CHATTER_STORE_CAP: usize = 4096;
@@ -25,9 +26,11 @@ pub struct ChatterSighting<'a> {
 #[derive(Debug, Clone)]
 pub struct ChatterIndex {
     cap: usize,
-    by_login: HashMap<String, Chatter>,
-    by_user_id: HashMap<String, String>,
-    order: BTreeMap<i64, String>,
+    entries: Vec<Option<Chatter>>,
+    free_slots: Vec<usize>,
+    by_login: HashMap<String, usize>,
+    by_user_id: HashMap<String, usize>,
+    order: BTreeMap<i64, usize>,
     next_live_seq: i64,
     next_historical_seq: i64,
 }
@@ -46,6 +49,8 @@ impl ChatterIndex {
     pub fn with_cap(cap: usize) -> Self {
         Self {
             cap,
+            entries: Vec::new(),
+            free_slots: Vec::new(),
             by_login: HashMap::new(),
             by_user_id: HashMap::new(),
             order: BTreeMap::new(),
@@ -63,11 +68,23 @@ impl ChatterIndex {
     }
 
     pub fn get(&self, login: &str) -> Option<&Chatter> {
-        let normalized = normalize_query(login);
+        let normalized = normalize_query_cow(login);
         if normalized.is_empty() {
             return None;
         }
-        self.by_login.get(&normalized)
+        let &slot = self.by_login.get(normalized.as_ref())?;
+        self.entries[slot].as_ref()
+    }
+
+    fn alloc_slot(&mut self, chatter: Chatter) -> usize {
+        if let Some(slot) = self.free_slots.pop() {
+            self.entries[slot] = Some(chatter);
+            slot
+        } else {
+            let slot = self.entries.len();
+            self.entries.push(Some(chatter));
+            slot
+        }
     }
 
     pub fn note(&mut self, sighting: ChatterSighting<'_>) {
@@ -75,65 +92,81 @@ impl ChatterIndex {
             return;
         }
 
-        let login = normalize_query(sighting.login);
+        let login = normalize_query_cow(sighting.login);
         if login.is_empty() {
             return;
         }
 
-        let display_name = normalize_display_name(sighting.display_name, &login);
-        let user_id = normalize_optional_str(sighting.user_id);
-        let color = normalize_optional_str(sighting.color);
+        let display_name_str = normalize_display_name_str(sighting.display_name, &login);
+        let user_id_str = normalize_optional_str_ref(sighting.user_id);
+        let color_str = normalize_optional_str_ref(sighting.color);
 
-        if let Some(ref uid) = user_id
-            && let Some(prev_login) = self.by_user_id.get(uid).cloned()
-            && prev_login != login
+        if let Some(uid) = user_id_str
+            && let Some(&prev_slot) = self.by_user_id.get(uid)
+            && self.entries[prev_slot]
+                .as_ref()
+                .is_some_and(|chatter| chatter.login != login.as_ref())
         {
-            self.remove_by_login(&prev_login);
+            self.remove_slot(prev_slot);
         }
 
         let seq = self.next_live_seq;
         self.next_live_seq += 1;
 
-        if let Some(existing) = self.by_login.get_mut(&login) {
+        if let Some(&slot) = self.by_login.get(login.as_ref()) {
+            let existing = self.entries[slot]
+                .as_mut()
+                .expect("indexed slot must be occupied");
             self.order.remove(&existing.last_seen);
             existing.last_seen = seq;
             existing.flags = sighting.flags;
-            existing.display_name = display_name;
+            if existing.display_name != display_name_str {
+                existing.display_name.clear();
+                existing.display_name.push_str(display_name_str);
+            }
 
-            if let Some(new_uid) = user_id {
+            if let Some(new_uid) = user_id_str
+                && existing.user_id.as_deref() != Some(new_uid)
+            {
                 if let Some(ref prev_uid) = existing.user_id
-                    && prev_uid != &new_uid
-                    && self.by_user_id.get(prev_uid).map(String::as_str) == Some(login.as_str())
+                    && self.by_user_id.get(prev_uid).copied() == Some(slot)
                 {
                     self.by_user_id.remove(prev_uid);
                 }
-                existing.user_id = Some(new_uid.clone());
-                self.by_user_id.insert(new_uid, login.clone());
+                existing.user_id = Some(new_uid.to_owned());
+                self.by_user_id.insert(new_uid.to_owned(), slot);
             }
 
-            if let Some(new_color) = color {
-                existing.color = Some(new_color);
+            if let Some(new_color) = color_str
+                && existing.color.as_deref() != Some(new_color)
+            {
+                existing.color = Some(new_color.to_owned());
             }
 
-            self.order.insert(seq, login);
+            self.order.insert(seq, slot);
         } else {
-            if let Some(ref uid) = user_id {
-                self.by_user_id.insert(uid.clone(), login.clone());
+            if self.len() == self.cap
+                && let Some((_, &oldest)) = self.order.first_key_value()
+            {
+                self.remove_slot(oldest);
             }
 
-            self.order.insert(seq, login.clone());
-            self.by_login.insert(
-                login.clone(),
-                Chatter {
-                    user_id,
-                    login,
-                    display_name,
-                    color,
-                    flags: sighting.flags,
-                    last_seen: seq,
-                },
-            );
-            self.evict_excess();
+            let display_name = display_name_str.to_owned();
+            let login_owned = login.into_owned();
+            let user_id = user_id_str.map(str::to_owned);
+            let slot = self.alloc_slot(Chatter {
+                user_id: user_id.clone(),
+                login: login_owned.clone(),
+                display_name,
+                color: color_str.map(str::to_owned),
+                flags: sighting.flags,
+                last_seen: seq,
+            });
+            if let Some(uid) = user_id {
+                self.by_user_id.insert(uid, slot);
+            }
+            self.order.insert(seq, slot);
+            self.by_login.insert(login_owned, slot);
         }
     }
 
@@ -183,11 +216,10 @@ impl ChatterIndex {
         }
 
         for mut chatter in deduped {
-            let login = &chatter.login;
             if self.by_login.len() >= self.cap {
                 break;
             }
-            if self.by_login.contains_key(login) {
+            if self.by_login.contains_key(&chatter.login) {
                 continue;
             }
             if let Some(ref uid) = chatter.user_id
@@ -199,13 +231,16 @@ impl ChatterIndex {
             let seq = self.next_historical_seq;
             self.next_historical_seq -= 1;
 
-            if let Some(ref uid) = chatter.user_id {
-                self.by_user_id.insert(uid.clone(), login.clone());
-            }
-
-            self.order.insert(seq, login.clone());
+            let login_key = chatter.login.clone();
+            let uid_key = chatter.user_id.clone();
             chatter.last_seen = seq;
-            self.by_login.insert(login.clone(), chatter);
+            let slot = self.alloc_slot(chatter);
+
+            if let Some(uid) = uid_key {
+                self.by_user_id.insert(uid, slot);
+            }
+            self.order.insert(seq, slot);
+            self.by_login.insert(login_key, slot);
         }
     }
 
@@ -218,7 +253,7 @@ impl ChatterIndex {
         self.order
             .values()
             .rev()
-            .filter_map(|login| self.by_login.get(login))
+            .filter_map(|&slot| self.entries[slot].as_ref())
             .filter(move |chatter| matches_prefix(chatter, &normalized))
     }
 
@@ -232,26 +267,32 @@ impl ChatterIndex {
             return Vec::new();
         }
 
-        let normalized = normalize_query(query);
+        let normalized = normalize_query_cow(query);
         let mut results = Vec::with_capacity(limit.min(self.by_login.len()));
+        let mut exact_slot = None;
 
         if !normalized.is_empty()
-            && let Some(exact) = self.by_login.get(&normalized)
+            && let Some(&slot) = self.by_login.get(normalized.as_ref())
+            && let Some(exact) = self.entries[slot].as_ref()
             && !is_excluded(exact)
         {
+            exact_slot = Some(slot);
             results.push(exact.clone());
             if results.len() == limit {
                 return results;
             }
         }
 
-        for login in self.order.values().rev() {
-            if !normalized.is_empty() && login == &normalized {
+        for &slot in self.order.values().rev() {
+            if exact_slot == Some(slot) {
                 continue;
             }
-            let Some(chatter) = self.by_login.get(login) else {
+            let Some(chatter) = self.entries[slot].as_ref() else {
                 continue;
             };
+            if !normalized.is_empty() && chatter.login == normalized.as_ref() {
+                continue;
+            }
             if is_excluded(chatter) {
                 continue;
             }
@@ -266,25 +307,15 @@ impl ChatterIndex {
         results
     }
 
-    fn remove_by_login(&mut self, login: &str) {
-        if let Some(removed) = self.by_login.remove(login) {
+    fn remove_slot(&mut self, slot: usize) {
+        if let Some(removed) = self.entries[slot].take() {
+            self.free_slots.push(slot);
             self.order.remove(&removed.last_seen);
-            if let Some(ref uid) = removed.user_id
-                && self.by_user_id.get(uid).map(String::as_str) == Some(login)
-            {
-                self.by_user_id.remove(uid);
+            if self.by_login.get(&removed.login).copied() == Some(slot) {
+                self.by_login.remove(&removed.login);
             }
-        }
-    }
-
-    fn evict_excess(&mut self) {
-        while self.by_login.len() > self.cap {
-            let Some((_, oldest_login)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(removed) = self.by_login.remove(&oldest_login)
-                && let Some(ref uid) = removed.user_id
-                && self.by_user_id.get(uid).map(String::as_str) == Some(oldest_login.as_str())
+            if let Some(ref uid) = removed.user_id
+                && self.by_user_id.get(uid).copied() == Some(slot)
             {
                 self.by_user_id.remove(uid);
             }
@@ -293,7 +324,12 @@ impl ChatterIndex {
 }
 
 pub fn mention_token(chatter: &Chatter) -> &str {
-    if chatter.display_name.to_lowercase() == chatter.login {
+    let matches_login = if chatter.display_name.is_ascii() {
+        chatter.display_name.eq_ignore_ascii_case(&chatter.login)
+    } else {
+        chatter.display_name.to_lowercase() == chatter.login
+    };
+    if matches_login {
         &chatter.display_name
     } else {
         &chatter.login
@@ -348,7 +384,10 @@ pub fn find_nickname_matches(
         if trimmed_nick.is_empty() {
             continue;
         }
-        let Some(chatter) = index.by_login.get(login) else {
+        let Some(&slot) = index.by_login.get(login) else {
+            continue;
+        };
+        let Some(chatter) = index.entries[slot].as_ref() else {
             continue;
         };
         if is_excluded(chatter) {
@@ -412,31 +451,54 @@ pub fn chatter_suggestions(
 }
 
 fn matches_prefix(chatter: &Chatter, normalized: &str) -> bool {
-    normalized.is_empty()
-        || chatter.login.starts_with(normalized)
-        || chatter.display_name.to_lowercase().starts_with(normalized)
-}
-
-fn normalize_query(input: &str) -> String {
-    let trimmed = input.trim();
-    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    stripped.to_lowercase()
-}
-
-fn normalize_display_name(display_name: &str, normalized_login: &str) -> String {
-    let trimmed = display_name.trim();
-    if trimmed.is_empty() {
-        normalized_login.to_owned()
+    if normalized.is_empty() || chatter.login.starts_with(normalized) {
+        return true;
+    }
+    if chatter.display_name.is_ascii() && normalized.is_ascii() {
+        chatter.display_name.len() >= normalized.len()
+            && chatter.display_name.as_bytes()[..normalized.len()]
+                .eq_ignore_ascii_case(normalized.as_bytes())
     } else {
-        trimmed.to_owned()
+        chatter.display_name.to_lowercase().starts_with(normalized)
     }
 }
 
+fn normalize_query_cow(input: &str) -> Cow<'_, str> {
+    let trimmed = input.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if stripped
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(stripped)
+    } else {
+        Cow::Owned(stripped.to_lowercase())
+    }
+}
+
+fn normalize_query(input: &str) -> String {
+    normalize_query_cow(input).into_owned()
+}
+
+fn normalize_display_name_str<'a>(display_name: &'a str, normalized_login: &'a str) -> &'a str {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        normalized_login
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_display_name(display_name: &str, normalized_login: &str) -> String {
+    normalize_display_name_str(display_name, normalized_login).to_owned()
+}
+
+fn normalize_optional_str_ref(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 fn normalize_optional_str(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    normalize_optional_str_ref(value).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -901,5 +963,29 @@ mod tests {
         assert_eq!(dedup_same_user[0].mention_value(), "@Bestie");
 
         assert!(chatter_suggestions(&index, "best", &nicknames, |_| false, 0).is_empty());
+    }
+
+    #[test]
+    fn reuses_slots_under_eviction_churn() {
+        let mut index = ChatterIndex::with_cap(4);
+        for i in 0..40 {
+            let login = format!("user_{i}");
+            let uid = format!("id_{i}");
+            index.note(ChatterSighting {
+                user_id: Some(&uid),
+                login: &login,
+                display_name: &login,
+                color: Some("#FF0000"),
+                flags: Default::default(),
+            });
+        }
+
+        assert_eq!(index.len(), 4);
+        assert_eq!(index.entries.len(), 4);
+        assert_eq!(index.by_login.len(), 4);
+        assert_eq!(index.by_user_id.len(), 4);
+        assert_eq!(index.order.len(), 4);
+        assert!(index.get("user_39").is_some());
+        assert!(index.get("user_0").is_none());
     }
 }

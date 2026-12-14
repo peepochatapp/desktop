@@ -49,6 +49,8 @@ pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
 
 const CHATLOGS_URL: &str = "https://logs.rcw.lol";
 const LIST_OVERDRAW: f32 = 600.;
+const MAX_CACHED_BODIES: usize = 256;
+const BODY_CACHE_MARGIN: usize = 64;
 pub const SELECTION_KEY_CONTEXT: &str = "ChatPane";
 
 gpui_kit::actions!(chat_pane, [CopySelection, ClearSelection]);
@@ -89,7 +91,15 @@ fn config_snapshot(config: &AppConfig) -> ConfigSnapshot {
     )
 }
 
+fn config_matches_snapshot(config: &AppConfig, snapshot: &ConfigSnapshot) -> bool {
+    config.chat == snapshot.0
+        && config.nicknames == snapshot.1
+        && config.highlights == snapshot.2
+        && config.twitch.account == snapshot.3
+}
+
 struct Entry {
+    id: SharedString,
     item: TimelineItem,
     body: Option<Option<Rc<BodyModel>>>,
     ping: Option<Option<std::ops::Range<usize>>>,
@@ -98,12 +108,200 @@ struct Entry {
 
 impl Entry {
     fn new(item: TimelineItem, alternate: bool, pings: &PingMatcher) -> Self {
+        let id = SharedString::from(item.id().to_owned());
         let ping = entry_ping(&item, pings);
         Self {
+            id,
             item,
             body: None,
             ping,
             alternate,
+        }
+    }
+}
+
+enum TimelineSync {
+    Reset,
+    Splices(Vec<(std::ops::Range<usize>, usize)>),
+}
+
+fn sync_entries_with_items(
+    entries: &mut Vec<Entry>,
+    items: &[TimelineItem],
+    pings: &PingMatcher,
+    cached_bodies: &mut usize,
+) -> TimelineSync {
+    if entries.is_empty() {
+        if items.is_empty() {
+            return TimelineSync::Splices(Vec::new());
+        }
+        let mut alternate = false;
+        entries.reserve(items.len());
+        for item in items {
+            entries.push(Entry::new(item.clone(), alternate, pings));
+            alternate = !alternate;
+        }
+        return TimelineSync::Splices(vec![(0..0, items.len())]);
+    }
+    if items.is_empty() {
+        let len = entries.len();
+        entries.clear();
+        *cached_bodies = 0;
+        return TimelineSync::Splices(vec![(0..len, 0)]);
+    }
+
+    if let Some(drop_front) = entries
+        .iter()
+        .position(|entry| entry.id.as_ref() == items[0].id())
+    {
+        let overlap = entries.len() - drop_front;
+        if overlap <= items.len()
+            && entries[drop_front..]
+                .iter()
+                .zip(&items[..overlap])
+                .all(|(entry, item)| same_entry(&entry.item, item))
+        {
+            let mut splices = Vec::new();
+            if drop_front > 0 {
+                let dropped_bodies = entries[..drop_front]
+                    .iter()
+                    .filter(|entry| entry.body.is_some())
+                    .count();
+                *cached_bodies = cached_bodies.saturating_sub(dropped_bodies);
+                entries.drain(..drop_front);
+                splices.push((0..drop_front, 0));
+            }
+            let appended = items.len() - overlap;
+            if appended > 0 {
+                let mut alternate = entries.last().is_some_and(|entry| !entry.alternate);
+                entries.reserve(appended);
+                for item in &items[overlap..] {
+                    entries.push(Entry::new(item.clone(), alternate, pings));
+                    alternate = !alternate;
+                }
+                splices.push((overlap..overlap, appended));
+            }
+            return TimelineSync::Splices(splices);
+        }
+    }
+
+    let new_ids: HashSet<&str> = items.iter().map(TimelineItem::id).collect();
+    let old_ids: HashSet<SharedString> = entries.iter().map(|entry| entry.id.clone()).collect();
+
+    let mut old = std::mem::take(entries).into_iter().peekable();
+    let mut next: Vec<Entry> = Vec::with_capacity(items.len());
+    let mut splices: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    let mut index = 0usize;
+    let mut new_index = 0usize;
+    let mut reset = false;
+
+    while old.peek().is_some() || new_index < items.len() {
+        let current = old.peek();
+        if let (Some(entry), Some(item)) = (current, items.get(new_index))
+            && entry.id.as_ref() == item.id()
+        {
+            let mut entry = old.next().expect("peeked entry");
+            if !same_entry(&entry.item, item) {
+                if entry.body.is_some() {
+                    *cached_bodies = cached_bodies.saturating_sub(1);
+                }
+                let alternate = entry.alternate;
+                entry = Entry::new(item.clone(), alternate, pings);
+                splices.push((index..index + 1, 1));
+            }
+            next.push(entry);
+            index += 1;
+            new_index += 1;
+            continue;
+        }
+        if let Some(entry) = current
+            && !new_ids.contains(entry.id.as_ref())
+        {
+            let mut removed = 0;
+            while old
+                .peek()
+                .is_some_and(|entry| !new_ids.contains(entry.id.as_ref()))
+            {
+                if let Some(dropped) = old.next()
+                    && dropped.body.is_some()
+                {
+                    *cached_bodies = cached_bodies.saturating_sub(1);
+                }
+                removed += 1;
+            }
+            splices.push((index..index + removed, 0));
+            continue;
+        }
+        if let Some(item) = items.get(new_index)
+            && !old_ids.contains(item.id())
+        {
+            let start = new_index;
+            while items
+                .get(new_index)
+                .is_some_and(|item| !old_ids.contains(item.id()))
+            {
+                new_index += 1;
+            }
+            let count = new_index - start;
+            let following_alternate = old.peek().map(|entry| entry.alternate);
+            let previous_alternate = next.last().map(|entry| entry.alternate);
+            let mut alternate = match (previous_alternate, following_alternate) {
+                (Some(previous), _) => !previous,
+                (None, Some(following)) => {
+                    if count.is_multiple_of(2) {
+                        following
+                    } else {
+                        !following
+                    }
+                }
+                (None, None) => false,
+            };
+            for item in &items[start..new_index] {
+                next.push(Entry::new(item.clone(), alternate, pings));
+                alternate = !alternate;
+            }
+            splices.push((index..index, count));
+            index += count;
+            continue;
+        }
+        reset = true;
+        break;
+    }
+
+    if reset {
+        let mut alternate = false;
+        *entries = items
+            .iter()
+            .map(|item| {
+                let entry = Entry::new(item.clone(), alternate, pings);
+                alternate = !alternate;
+                entry
+            })
+            .collect();
+        *cached_bodies = 0;
+        return TimelineSync::Reset;
+    }
+
+    *entries = next;
+    TimelineSync::Splices(splices)
+}
+
+fn prune_offscreen_bodies(
+    entries: &mut [Entry],
+    cached_bodies: &mut usize,
+    rendered_range: Option<(usize, usize)>,
+) {
+    if *cached_bodies <= MAX_CACHED_BODIES {
+        return;
+    }
+    let Some((min_row, max_row)) = rendered_range else {
+        return;
+    };
+    let keep_start = min_row.saturating_sub(BODY_CACHE_MARGIN);
+    let keep_end = max_row.saturating_add(BODY_CACHE_MARGIN);
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if (index < keep_start || index > keep_end) && entry.body.take().is_some() {
+            *cached_bodies = cached_bodies.saturating_sub(1);
         }
     }
 }
@@ -147,7 +345,7 @@ struct EnvKey {
     member_badges: usize,
     room_id: Option<String>,
     self_state: Option<peepochat_model::SelfChatState>,
-    account: Option<String>,
+    account: Option<(String, Vec<String>)>,
     hidden_users: Option<usize>,
     catalog: usize,
     scale_factor: u32,
@@ -167,6 +365,8 @@ pub struct ChatPane {
     list: ListState,
     jump: Option<(String, Task<()>)>,
     entries: Vec<Entry>,
+    cached_bodies: usize,
+    rendered_range: Option<(usize, usize)>,
     seen_revision: Option<u64>,
     seen_hidden: Option<usize>,
     env: Rc<RowEnv>,
@@ -255,6 +455,8 @@ impl ChatPane {
             list,
             jump: None,
             entries: Vec::new(),
+            cached_bodies: 0,
+            rendered_range: None,
             seen_revision: None,
             seen_hidden: None,
             env,
@@ -294,6 +496,19 @@ impl ChatPane {
         }
     }
 
+    pub(crate) fn on_hidden(&mut self) {
+        self.uptime_task = None;
+        self.reply_tray = None;
+        if self.cached_bodies > 0 {
+            for entry in &mut self.entries {
+                entry.body = None;
+            }
+            self.cached_bodies = 0;
+        }
+        self.rendered_range = None;
+        self.selection.state.clear_inactive_cache();
+    }
+
     pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
@@ -312,9 +527,10 @@ impl ChatPane {
             cx.notify();
             return false;
         }
+        let session = self.session.clone();
         let room = self.room.clone();
         let trigger = self.composer.read(cx).emote_trigger();
-        let picker = cx.new(|cx| EmotePicker::new(room, trigger, window, cx));
+        let picker = cx.new(|cx| EmotePicker::new(session, room, trigger, window, cx));
         cx.subscribe_in(
             &picker,
             window,
@@ -509,6 +725,31 @@ impl ChatPane {
         }
     }
 
+    fn env_key_matches(&self, window: &Window, cx: &App) -> bool {
+        let Some(current) = &self.env_key else {
+            return false;
+        };
+        let room = self.room.read(cx);
+        let session = self.session.read(cx);
+        let account_matches = match (&current.account, session.account()) {
+            (Some((id, scopes)), Some(account)) => *id == account.id && *scopes == account.scopes,
+            (None, None) => true,
+            _ => false,
+        };
+        current.palette == *cx.palette()
+            && current.badges == Arc::as_ptr(&room.badges) as usize
+            && current.member_badges == Arc::as_ptr(&session.member_badges()) as usize
+            && current.room_id.as_deref() == room.room_id.as_deref()
+            && current.self_state == room.self_state
+            && account_matches
+            && current.hidden_users
+                == session
+                    .hidden_users()
+                    .map(|hidden| Arc::as_ptr(&hidden) as usize)
+            && current.catalog == Arc::as_ptr(&room.catalog) as usize
+            && current.scale_factor == window.scale_factor().to_bits()
+    }
+
     fn env_key(&self, window: &Window, cx: &App) -> EnvKey {
         let room = self.room.read(cx);
         let session = self.session.read(cx);
@@ -520,7 +761,7 @@ impl ChatPane {
             self_state: room.self_state.clone(),
             account: session
                 .account()
-                .map(|account| format!("{}:{}", account.id, account.scopes.join(" "))),
+                .map(|account| (account.id.clone(), account.scopes.clone())),
             hidden_users: session
                 .hidden_users()
                 .map(|hidden| Arc::as_ptr(&hidden) as usize),
@@ -530,16 +771,17 @@ impl ChatPane {
     }
 
     fn refresh_env(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let key = self.env_key(window, cx);
-        let config = self.session.read(cx).config();
-        let snapshot = config_snapshot(config);
-        let config_changed = snapshot != self.config_snapshot;
-        if !config_changed && self.env_key.as_ref() == Some(&key) {
+        let config_changed = {
+            let config = self.session.read(cx).config();
+            !config_matches_snapshot(config, &self.config_snapshot)
+        };
+        if !config_changed && self.env_key_matches(window, cx) {
             return;
         }
-        let config = config.clone();
-        self.config_snapshot = snapshot;
+        let key = self.env_key(window, cx);
+        let config = self.session.read(cx).config().clone();
         if config_changed {
+            self.config_snapshot = config_snapshot(&config);
             self.pings = Rc::new(PingMatcher::for_row_highlights(&config));
             for entry in &mut self.entries {
                 entry.ping = entry_ping(&entry.item, &self.pings);
@@ -574,6 +816,7 @@ impl ChatPane {
             for entry in &mut self.entries {
                 entry.body = None;
             }
+            self.cached_bodies = 0;
             self.list.remeasure();
         }
         let generation = ImageStore::generation();
@@ -593,11 +836,9 @@ impl ChatPane {
         self.seen_revision = Some(revision);
         self.seen_hidden = hidden_key;
         self.apply_timeline(hidden.as_deref(), cx);
-        self.row_ids = self
-            .entries
-            .iter()
-            .map(|entry| SharedString::from(entry.item.id().to_owned()))
-            .collect();
+        self.row_ids.clear();
+        self.row_ids
+            .extend(self.entries.iter().map(|entry| entry.id.clone()));
         self.selection.state.set_order(self.row_ids.iter().cloned());
     }
 
@@ -611,107 +852,19 @@ impl ChatPane {
             }
             None => room.timeline.items(),
         };
-        let new_ids: HashSet<&str> = items.iter().map(TimelineItem::id).collect();
-        let old_ids: HashSet<String> = self
-            .entries
-            .iter()
-            .map(|entry| entry.item.id().to_owned())
-            .collect();
         let pings = self.pings.clone();
-
-        let mut old = std::mem::take(&mut self.entries).into_iter().peekable();
-        let mut next: Vec<Entry> = Vec::with_capacity(items.len());
-        let mut splices: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-        let mut index = 0usize;
-        let mut new_index = 0usize;
-        let mut reset = false;
-
-        while old.peek().is_some() || new_index < items.len() {
-            let current = old.peek();
-            if let (Some(entry), Some(item)) = (current, items.get(new_index))
-                && entry.item.id() == item.id()
-            {
-                let mut entry = old.next().expect("peeked entry");
-                if !same_entry(&entry.item, item) {
-                    let alternate = entry.alternate;
-                    entry = Entry::new(item.clone(), alternate, &pings);
-                    splices.push((index..index + 1, 1));
+        match sync_entries_with_items(&mut self.entries, items, &pings, &mut self.cached_bodies) {
+            TimelineSync::Reset => {
+                self.list.reset(self.entries.len());
+                if self.following {
+                    self.list.set_follow_mode(FollowMode::Tail);
                 }
-                next.push(entry);
-                index += 1;
-                new_index += 1;
-                continue;
             }
-            if let Some(entry) = current
-                && !new_ids.contains(entry.item.id())
-            {
-                let mut removed = 0;
-                while old
-                    .peek()
-                    .is_some_and(|entry| !new_ids.contains(entry.item.id()))
-                {
-                    old.next();
-                    removed += 1;
+            TimelineSync::Splices(splices) => {
+                for (range, count) in splices {
+                    self.list.splice(range, count);
                 }
-                splices.push((index..index + removed, 0));
-                continue;
             }
-            if let Some(item) = items.get(new_index)
-                && !old_ids.contains(item.id())
-            {
-                let start = new_index;
-                while items
-                    .get(new_index)
-                    .is_some_and(|item| !old_ids.contains(item.id()))
-                {
-                    new_index += 1;
-                }
-                let count = new_index - start;
-                let following_alternate = old.peek().map(|entry| entry.alternate);
-                let previous_alternate = next.last().map(|entry| entry.alternate);
-                let mut alternate = match (previous_alternate, following_alternate) {
-                    (Some(previous), _) => !previous,
-                    (None, Some(following)) => {
-                        if count.is_multiple_of(2) {
-                            following
-                        } else {
-                            !following
-                        }
-                    }
-                    (None, None) => false,
-                };
-                for item in &items[start..new_index] {
-                    next.push(Entry::new(item.clone(), alternate, &pings));
-                    alternate = !alternate;
-                }
-                splices.push((index..index, count));
-                index += count;
-                continue;
-            }
-            reset = true;
-            break;
-        }
-
-        if reset {
-            let mut alternate = false;
-            self.entries = items
-                .iter()
-                .map(|item| {
-                    let entry = Entry::new(item.clone(), alternate, &pings);
-                    alternate = !alternate;
-                    entry
-                })
-                .collect();
-            self.list.reset(self.entries.len());
-            if self.following {
-                self.list.set_follow_mode(FollowMode::Tail);
-            }
-            return;
-        }
-
-        self.entries = next;
-        for (range, count) in splices {
-            self.list.splice(range, count);
         }
     }
 
@@ -824,6 +977,10 @@ impl ChatPane {
     }
 
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.rendered_range = Some(match self.rendered_range {
+            Some((min, max)) => (min.min(index), max.max(index)),
+            None => (index, index),
+        });
         let Some(entry) = self.entries.get_mut(index) else {
             return div().into_any_element();
         };
@@ -848,6 +1005,7 @@ impl ChatPane {
                     zero_width,
                 ))),
             });
+            self.cached_bodies += 1;
         }
         let body = entry.body.clone().flatten();
         let state = RowState {
@@ -1384,6 +1542,12 @@ impl ChatPane {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        prune_offscreen_bodies(
+            &mut self.entries,
+            &mut self.cached_bodies,
+            self.rendered_range,
+        );
+        self.rendered_range = None;
         self.refresh_env(window, cx);
         self.sync_entries(cx);
         self.selection.begin_frame(&self.list, window, cx);
@@ -1602,7 +1766,7 @@ mod tests {
         TimelineItem::chat(
             ChatMessage {
                 id: id.to_owned(),
-                channel: "forsen".to_owned(),
+                channel: "forsen".into(),
                 room_id: None,
                 source_room_id: None,
                 user_id: Some(user_id.to_owned()),
@@ -1660,6 +1824,71 @@ mod tests {
         assert_eq!(format_stream_uptime(90_000_000), "1d 1h");
         assert_eq!(format_viewer_count(1234567), "1,234,567");
         assert_eq!(format_viewer_count(999), "999");
+    }
+
+    #[test]
+    fn timeline_sync_handles_fast_path_front_drain_tail_append_and_in_place_updates() {
+        let pings = PingMatcher::for_row_highlights(&AppConfig::default());
+        let mut entries = Vec::new();
+        let mut cached_bodies = 0;
+
+        let initial = vec![
+            chat_item("1", "10", "alice"),
+            chat_item("2", "20", "bob"),
+            chat_item("3", "30", "carol"),
+        ];
+        let sync = sync_entries_with_items(&mut entries, &initial, &pings, &mut cached_bodies);
+        assert!(matches!(sync, TimelineSync::Splices(ref s) if *s == vec![(0..0, 3)]));
+        entries[0].body = Some(None);
+        entries[1].body = Some(None);
+        cached_bodies = 2;
+
+        let shifted = vec![
+            initial[1].clone(),
+            initial[2].clone(),
+            chat_item("4", "40", "dave"),
+        ];
+        let sync = sync_entries_with_items(&mut entries, &shifted, &pings, &mut cached_bodies);
+        assert!(matches!(sync, TimelineSync::Splices(ref s) if *s == vec![(0..1, 0), (2..2, 1)]));
+        assert_eq!(cached_bodies, 1);
+        assert_eq!(
+            entries.iter().map(|e| e.alternate).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+
+        let replaced = vec![
+            chat_item("2", "20", "bob"),
+            shifted[1].clone(),
+            shifted[2].clone(),
+        ];
+        let sync = sync_entries_with_items(&mut entries, &replaced, &pings, &mut cached_bodies);
+        assert!(matches!(sync, TimelineSync::Splices(ref s) if *s == vec![(0..1, 1)]));
+        assert_eq!(cached_bodies, 0);
+        assert!(entries[0].alternate);
+    }
+
+    #[test]
+    fn prune_offscreen_bodies_keeps_visible_window_and_drops_distant_rows() {
+        let pings = PingMatcher::for_row_highlights(&AppConfig::default());
+        let mut entries: Vec<Entry> = (0..400)
+            .map(|i| {
+                let mut entry = Entry::new(chat_item(&i.to_string(), "1", "a"), i % 2 == 1, &pings);
+                entry.body = Some(None);
+                entry
+            })
+            .collect();
+        let mut cached = entries.len();
+        prune_offscreen_bodies(&mut entries, &mut cached, Some((200, 220)));
+
+        assert_eq!(
+            cached,
+            (220 + BODY_CACHE_MARGIN) - (200 - BODY_CACHE_MARGIN) + 1
+        );
+        assert!(entries[0].body.is_none());
+        assert!(entries[200 - BODY_CACHE_MARGIN - 1].body.is_none());
+        assert!(entries[200 - BODY_CACHE_MARGIN].body.is_some());
+        assert!(entries[220 + BODY_CACHE_MARGIN].body.is_some());
+        assert!(entries[220 + BODY_CACHE_MARGIN + 1].body.is_none());
     }
 }
 

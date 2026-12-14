@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use peepochat_model::{
@@ -79,9 +81,9 @@ pub fn build_sync_channels_key(channel_logins: &[String]) -> String {
 pub fn self_state_from_message(message: &ChatMessage) -> SelfChatState {
     SelfChatState {
         channel: normalize_login(&message.channel),
-        room_id: message.room_id.clone(),
+        room_id: message.room_id.as_deref().map(str::to_owned),
         display_name: message.display_name.clone(),
-        color: message.color.clone(),
+        color: message.color.as_deref().map(str::to_owned),
         badges: message.badges.clone(),
         is_broadcaster: message.flags.is_broadcaster,
         is_moderator: message.flags.is_moderator,
@@ -201,10 +203,43 @@ fn find_disconnect_insert_boundary(
 }
 
 #[derive(Debug, Clone)]
+struct TimelineEntryKey(TimelineEntry);
+
+impl TimelineEntryKey {
+    fn id(&self) -> &str {
+        match &self.0 {
+            TimelineEntry::Chat(message) => &message.id,
+            TimelineEntry::System(message) => &message.id,
+            TimelineEntry::Automod(message) => &message.id,
+            TimelineEntry::Suspicious(message) => &message.message.id,
+        }
+    }
+}
+
+impl PartialEq for TimelineEntryKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl Eq for TimelineEntryKey {}
+
+impl Hash for TimelineEntryKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
+    }
+}
+
+impl Borrow<str> for TimelineEntryKey {
+    fn borrow(&self) -> &str {
+        self.id()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Timeline {
     items: Vec<TimelineItem>,
-    ids: HashSet<String>,
-    historical_ids: HashSet<String>,
+    ids: HashMap<TimelineEntryKey, bool>,
     limit: usize,
     revision: u64,
 }
@@ -213,8 +248,7 @@ impl Timeline {
     pub fn new(limit: usize) -> Self {
         Self {
             items: Vec::new(),
-            ids: HashSet::new(),
-            historical_ids: HashSet::new(),
+            ids: HashMap::new(),
             limit,
             revision: 0,
         }
@@ -241,11 +275,11 @@ impl Timeline {
     }
 
     pub fn contains_id(&self, id: &str) -> bool {
-        self.ids.contains(id)
+        self.ids.contains_key(id)
     }
 
     pub fn message_ids(&self) -> HashSet<String> {
-        self.ids.clone()
+        self.ids.keys().map(|key| key.id().to_owned()).collect()
     }
 
     pub fn set_limit(&mut self, limit: usize) {
@@ -254,40 +288,86 @@ impl Timeline {
             let excess = self.items.len() - limit;
             for dropped in self.items.drain(..excess) {
                 self.ids.remove(dropped.id());
-                self.historical_ids.remove(dropped.id());
+            }
+            if self.items.capacity() > limit.saturating_mul(2).max(16) {
+                self.items.shrink_to_fit();
+                self.ids.shrink_to_fit();
             }
             self.revision = self.revision.saturating_add(1);
         }
     }
 
-    pub fn push_live(&mut self, item: TimelineItem) -> AppendLiveResult {
-        self.append_live(vec![item])
+    pub fn push_live(&mut self, mut item: TimelineItem) -> AppendLiveResult {
+        item.is_historical = false;
+        let existing = self.ids.get(item.id()).copied();
+
+        match existing {
+            Some(false) => {
+                return AppendLiveResult {
+                    added_count: 0,
+                    promoted_ids: Vec::new(),
+                    skipped_ids: vec![item.id().to_owned()],
+                };
+            }
+            Some(true) => {
+                let promoted_id = item.id().to_owned();
+                self.items
+                    .retain(|entry| !(entry.is_historical && entry.id() == promoted_id));
+                self.ids.remove(promoted_id.as_str());
+                self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
+                self.items.push(item);
+                self.trim_excess();
+                self.revision = self.revision.saturating_add(1);
+                return AppendLiveResult {
+                    added_count: 1,
+                    promoted_ids: vec![promoted_id],
+                    skipped_ids: Vec::new(),
+                };
+            }
+            None => {}
+        }
+
+        self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
+        self.items.push(item);
+        self.trim_excess();
+        self.revision = self.revision.saturating_add(1);
+
+        AppendLiveResult {
+            added_count: 1,
+            promoted_ids: Vec::new(),
+            skipped_ids: Vec::new(),
+        }
     }
 
     pub fn append_live(&mut self, live_items: Vec<TimelineItem>) -> AppendLiveResult {
-        let mut to_add = Vec::new();
+        if live_items.len() == 1 {
+            return self.push_live(live_items.into_iter().next().unwrap());
+        }
+
+        let mut to_add = Vec::with_capacity(live_items.len());
         let mut promoted_ids = Vec::new();
-        let mut promoted_set = HashSet::new();
+        let mut promoted_set: HashSet<String> = HashSet::new();
         let mut skipped_ids = Vec::new();
 
         for mut item in live_items {
             item.is_historical = false;
-            let message_id = item.id().to_owned();
-
-            if self.historical_ids.remove(&message_id) {
-                promoted_set.insert(message_id.clone());
-                promoted_ids.push(message_id);
-                to_add.push(item);
-                continue;
+            match self.ids.get(item.id()).copied() {
+                Some(true) => {
+                    let message_id = item.id().to_owned();
+                    self.ids.remove(message_id.as_str());
+                    self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
+                    promoted_set.insert(message_id.clone());
+                    promoted_ids.push(message_id);
+                    to_add.push(item);
+                }
+                Some(false) => {
+                    skipped_ids.push(item.id().to_owned());
+                }
+                None => {
+                    self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
+                    to_add.push(item);
+                }
             }
-
-            if self.ids.contains(&message_id) {
-                skipped_ids.push(message_id);
-                continue;
-            }
-
-            self.ids.insert(message_id);
-            to_add.push(item);
         }
 
         let added_count = to_add.len();
@@ -305,13 +385,7 @@ impl Timeline {
         }
 
         self.items.extend(to_add);
-        if self.items.len() > self.limit {
-            let excess = self.items.len() - self.limit;
-            for dropped in self.items.drain(..excess) {
-                self.ids.remove(dropped.id());
-                self.historical_ids.remove(dropped.id());
-            }
-        }
+        self.trim_excess();
         self.revision = self.revision.saturating_add(1);
 
         AppendLiveResult {
@@ -328,7 +402,7 @@ impl Timeline {
 
         let (mut historical, live) = partition_timeline(&self.items);
         let initial_historical_len = historical.len();
-        let mut known_ids = self.ids.clone();
+        let mut known_ids: HashSet<String> = self.ids.keys().map(|k| k.id().to_owned()).collect();
 
         for mut item in items {
             let message_id = item.id().to_owned();
@@ -368,7 +442,10 @@ impl Timeline {
         }
         self.items.clear();
         self.ids.clear();
-        self.historical_ids.clear();
+        if self.items.capacity() > 64 {
+            self.items.shrink_to_fit();
+            self.ids.shrink_to_fit();
+        }
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -388,7 +465,7 @@ impl Timeline {
     where
         F: FnOnce() -> TimelineItem,
     {
-        let mut known_ids = self.ids.clone();
+        let mut known_ids: HashSet<String> = self.ids.keys().map(|k| k.id().to_owned()).collect();
         let insert_boundary = find_disconnect_insert_boundary(&self.items, anchor);
         let prefix = self.items[..insert_boundary].to_vec();
         let suffix = self.items[insert_boundary..].to_vec();
@@ -567,43 +644,54 @@ impl Timeline {
         F: Fn(&ChatMessage) -> bool,
     {
         let mut deleted_message_ids = Vec::new();
-        let mut next = Vec::with_capacity(self.items.len());
         let mut changed = false;
 
-        for entry in std::mem::take(&mut self.items) {
-            let Some(message) = entry.chat_like().filter(|message| matches(message)) else {
-                next.push(entry);
-                continue;
-            };
-            deleted_message_ids.push(message.id.clone());
-            if message.deleted_at.is_some() {
-                next.push(entry);
-                continue;
-            }
-
-            changed = true;
-            if behavior == DeletedMessagesBehavior::Remove {
-                continue;
-            }
-
-            let updated = match &entry.entry {
-                TimelineEntry::Suspicious(suspicious) => {
-                    let mut updated = (**suspicious).clone();
-                    updated.message.deleted_at = Some(deleted_at);
-                    TimelineItem::suspicious(updated, entry.is_historical)
+        if behavior == DeletedMessagesBehavior::Remove {
+            let ids = &mut self.ids;
+            self.items.retain(|entry| {
+                let Some(message) = entry.chat_like().filter(|message| matches(message)) else {
+                    return true;
+                };
+                deleted_message_ids.push(message.id.clone());
+                if message.deleted_at.is_some() {
+                    return true;
                 }
-                _ => {
-                    let mut updated = message.clone();
-                    updated.deleted_at = Some(deleted_at);
-                    TimelineItem::chat(updated, entry.is_historical)
+                changed = true;
+                ids.remove(message.id.as_str());
+                false
+            });
+        } else {
+            for entry in &mut self.items {
+                let Some(message) = entry.chat_like().filter(|message| matches(message)) else {
+                    continue;
+                };
+                deleted_message_ids.push(message.id.clone());
+                if message.deleted_at.is_some() {
+                    continue;
                 }
-            };
-            next.push(updated);
+
+                changed = true;
+                let updated = match &entry.entry {
+                    TimelineEntry::Suspicious(suspicious) => {
+                        let mut updated = (**suspicious).clone();
+                        updated.message.deleted_at = Some(deleted_at);
+                        TimelineItem::suspicious(updated, entry.is_historical)
+                    }
+                    _ => {
+                        let mut updated = message.clone();
+                        updated.deleted_at = Some(deleted_at);
+                        TimelineItem::chat(updated, entry.is_historical)
+                    }
+                };
+                let is_historical = updated.is_historical;
+                self.ids.remove(updated.id());
+                self.ids
+                    .insert(TimelineEntryKey(updated.entry.clone()), is_historical);
+                *entry = updated;
+            }
         }
 
-        self.items = next;
         if changed {
-            self.rebuild_index();
             self.revision = self.revision.saturating_add(1);
         }
 
@@ -616,6 +704,9 @@ impl Timeline {
         deleted_at: Timestamp,
         behavior: DeletedMessagesBehavior,
     ) -> Vec<String> {
+        if !self.ids.contains_key(event.message_id.as_str()) {
+            return Vec::new();
+        }
         self.apply_deleted_behavior(
             |message| message.id == event.message_id,
             deleted_at,
@@ -666,8 +757,10 @@ impl Timeline {
         }
 
         let mut cleared_ids = Vec::new();
+        let ids = &mut self.ids;
         self.items.retain(|entry| match entry.chat_like() {
             Some(message) => {
+                ids.remove(message.id.as_str());
                 cleared_ids.push(message.id.clone());
                 false
             }
@@ -675,7 +768,6 @@ impl Timeline {
         });
 
         if !cleared_ids.is_empty() {
-            self.rebuild_index();
             self.revision = self.revision.saturating_add(1);
         }
 
@@ -687,14 +779,18 @@ impl Timeline {
 
     pub fn purge_deleted(&mut self) -> usize {
         let before = self.items.len();
+        let ids = &mut self.ids;
         self.items.retain(|entry| {
-            entry
+            let keep = entry
                 .chat_like()
-                .is_none_or(|message| message.deleted_at.is_none())
+                .is_none_or(|message| message.deleted_at.is_none());
+            if !keep {
+                ids.remove(entry.id());
+            }
+            keep
         });
         let removed = before - self.items.len();
         if removed > 0 {
-            self.rebuild_index();
             self.revision = self.revision.saturating_add(1);
         }
         removed
@@ -705,11 +801,16 @@ impl Timeline {
         F: Fn(&ChatMessage) -> bool,
     {
         let before = self.items.len();
-        self.items
-            .retain(|entry| entry.chat_like().is_none_or(|message| !matches(message)));
+        let ids = &mut self.ids;
+        self.items.retain(|entry| {
+            let keep = entry.chat_like().is_none_or(|message| !matches(message));
+            if !keep {
+                ids.remove(entry.id());
+            }
+            keep
+        });
         let removed = before - self.items.len();
         if removed > 0 {
-            self.rebuild_index();
             self.revision = self.revision.saturating_add(1);
         }
         removed
@@ -723,39 +824,54 @@ impl Timeline {
     }
 
     pub fn replace_item(&mut self, id: &str, item: TimelineItem) -> bool {
-        if item.id() != id {
+        if item.id() != id || !self.ids.contains_key(id) {
             return false;
         }
         let Some(index) = self.items.iter().position(|entry| entry.id() == id) else {
             return false;
         };
         let is_historical = self.items[index].is_historical;
-        self.items[index] = TimelineItem {
+        let replacement = TimelineItem {
             is_historical,
             ..item
         };
+        self.ids.remove(id);
+        self.ids
+            .insert(TimelineEntryKey(replacement.entry.clone()), is_historical);
+        self.items[index] = replacement;
         self.revision = self.revision.saturating_add(1);
         true
     }
 
     pub fn remove_id(&mut self, id: &str) -> bool {
+        if !self.ids.contains_key(id) {
+            return false;
+        }
         self.remove_matching(|entry| entry.id() == id)
     }
 
     pub fn remove_matching(&mut self, predicate: impl Fn(&TimelineItem) -> bool) -> bool {
         let before = self.items.len();
-        self.items.retain(|entry| !predicate(entry));
+        let ids = &mut self.ids;
+        self.items.retain(|entry| {
+            let keep = !predicate(entry);
+            if !keep {
+                ids.remove(entry.id());
+            }
+            keep
+        });
         if self.items.len() == before {
             return false;
         }
-        self.rebuild_index();
         self.revision = self.revision.saturating_add(1);
         true
     }
 
     pub fn upsert_automod(&mut self, message: AutomodHeldMessage) -> bool {
         let id = message.id.clone();
-        if let Some(existing) = self.items.iter().find(|entry| entry.id() == id) {
+        if self.ids.contains_key(id.as_str())
+            && let Some(existing) = self.items.iter().find(|entry| entry.id() == id)
+        {
             let pending = matches!(
                 &existing.entry,
                 TimelineEntry::Automod(held) if held.status == AutomodHeldStatus::Pending
@@ -768,6 +884,9 @@ impl Timeline {
     }
 
     pub fn resolve_automod(&mut self, id: &str, status: AutomodHeldStatus) -> bool {
+        if !self.ids.contains_key(id) {
+            return false;
+        }
         let Some(TimelineEntry::Automod(held)) = self
             .items
             .iter()
@@ -786,24 +905,24 @@ impl Timeline {
 
     pub fn upsert_suspicious(&mut self, mut message: SuspiciousUserMessage) -> bool {
         let id = message.message.id.clone();
-        if let Some(existing) = self
-            .items
-            .iter()
-            .find(|entry| entry.id() == id)
-            .and_then(TimelineItem::chat_like)
-        {
-            if message.message.color.is_none() {
-                message.message.color = existing.color.clone();
+        if self.ids.contains_key(id.as_str()) {
+            if let Some(existing) = self
+                .items
+                .iter()
+                .find(|entry| entry.id() == id)
+                .and_then(TimelineItem::chat_like)
+            {
+                if message.message.color.is_none() {
+                    message.message.color = existing.color.clone();
+                }
+                if existing.deleted_at.is_some() {
+                    message.message.deleted_at = existing.deleted_at;
+                }
+                if message.message.reply.is_none() {
+                    message.message.reply = existing.reply.clone();
+                }
+                return self.replace_item(&id, TimelineItem::suspicious(message, false));
             }
-            if existing.deleted_at.is_some() {
-                message.message.deleted_at = existing.deleted_at;
-            }
-            if message.message.reply.is_none() {
-                message.message.reply = existing.reply.clone();
-            }
-            return self.replace_item(&id, TimelineItem::suspicious(message, false));
-        }
-        if self.ids.contains(&id) {
             return false;
         }
         self.push_live(TimelineItem::suspicious(message, false))
@@ -811,15 +930,20 @@ impl Timeline {
             > 0
     }
 
+    fn trim_excess(&mut self) {
+        if self.items.len() > self.limit {
+            let excess = self.items.len() - self.limit;
+            for dropped in self.items.drain(..excess) {
+                self.ids.remove(dropped.id());
+            }
+        }
+    }
+
     fn rebuild_index(&mut self) {
         self.ids.clear();
-        self.historical_ids.clear();
         for entry in &self.items {
-            let id = entry.id().to_owned();
-            if entry.is_historical {
-                self.historical_ids.insert(id.clone());
-            }
-            self.ids.insert(id);
+            self.ids
+                .insert(TimelineEntryKey(entry.entry.clone()), entry.is_historical);
         }
     }
 }
@@ -1393,5 +1517,42 @@ mod tests {
         }));
         assert_eq!(ids(timeline.items()), vec!["m2", "m3"]);
         assert_eq!(timeline.purge_messages_from_user("7", "sus"), 1);
+    }
+
+    #[test]
+    fn releases_evicted_replaced_and_cleared_message_arcs_immediately() {
+        use std::sync::Arc;
+
+        let mut timeline = Timeline::new(2);
+        let first = chat("m1", "alice", Some("1"), false, BASE_TS);
+        let first_weak = Arc::downgrade(first.as_chat().unwrap());
+        let second = chat("m2", "bob", Some("2"), false, BASE_TS + 1);
+        let second_weak = Arc::downgrade(second.as_chat().unwrap());
+
+        timeline.push_live(first);
+        timeline.push_live(second);
+        assert_eq!(first_weak.strong_count(), 2);
+
+        timeline.apply_clear_msg(
+            &ClearMessageEvent {
+                channel: "chan".to_owned(),
+                message_id: "m1".to_owned(),
+                login: Some("alice".to_owned()),
+                text: None,
+            },
+            ts(BASE_TS + 5),
+            DeletedMessagesBehavior::Strikethrough,
+        );
+        assert_eq!(first_weak.strong_count(), 0);
+
+        let third = chat("m3", "carol", Some("3"), false, BASE_TS + 2);
+        let third_weak = Arc::downgrade(third.as_chat().unwrap());
+        timeline.push_live(third);
+        timeline.set_limit(1);
+        assert_eq!(second_weak.strong_count(), 0);
+        assert_eq!(third_weak.strong_count(), 2);
+
+        timeline.clear();
+        assert_eq!(third_weak.strong_count(), 0);
     }
 }

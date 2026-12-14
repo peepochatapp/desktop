@@ -1,6 +1,8 @@
 mod color;
 mod palette;
 
+use std::sync::OnceLock;
+
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px};
 
@@ -30,14 +32,22 @@ pub struct AppTheme {
 impl Global for AppTheme {}
 
 struct FontFamilies {
-    mono: SharedString,
+    mono: OnceLock<SharedString>,
 }
 
 impl Global for FontFamilies {}
 
 pub fn mono_font(cx: &App) -> SharedString {
     cx.try_global::<FontFamilies>()
-        .map(|fonts| fonts.mono.clone())
+        .map(|fonts| {
+            fonts
+                .mono
+                .get_or_init(|| {
+                    let available = cx.text_system().all_font_names();
+                    pick_mono_font(&available)
+                })
+                .clone()
+        })
         .unwrap_or_else(|| SharedString::new_static(GENERIC_MONOSPACE))
 }
 
@@ -61,9 +71,8 @@ fn ensure_font_families(cx: &mut App) {
     if cx.has_global::<FontFamilies>() {
         return;
     }
-    let available = cx.text_system().all_font_names();
     cx.set_global(FontFamilies {
-        mono: pick_mono_font(&available),
+        mono: OnceLock::new(),
     });
 }
 

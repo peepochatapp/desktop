@@ -38,14 +38,14 @@ pub struct ImageSize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmoteImage {
-    pub url_1x: String,
-    pub url_2x: Option<String>,
-    pub url_4x: Option<String>,
+    pub url_1x: Arc<str>,
+    pub url_2x: Option<Arc<str>>,
+    pub url_4x: Option<Arc<str>>,
     pub size_1x: Option<ImageSize>,
 }
 
 impl EmoteImage {
-    pub fn single(url: impl Into<String>) -> Self {
+    pub fn single(url: impl Into<Arc<str>>) -> Self {
         Self {
             url_1x: url.into(),
             url_2x: None,
@@ -82,7 +82,7 @@ pub struct Emote {
     pub provider: EmoteProvider,
     pub image: EmoteImage,
     pub range: Range<usize>,
-    pub cheermote: Option<CheermoteMeta>,
+    pub cheermote: Option<Box<CheermoteMeta>>,
     pub overlays: Vec<Emote>,
 }
 
@@ -92,6 +92,15 @@ impl Emote {
             .iter()
             .map(|overlay| overlay.range.end)
             .fold(self.range.end, usize::max)
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.id.shrink_to_fit();
+        self.code.shrink_to_fit();
+        for overlay in &mut self.overlays {
+            overlay.shrink_to_fit();
+        }
+        self.overlays.shrink_to_fit();
     }
 }
 
@@ -147,15 +156,22 @@ pub struct EmoteCategory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Badge {
-    pub set: String,
-    pub version: String,
+    pub set: Arc<str>,
+    pub version: Arc<str>,
 }
 
 impl Badge {
-    pub fn new(set: impl Into<String>, version: impl Into<String>) -> Self {
+    pub fn new(set: impl Into<Arc<str>>, version: impl Into<Arc<str>>) -> Self {
         Self {
             set: set.into(),
             version: version.into(),
+        }
+    }
+
+    pub fn interned(set: &str, version: &str) -> Self {
+        Self {
+            set: crate::intern_badge(set),
+            version: crate::intern_badge(version),
         }
     }
 

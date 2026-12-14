@@ -318,10 +318,6 @@ impl Composer {
         self.refresh_completers(cx);
     }
 
-    fn candidates(&self, cx: &App) -> Vec<Arc<CatalogEmote>> {
-        self.room.read(cx).catalog.completion_candidates().to_vec()
-    }
-
     fn refresh_completers(&mut self, cx: &mut Context<Self>) {
         self.refresh_command(cx);
         self.refresh_chatter(cx);
@@ -332,6 +328,9 @@ impl Composer {
         let value = self.input.read(cx).value();
         let cursor = self.input.read(cx).cursor();
         let mut next = find_command_suggestions(&value, cursor);
+        if !self.command.active && !next.active {
+            return;
+        }
         let same_list = next.suggestions.len() == self.command.suggestions.len()
             && next
                 .suggestions
@@ -463,17 +462,27 @@ impl Composer {
         let value = self.input.read(cx).value();
         let cursor = self.input.read(cx).cursor();
         if should_suppress_emote_completion(&value) {
-            self.colon = ColonState::default();
-            cx.notify();
+            if !self.colon.suggestions.is_empty() || self.colon.replace_range.is_some() {
+                self.colon = ColonState::default();
+                cx.notify();
+            }
             return;
         }
-        let candidates = self.candidates(cx);
-        let result = find_colon_emote_suggestions(
-            &value,
-            cursor,
-            &candidates,
-            ColonCompletionOptions::default(),
-        );
+        let result = {
+            let room = self.room.read(cx);
+            find_colon_emote_suggestions(
+                &value,
+                cursor,
+                room.catalog.completion_candidates(),
+                ColonCompletionOptions::default(),
+            )
+        };
+        if self.colon.suggestions.is_empty()
+            && result.suggestions.is_empty()
+            && self.colon.replace_range == result.replace_range
+        {
+            return;
+        }
         let previous = self.colon.suggestions.first().map(|emote| emote.id.clone());
         let current = if result.suggestions.first().map(|emote| &emote.id) == previous.as_ref() {
             self.colon
@@ -509,12 +518,15 @@ impl Composer {
         let value = self.input.read(cx).value().to_string();
         let cursor = self.input.read(cx).cursor();
         let completed = tab_complete(&value, cursor, self.tab.as_ref(), reverse, |word| {
-            let mut matches = find_tab_emote_matches(
-                &self.candidates(cx),
-                word,
-                EmoteCompletionSearchMode::StartsWith,
-                TAB_MATCH_LIMIT,
-            );
+            let mut matches = {
+                let room = self.room.read(cx);
+                find_tab_emote_matches(
+                    room.catalog.completion_candidates(),
+                    word,
+                    EmoteCompletionSearchMode::StartsWith,
+                    TAB_MATCH_LIMIT,
+                )
+            };
             matches.extend(self.chatter_matches(word, cx));
             matches
         });
@@ -794,12 +806,12 @@ impl Composer {
         cx.notify();
     }
 
-    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_suggestions(&self, scale_factor: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.chatter.suggestions.is_empty() {
             return Some(self.render_chatter_suggestions(cx));
         }
         if !self.colon.suggestions.is_empty() {
-            return Some(self.render_emote_suggestions(cx));
+            return Some(self.render_emote_suggestions(scale_factor, cx));
         }
         if self.command_open() {
             return Some(self.render_command_suggestions(cx));
@@ -807,7 +819,7 @@ impl Composer {
         None
     }
 
-    fn render_emote_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_emote_suggestions(&self, scale_factor: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let current = self.colon.current;
         let rows = self
@@ -816,7 +828,7 @@ impl Composer {
             .iter()
             .enumerate()
             .map(|(index, emote)| {
-                let url = emote.image.best_for_scale(2.0).to_owned();
+                let url = emote.image.best_for_scale(scale_factor).to_owned();
                 suggestion_row(
                     SharedString::from(format!("emote-suggestion-{index}")),
                     index == current,
@@ -1165,7 +1177,7 @@ impl Render for Composer {
         let session = self.session.read(cx);
         let can_send = session.can_send() && self.ban_block(cx).is_none();
         let has_text = !self.input.read(cx).value().trim().is_empty();
-        let suggestions = self.render_suggestions(cx);
+        let suggestions = self.render_suggestions(window.scale_factor(), cx);
         let banner = self.render_banner(window, cx);
         let modes_popover = self.render_modes_popover(cx);
         let modes_select = self.render_modes_select(cx);

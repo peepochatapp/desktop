@@ -11,11 +11,23 @@ use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{ChatMessage, TimelineEntry};
 
 use super::super::{hotkeys, sidebar::channel_label};
-use super::Search;
+use super::{CachedBody, CachedEnv, Search};
 use crate::chat::pane::ChatPane;
 use crate::chat::row::{
     RowEnv, RowState, SearchPresentation, build_chat_body, build_system_details,
 };
+use peepochat_model::TimelineItem;
+
+const MAX_SEARCH_BODIES: usize = 256;
+
+fn item_ptr(item: &TimelineItem) -> usize {
+    match &item.entry {
+        TimelineEntry::Chat(message) => Arc::as_ptr(message) as usize,
+        TimelineEntry::System(message) => Arc::as_ptr(message) as usize,
+        TimelineEntry::Automod(held) => Arc::as_ptr(held) as usize,
+        TimelineEntry::Suspicious(suspicious) => Arc::as_ptr(suspicious) as usize,
+    }
+}
 
 pub(super) struct Timeout {
     channel: String,
@@ -44,7 +56,42 @@ impl Search {
         ))
     }
 
-    fn environment(&self, channel: &str, window: &Window, cx: &Context<Self>) -> RowEnv {
+    fn cached_environment(&self, channel: &str, window: &Window, cx: &Context<Self>) -> CachedEnv {
+        let room = &self.sources[channel].room;
+        let room_ref = room.read(cx);
+        let badges = Arc::as_ptr(&room_ref.badges) as usize;
+        let catalog = Arc::as_ptr(&room_ref.catalog) as usize;
+        let room_id = room_ref.room_id.clone();
+        let self_state = room_ref.self_state.clone();
+        let channel_label = (self.scope.len() > 1).then(|| {
+            self.session
+                .read(cx)
+                .config()
+                .twitch
+                .channels
+                .iter()
+                .find(|c| c.login == channel)
+                .map(channel_label)
+                .unwrap_or_else(|| channel.to_owned())
+        });
+        let env = self.environment(channel, channel_label.clone(), window, cx);
+        CachedEnv {
+            badges,
+            catalog,
+            room_id,
+            self_state,
+            channel_label,
+            env: Rc::new(env),
+        }
+    }
+
+    fn environment(
+        &self,
+        channel: &str,
+        channel_label: Option<String>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> RowEnv {
         let room = &self.sources[channel].room;
         let config = self.session.read(cx).config();
         let main = self.main;
@@ -124,15 +171,7 @@ impl Search {
         let login = channel.to_owned();
         let query = self.query.clone();
         env.search = Some(SearchPresentation {
-            channel_label: (self.scope.len() > 1).then(|| {
-                config
-                    .twitch
-                    .channels
-                    .iter()
-                    .find(|c| c.login == channel)
-                    .map(channel_label)
-                    .unwrap_or_else(|| login.clone())
-            }),
+            channel_label,
             highlights: Box::new(move |text| query.highlights(text)),
             jump: Rc::new(move |id, window, cx| {
                 if main
@@ -152,11 +191,40 @@ impl Search {
 
     pub(super) fn row(&mut self, index: usize, window: &Window, cx: &Context<Self>) -> AnyElement {
         let (channel, item) = &self.rows[index];
-        if !self.environments.contains_key(channel.as_str()) {
-            let env = self.environment(channel, window, cx);
-            self.environments.insert(channel.to_string(), env);
+        let env_valid = self
+            .environments
+            .get(channel.as_str())
+            .is_some_and(|cached| {
+                let room = self.sources[channel.as_str()].room.read(cx);
+                let label_matches = if self.scope.len() > 1 {
+                    let expected = self
+                        .session
+                        .read(cx)
+                        .config()
+                        .twitch
+                        .channels
+                        .iter()
+                        .find(|c| c.login == channel.as_str())
+                        .map(channel_label);
+                    match (&cached.channel_label, expected) {
+                        (Some(current), Some(expected)) => *current == expected,
+                        (Some(current), None) => current == channel.as_str(),
+                        _ => false,
+                    }
+                } else {
+                    cached.channel_label.is_none()
+                };
+                cached.badges == Arc::as_ptr(&room.badges) as usize
+                    && cached.catalog == Arc::as_ptr(&room.catalog) as usize
+                    && cached.room_id.as_deref() == room.room_id.as_deref()
+                    && cached.self_state == room.self_state
+                    && label_matches
+            });
+        if !env_valid {
+            let cached = self.cached_environment(channel, window, cx);
+            self.environments.insert(channel.to_string(), cached);
         }
-        let env = &self.environments[channel.as_str()];
+        let env = &self.environments[channel.as_str()].env;
         let zero_width = self
             .session
             .read(cx)
@@ -164,14 +232,41 @@ impl Search {
             .chat
             .emotes
             .zero_width_emotes_enabled;
-        let body = match &item.entry {
-            TimelineEntry::Chat(message) => {
-                Some(build_chat_body(message, &env.catalog, zero_width))
+        let ptr = item_ptr(item);
+        let version = env.catalog.version();
+        let row_id = &self.row_ids[index];
+        let body = match self.bodies.get(row_id) {
+            Some(cached)
+                if item_ptr(&cached.item) == ptr
+                    && cached.catalog_version == version
+                    && cached.zero_width == zero_width =>
+            {
+                cached.body.clone()
             }
-            TimelineEntry::System(message) => {
-                build_system_details(message, &env.catalog, zero_width)
+            _ => {
+                let built = match &item.entry {
+                    TimelineEntry::Chat(message) => {
+                        Some(Rc::new(build_chat_body(message, &env.catalog, zero_width)))
+                    }
+                    TimelineEntry::System(message) => {
+                        build_system_details(message, &env.catalog, zero_width).map(Rc::new)
+                    }
+                    _ => unreachable!(),
+                };
+                if self.bodies.len() >= MAX_SEARCH_BODIES {
+                    self.bodies.clear();
+                }
+                self.bodies.insert(
+                    row_id.clone(),
+                    CachedBody {
+                        item: item.clone(),
+                        catalog_version: version,
+                        zero_width,
+                        body: built.clone(),
+                    },
+                );
+                built
             }
-            _ => unreachable!(),
         };
         let state = RowState {
             is_alternate: index % 2 == 1,
@@ -185,7 +280,7 @@ impl Search {
             .test_support()
             .w_full()
             .when(index == 0, |el| el.pt(px(16.)))
-            .child(env.render_item(item, body.as_ref(), &state))
+            .child(env.render_item(item, body.as_deref(), &state))
             .into_any_element()
     }
 }

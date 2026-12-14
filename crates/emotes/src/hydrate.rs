@@ -1,15 +1,78 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
 
-use peepochat_model::{CatalogEmote, ChatMessage, Emote, EmoteProvider, SystemMessage};
-use regex::Regex;
+use peepochat_model::{ChatMessage, Emote, EmoteProvider, SystemMessage};
 
 use crate::catalog::EmoteCatalog;
 use crate::cheermotes::{CheermoteCatalog, hydrate_cheermotes};
 
-static NON_WHITESPACE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\S+").expect("valid non-whitespace regex"));
+pub(crate) struct NonWhitespaceSpans<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NonWhitespaceSpans<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+}
+
+#[inline]
+fn is_ascii_ws(byte: u8) -> bool {
+    matches!(byte, 0x09..=0x0d | 0x20)
+}
+
+impl<'a> Iterator for NonWhitespaceSpans<'a> {
+    type Item = (usize, usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = self.bytes.len();
+        while self.pos < len {
+            let b = self.bytes[self.pos];
+            if b < 0x80 {
+                if !is_ascii_ws(b) {
+                    break;
+                }
+                self.pos += 1;
+            } else {
+                let ch = self.text[self.pos..].chars().next()?;
+                if !ch.is_whitespace() {
+                    break;
+                }
+                self.pos += ch.len_utf8();
+            }
+        }
+
+        if self.pos >= len {
+            return None;
+        }
+
+        let start = self.pos;
+        while self.pos < len {
+            let b = self.bytes[self.pos];
+            if b < 0x80 {
+                if is_ascii_ws(b) {
+                    break;
+                }
+                self.pos += 1;
+            } else {
+                let ch = self.text[self.pos..].chars().next()?;
+                if ch.is_whitespace() {
+                    break;
+                }
+                self.pos += ch.len_utf8();
+            }
+        }
+
+        let end = self.pos;
+        Some((start, end, &self.text[start..end]))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HydrateOptions<'a> {
@@ -43,30 +106,17 @@ pub fn hydrate_message_emotes(
     let mut emotes = hydrate_cheermotes(text, twitch_emotes, options.bits, cheermote_catalog);
     upgrade_twitch_emote_images(&mut emotes, catalog);
 
-    if catalog.third_party_len() > 0 {
-        emotes = merge_emotes_from_lookup(
+    if !catalog.is_empty() {
+        emotes = merge_catalog_emotes(
             text,
             emotes,
-            |code| catalog.get_third_party(code),
+            catalog,
             options.reserved_ranges,
             options.zero_width_enabled,
         );
     }
 
-    if catalog.twitch_len() > 0 {
-        emotes = merge_emotes_from_lookup(
-            text,
-            emotes,
-            |code| {
-                catalog
-                    .get_twitch_by_code(code)
-                    .filter(|entry| entry.provider == EmoteProvider::Twitch)
-            },
-            options.reserved_ranges,
-            options.zero_width_enabled,
-        );
-    }
-
+    emotes.shrink_to_fit();
     emotes
 }
 
@@ -75,15 +125,21 @@ pub fn hydrate_chat_message(
     catalog: &EmoteCatalog,
     options: &HydrateOptions<'_>,
 ) -> bool {
-    let mut reserved: Vec<Range<usize>> =
-        Vec::with_capacity(message.gifs.len() + options.reserved_ranges.len());
-    reserved.extend(message.gifs.iter().map(|gif| gif.range.clone()));
-    reserved.extend(options.reserved_ranges.iter().cloned());
+    let owned_reserved: Vec<Range<usize>>;
+    let reserved_ranges: &[Range<usize>] = if message.gifs.is_empty() {
+        options.reserved_ranges
+    } else {
+        let mut combined = Vec::with_capacity(message.gifs.len() + options.reserved_ranges.len());
+        combined.extend(message.gifs.iter().map(|gif| gif.range.clone()));
+        combined.extend(options.reserved_ranges.iter().cloned());
+        owned_reserved = combined;
+        &owned_reserved
+    };
 
     let effective = HydrateOptions {
         zero_width_enabled: options.zero_width_enabled,
         bits: message.bits.or(options.bits),
-        reserved_ranges: &reserved,
+        reserved_ranges,
         cheermotes: options.cheermotes,
     };
 
@@ -125,7 +181,7 @@ pub fn hydrate_system_message_details(
 }
 
 fn upgrade_twitch_emote_images(emotes: &mut [Emote], catalog: &EmoteCatalog) {
-    if catalog.twitch_len() == 0 {
+    if emotes.is_empty() || catalog.twitch_len() == 0 {
         return;
     }
 
@@ -147,17 +203,16 @@ fn upgrade_twitch_emote_images(emotes: &mut [Emote], catalog: &EmoteCatalog) {
     }
 }
 
-fn merge_emotes_from_lookup<'a, F>(
+fn merge_catalog_emotes(
     text: &str,
     existing: Vec<Emote>,
-    lookup: F,
+    catalog: &EmoteCatalog,
     reserved_ranges: &[Range<usize>],
     zero_width_enabled: bool,
-) -> Vec<Emote>
-where
-    F: Fn(&str) -> Option<&'a Arc<CatalogEmote>>,
-{
-    let mut existing_by_range: HashMap<(usize, usize), usize> = HashMap::new();
+) -> Vec<Emote> {
+    let has_existing = !existing.is_empty();
+    let mut existing_by_range: HashMap<(usize, usize), usize> =
+        HashMap::with_capacity(existing.len());
     let mut all_ranges: Vec<Range<usize>> =
         Vec::with_capacity(existing.len() + reserved_ranges.len());
 
@@ -177,11 +232,7 @@ where
     let mut last_emote_index: Option<usize> = None;
     let mut changed = false;
 
-    for token_match in NON_WHITESPACE_RE.find_iter(text) {
-        let code = token_match.as_str();
-        let start = token_match.start();
-        let end = token_match.end();
-
+    for (start, end, code) in NonWhitespaceSpans::new(text) {
         if let Some(&existing_idx) = existing_by_range.get(&(start, end)) {
             last_emote_index = Some(existing_idx);
             continue;
@@ -195,7 +246,11 @@ where
             continue;
         }
 
-        let Some(entry) = lookup(code) else {
+        let Some(entry) = catalog.get_third_party(code) else {
+            if let Some(twitch) = catalog.get_twitch_by_code(code) {
+                result.push(twitch.to_emote(start..end));
+                changed = true;
+            }
             last_emote_index = None;
             continue;
         };
@@ -206,19 +261,17 @@ where
             && let Some(target_idx) = last_emote_index
         {
             result[target_idx].overlays.push(entry.to_emote(start..end));
-            existing_by_range.insert((start, end), target_idx);
             changed = true;
             continue;
         }
 
         let new_index = result.len();
         result.push(entry.to_emote(start..end));
-        existing_by_range.insert((start, end), new_index);
         last_emote_index = Some(new_index);
         changed = true;
     }
 
-    if changed {
+    if has_existing && changed {
         result.sort_by_key(|emote| emote.range.start);
     }
 
@@ -249,10 +302,12 @@ fn normalize_ranges(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use peepochat_model::CatalogEmote;
     use peepochat_model::{
         ChatGif, EmoteImage, MessageFlags, SystemEventKind, SystemLevel, SystemMessage,
     };
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     use crate::catalog::{ThirdPartyEmoteSets, ThirdPartyProviderEmotes};
     use crate::providers::ThirdPartyEmoteFetchOptions;
@@ -346,13 +401,9 @@ mod tests {
         let mut upgraded =
             (*make_catalog_emote("25", "Kappa", EmoteProvider::Twitch, false)).clone();
         upgraded.image = EmoteImage {
-            url_1x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0".to_string(),
-            url_2x: Some(
-                "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".to_string(),
-            ),
-            url_4x: Some(
-                "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0".to_string(),
-            ),
+            url_1x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0".into(),
+            url_2x: Some("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".into()),
+            url_4x: Some("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0".into()),
             size_1x: None,
         };
 
@@ -386,8 +437,8 @@ mod tests {
 
         let mut msg = ChatMessage {
             id: "m1".to_string(),
-            channel: "forsen".to_string(),
-            room_id: Some("1".to_string()),
+            channel: "forsen".into(),
+            room_id: Some("1".into()),
             source_room_id: None,
             user_id: None,
             user_name: "u".to_string(),
@@ -483,6 +534,31 @@ mod tests {
     }
 
     #[test]
+    fn only_tagged_twitch_emotes_can_receive_overlays_during_lookup() {
+        let twitch = make_catalog_emote("25", "Kappa", EmoteProvider::Twitch, false);
+        let overlay = make_catalog_emote("zw", "Rain", EmoteProvider::SevenTv, true);
+        let catalog = EmoteCatalog::from_sets_and_twitch(
+            &ThirdPartyEmoteSets {
+                seventv: ThirdPartyProviderEmotes {
+                    channel: vec![overlay],
+                    global: vec![],
+                },
+                ..Default::default()
+            },
+            std::slice::from_ref(&twitch),
+            &ThirdPartyEmoteFetchOptions::default(),
+        );
+        let text = "😀 Kappa Rain Kappa Rain";
+        let tagged = twitch.to_emote(5..10);
+        let result = hydrate_message_emotes(text, &[tagged], &catalog, &HydrateOptions::default());
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].overlays[0].range, 11..15);
+        assert_eq!(result[1].range, 16..21);
+        assert!(result[1].overlays.is_empty());
+        assert_eq!(result[2].range, 22..26);
+    }
+
+    #[test]
     fn combines_cheermotes_third_party_and_twitch_catalog_hydration() {
         let twitch_emote = make_catalog_emote("25", "Kappa", EmoteProvider::Twitch, false);
         let seven_emote = make_catalog_emote("s1", "PogU", EmoteProvider::SevenTv, false);
@@ -510,5 +586,32 @@ mod tests {
         assert!(result[0].cheermote.is_some());
         assert_eq!(result[1].provider, EmoteProvider::SevenTv);
         assert_eq!(result[2].provider, EmoteProvider::Twitch);
+    }
+
+    #[test]
+    fn non_whitespace_spans_match_regex_on_ascii_and_unicode() {
+        let re = regex::Regex::new(r"\S+").unwrap();
+        let mut all_ascii = String::new();
+        for b in 0u8..128 {
+            all_ascii.push(b as char);
+            all_ascii.push('x');
+        }
+        let samples = [
+            "",
+            "   \t\r\n\x0b\x0c  ",
+            "hello world",
+            "  PeepoHappy\tKappa\r\nPogU  ",
+            "😀\u{00A0}alpha\u{2003}beta\u{3000}gamma\u{0085}delta\u{200B}epsilon",
+            &all_ascii,
+        ];
+
+        for sample in samples {
+            let expected: Vec<(usize, usize, &str)> = re
+                .find_iter(sample)
+                .map(|m| (m.start(), m.end(), m.as_str()))
+                .collect();
+            let actual: Vec<(usize, usize, &str)> = NonWhitespaceSpans::new(sample).collect();
+            assert_eq!(actual, expected, "mismatch for {sample:?}");
+        }
     }
 }

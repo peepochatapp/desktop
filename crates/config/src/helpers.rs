@@ -206,6 +206,9 @@ static MESSAGE_URL_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://\S+").expect("static message URL regex must compile"));
 
 pub fn find_message_urls(text: &str) -> Vec<MessageUrlMatch> {
+    if !text.contains("://") {
+        return Vec::new();
+    }
     MESSAGE_URL_PATTERN
         .find_iter(text)
         .map(|mat| MessageUrlMatch {

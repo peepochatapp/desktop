@@ -3,6 +3,7 @@ pub mod composer;
 pub mod emote_picker;
 pub mod emote_tooltip;
 pub mod highlights;
+pub mod hover_overlay;
 pub mod inline_flow;
 pub mod notice_banner;
 pub mod pane;

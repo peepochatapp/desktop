@@ -12,8 +12,12 @@ use tokio::sync::Semaphore;
 use super::decode::{DecodedImage, decode};
 use crate::runtime;
 
-const MEMORY_BUDGET_BYTES: usize = 384 * 1024 * 1024;
+const MEMORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+const MEMORY_EVICT_TARGET_BYTES: usize = 64 * 1024 * 1024;
 const EVICTION_IDLE: Duration = Duration::from_secs(10);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const ANIMATED_IDLE_EVICT: Duration = Duration::from_secs(120);
+const FAILED_IDLE_EVICT: Duration = Duration::from_secs(180);
 const MAX_DOWNLOAD_BYTES: usize = 24 * 1024 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(45);
 const MAX_ATTEMPTS: u32 = 4;
@@ -91,6 +95,7 @@ pub struct ImageStore {
     disk_dir: PathBuf,
     epoch: Instant,
     refresh_task: Option<Task<()>>,
+    sweep_task: Option<Task<()>>,
     frame_requests: HashMap<WindowId, FrameRequest>,
     semaphore: Arc<Semaphore>,
     retired: Vec<Arc<RenderImage>>,
@@ -115,6 +120,7 @@ impl ImageStore {
             disk_dir,
             epoch: Instant::now(),
             refresh_task: None,
+            sweep_task: None,
             frame_requests: HashMap::new(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             retired: Vec::new(),
@@ -123,6 +129,13 @@ impl ImageStore {
 
     pub fn peek_size(url: &SharedString) -> Option<(u32, u32)> {
         IMAGE_SIZES.read().get(url).copied()
+    }
+
+    fn record_size(url: &SharedString, size: (u32, u32)) {
+        let prev = IMAGE_SIZES.write().insert(url.clone(), size);
+        if prev != Some(size) {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn generation() -> u64 {
@@ -198,9 +211,7 @@ impl ImageStore {
         let state = match result {
             Ok(decoded) => {
                 let bytes = decoded.byte_size();
-                let (width, height) = (decoded.width, decoded.height);
-                IMAGE_SIZES.write().insert(url.clone(), (width, height));
-                GENERATION.fetch_add(1, Ordering::Relaxed);
+                Self::record_size(&url, (decoded.width, decoded.height));
                 let image = Arc::new(RenderImage::new(decoded.frames));
                 let timeline = FrameTimeline::from_image(&image);
                 store.total_bytes += bytes;
@@ -215,9 +226,32 @@ impl ImageStore {
             }
         };
         let last_used = store.entries.get(&url).map_or(now, |entry| entry.last_used);
-        store.entries.insert(url, Entry { state, last_used });
+        if let Some(Entry {
+            state: EntryState::Ready(previous, old_bytes),
+            ..
+        }) = store.entries.insert(url, Entry { state, last_used })
+        {
+            store.total_bytes = store.total_bytes.saturating_sub(old_bytes);
+            store.retired.push(previous.image);
+        }
         store.evict_if_needed(now);
+        Self::ensure_sweep_scheduled(cx);
         Self::schedule_refresh(cx);
+    }
+
+    fn needs_sweep(&self) -> bool {
+        self.entries.values().any(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Ready(
+                    LoadedImage {
+                        timeline: Some(_),
+                        ..
+                    },
+                    _,
+                ) | EntryState::Failed { .. }
+            )
+        })
     }
 
     fn evict_if_needed(&mut self, now: Instant) {
@@ -235,7 +269,7 @@ impl ImageStore {
             .collect();
         candidates.sort_by_key(|(_, last_used)| *last_used);
         for (url, _) in candidates {
-            if self.total_bytes <= MEMORY_BUDGET_BYTES * 3 / 4 {
+            if self.total_bytes <= MEMORY_EVICT_TARGET_BYTES {
                 break;
             }
             if let Some(Entry {
@@ -247,6 +281,56 @@ impl ImageStore {
                 self.retired.push(image.image);
             }
         }
+    }
+
+    fn sweep_idle(&mut self, now: Instant) -> Vec<Arc<RenderImage>> {
+        let mut retired = Vec::new();
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, entry| match &entry.state {
+            EntryState::Ready(
+                LoadedImage {
+                    image,
+                    timeline: Some(timeline),
+                },
+                bytes,
+            ) => {
+                let threshold = ANIMATED_IDLE_EVICT
+                    .max(Duration::from_millis(timeline.total_ms.saturating_mul(2)));
+                if now.duration_since(entry.last_used) > threshold {
+                    removed_bytes = removed_bytes.saturating_add(*bytes);
+                    retired.push(image.clone());
+                    false
+                } else {
+                    true
+                }
+            }
+            EntryState::Failed { at, .. } => now.duration_since(*at) <= FAILED_IDLE_EVICT,
+            _ => true,
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        retired
+    }
+
+    fn ensure_sweep_scheduled(cx: &mut App) {
+        let store = cx.global::<ImageStore>();
+        if store.sweep_task.is_some() || !store.needs_sweep() {
+            return;
+        }
+        let task = cx.spawn(async move |cx| {
+            cx.background_executor().timer(IDLE_SWEEP_INTERVAL).await;
+            cx.update(|cx| {
+                let retired = {
+                    let store = cx.global_mut::<ImageStore>();
+                    store.sweep_task = None;
+                    store.sweep_idle(Instant::now())
+                };
+                for image in retired {
+                    cx.drop_image(image, None);
+                }
+                Self::ensure_sweep_scheduled(cx);
+            });
+        });
+        cx.global_mut::<ImageStore>().sweep_task = Some(task);
     }
 
     fn schedule_refresh(cx: &mut App) {
@@ -261,15 +345,8 @@ impl ImageStore {
                     store.refresh_task = None;
                     std::mem::take(&mut store.retired)
                 };
-                if !retired.is_empty() {
-                    for window in cx.windows() {
-                        let images = retired.clone();
-                        let _ = window.update(cx, |_, window, _| {
-                            for image in images {
-                                let _ = window.drop_image(image);
-                            }
-                        });
-                    }
+                for image in retired {
+                    cx.drop_image(image, None);
                 }
                 cx.refresh_windows();
             });
@@ -307,6 +384,45 @@ impl ImageStore {
     }
 }
 
+#[cfg(test)]
+impl ImageStore {
+    pub(crate) fn install_failed_for_tests(urls: &[&str], last_used: Instant, cx: &mut App) {
+        let entries = urls
+            .iter()
+            .map(|url| {
+                (
+                    SharedString::from(url.to_string()),
+                    Entry {
+                        state: EntryState::Failed {
+                            at: last_used,
+                            attempts: MAX_ATTEMPTS,
+                        },
+                        last_used,
+                    },
+                )
+            })
+            .collect();
+        cx.set_global(ImageStore {
+            entries,
+            total_bytes: 0,
+            disk_dir: PathBuf::new(),
+            epoch: last_used,
+            refresh_task: None,
+            sweep_task: None,
+            frame_requests: HashMap::new(),
+            semaphore: Arc::new(Semaphore::new(1)),
+            retired: Vec::new(),
+        });
+    }
+
+    pub(crate) fn last_used_for_tests(url: &str, cx: &App) -> Option<Instant> {
+        cx.global::<ImageStore>()
+            .entries
+            .get(url)
+            .map(|entry| entry.last_used)
+    }
+}
+
 fn cache_key(url: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut hasher);
@@ -320,11 +436,15 @@ async fn load_image(url: &str, disk_dir: &Path) -> anyhow::Result<DecodedImage> 
         Some(bytes) if !bytes.is_empty() => (bytes, true),
         _ => (download(url).await?, false),
     };
-    let decode_bytes = bytes.clone();
-    let decoded = tokio::task::spawn_blocking(move || decode(&decode_bytes)).await?;
+    let (decoded, write_back) = tokio::task::spawn_blocking(move || {
+        let decoded = decode(&bytes);
+        let write_back = (decoded.is_ok() && !from_disk).then_some(bytes);
+        (decoded, write_back)
+    })
+    .await?;
     match decoded {
         Ok(decoded) => {
-            if !from_disk {
+            if let Some(bytes) = write_back {
                 let _ = write_atomic(disk_dir, &path, &bytes).await;
             }
             Ok(decoded)
@@ -440,5 +560,114 @@ mod tests {
     fn cache_keys_are_stable_and_distinct() {
         assert_eq!(cache_key("https://a/1"), cache_key("https://a/1"));
         assert_ne!(cache_key("https://a/1"), cache_key("https://a/2"));
+    }
+
+    fn test_store(now: Instant) -> ImageStore {
+        ImageStore {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            disk_dir: PathBuf::new(),
+            epoch: now,
+            refresh_task: None,
+            sweep_task: None,
+            frame_requests: HashMap::new(),
+            semaphore: Arc::new(Semaphore::new(1)),
+            retired: Vec::new(),
+        }
+    }
+
+    fn dummy_loaded(animated: bool, total_ms: u64) -> LoadedImage {
+        let frame = image::Frame::new(image::RgbaImage::new(2, 2));
+        let image = Arc::new(RenderImage::new(vec![frame]));
+        let timeline = animated.then(|| FrameTimeline {
+            frame_ends_ms: Arc::from([total_ms / 2, total_ms]),
+            total_ms,
+        });
+        LoadedImage { image, timeline }
+    }
+
+    #[test]
+    fn evict_if_needed_drops_oldest_idle_entries_and_keeps_active_ones() {
+        let now = Instant::now();
+        let mut store = test_store(now);
+        let chunk = 40 * 1024 * 1024;
+        for (url, age_secs) in [("old", 60), ("mid", 30), ("fresh", 2)] {
+            store.entries.insert(
+                SharedString::from(url),
+                Entry {
+                    state: EntryState::Ready(dummy_loaded(false, 0), chunk),
+                    last_used: now - Duration::from_secs(age_secs),
+                },
+            );
+            store.total_bytes += chunk;
+        }
+        store.evict_if_needed(now);
+        assert!(!store.entries.contains_key("old"));
+        assert!(!store.entries.contains_key("mid"));
+        assert!(store.entries.contains_key("fresh"));
+        assert_eq!(store.total_bytes, chunk);
+        assert_eq!(store.retired.len(), 2);
+    }
+
+    #[test]
+    fn sweep_idle_evicts_stale_animated_and_failed_entries_but_preserves_static_and_active() {
+        let now = Instant::now();
+        let mut store = test_store(now);
+        store.entries.insert(
+            SharedString::from("idle-anim"),
+            Entry {
+                state: EntryState::Ready(dummy_loaded(true, 1000), 1024),
+                last_used: now - ANIMATED_IDLE_EVICT - Duration::from_secs(5),
+            },
+        );
+        store.entries.insert(
+            SharedString::from("active-anim"),
+            Entry {
+                state: EntryState::Ready(dummy_loaded(true, 1000), 1024),
+                last_used: now - Duration::from_secs(5),
+            },
+        );
+        store.entries.insert(
+            SharedString::from("idle-static"),
+            Entry {
+                state: EntryState::Ready(dummy_loaded(false, 0), 512),
+                last_used: now - Duration::from_secs(600),
+            },
+        );
+        store.entries.insert(
+            SharedString::from("stale-fail"),
+            Entry {
+                state: EntryState::Failed {
+                    at: now - FAILED_IDLE_EVICT - Duration::from_secs(1),
+                    attempts: 1,
+                },
+                last_used: now - FAILED_IDLE_EVICT - Duration::from_secs(1),
+            },
+        );
+        store.total_bytes = 2560;
+
+        let retired = store.sweep_idle(now);
+        assert_eq!(retired.len(), 1);
+        assert!(!store.entries.contains_key("idle-anim"));
+        assert!(!store.entries.contains_key("stale-fail"));
+        assert!(store.entries.contains_key("active-anim"));
+        assert!(store.entries.contains_key("idle-static"));
+        assert_eq!(store.total_bytes, 1536);
+    }
+
+    #[test]
+    fn record_size_bumps_generation_only_when_size_is_new_or_changed() {
+        let url = SharedString::from("https://test.invalid/generation-check");
+        let before = ImageStore::generation();
+        ImageStore::record_size(&url, (128, 64));
+        let first = ImageStore::generation();
+        assert!(first > before);
+        assert_eq!(ImageStore::peek_size(&url), Some((128, 64)));
+
+        ImageStore::record_size(&url, (128, 64));
+        assert_eq!(ImageStore::generation(), first);
+
+        ImageStore::record_size(&url, (64, 64));
+        assert!(ImageStore::generation() > first);
     }
 }

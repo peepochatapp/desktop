@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use peepochat_model::TwitchUser;
@@ -8,6 +9,7 @@ use crate::helix::{HelixClient, HelixError};
 
 pub const AVATAR_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 pub const AVATAR_NEGATIVE_TTL_MS: i64 = 60_000;
+pub const AVATAR_CACHE_CAP: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvatarCacheLookup {
@@ -15,10 +17,18 @@ pub enum AvatarCacheLookup {
     Miss,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct UserAvatarCache {
-    cached: HashMap<String, Option<String>>,
+    cap: usize,
+    cached: HashMap<Arc<str>, Option<String>>,
+    order: VecDeque<Arc<str>>,
     failed_at_ms: HashMap<String, i64>,
+}
+
+impl Default for UserAvatarCache {
+    fn default() -> Self {
+        Self::with_cap(AVATAR_CACHE_CAP)
+    }
 }
 
 impl UserAvatarCache {
@@ -26,8 +36,18 @@ impl UserAvatarCache {
         Self::default()
     }
 
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            cap,
+            cached: HashMap::new(),
+            order: VecDeque::new(),
+            failed_at_ms: HashMap::new(),
+        }
+    }
+
     pub fn clear(&mut self) {
         self.cached.clear();
+        self.order.clear();
         self.failed_at_ms.clear();
     }
 
@@ -36,7 +56,7 @@ impl UserAvatarCache {
         if key.is_empty() {
             return AvatarCacheLookup::Hit(None);
         }
-        if let Some(url) = self.cached.get(&key) {
+        if let Some(url) = self.cached.get(key.as_str()) {
             return AvatarCacheLookup::Hit(url.clone());
         }
         if let Some(&failed_at) = self.failed_at_ms.get(&key) {
@@ -49,7 +69,10 @@ impl UserAvatarCache {
     }
 
     pub fn record_users(&mut self, requested_logins: &[String], users: &[TwitchUser]) {
-        let mut found = HashMap::new();
+        if self.cap == 0 {
+            return;
+        }
+        let mut found = HashMap::with_capacity(users.len());
         for user in users {
             let trimmed = user.profile_image_url.trim();
             if !trimmed.is_empty() {
@@ -63,15 +86,39 @@ impl UserAvatarCache {
             }
             self.failed_at_ms.remove(&key);
             let url = found.get(&key).cloned();
-            self.cached.insert(key, url);
+            if let Some(slot) = self.cached.get_mut(key.as_str()) {
+                *slot = url;
+                continue;
+            }
+            let shared_key: Arc<str> = Arc::from(key);
+            self.cached.insert(Arc::clone(&shared_key), url);
+            self.order.push_back(shared_key);
+            while self.cached.len() > self.cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.cached.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
     pub fn record_failure(&mut self, requested_logins: &[String], now_ms: i64) {
+        if self.failed_at_ms.len() >= self.cap.max(1) {
+            self.failed_at_ms
+                .retain(|_, failed_at| now_ms - *failed_at < AVATAR_NEGATIVE_TTL_MS);
+        }
         for login in requested_logins {
             let key = normalize_channel_login(login);
             if !key.is_empty() {
                 self.failed_at_ms.insert(key, now_ms);
+            }
+        }
+        if self.cap > 0 && self.failed_at_ms.len() > self.cap {
+            let overflow = self.failed_at_ms.len() - self.cap;
+            let keys: Vec<String> = self.failed_at_ms.keys().take(overflow).cloned().collect();
+            for key in keys {
+                self.failed_at_ms.remove(&key);
             }
         }
     }
@@ -152,5 +199,44 @@ mod tests {
 
         cache.clear();
         assert_eq!(cache.get_cached("alice", start), AvatarCacheLookup::Miss);
+    }
+
+    #[test]
+    fn evicts_oldest_entries_past_cap_and_prunes_expired_failures() {
+        let mut cache = UserAvatarCache::with_cap(3);
+        let start = 1_700_000_000_000i64;
+
+        for i in 0..5 {
+            let login = format!("user{i}");
+            cache.record_users(
+                std::slice::from_ref(&login),
+                &[TwitchUser {
+                    id: i.to_string(),
+                    login: login.clone(),
+                    display_name: login.clone(),
+                    profile_image_url: format!("https://cdn.example/u{i}.png"),
+                    description: String::new(),
+                    created_at: None,
+                    broadcaster_type: String::new(),
+                }],
+            );
+        }
+
+        assert_eq!(cache.cached.len(), 3);
+        assert_eq!(cache.get_cached("user0", start), AvatarCacheLookup::Miss);
+        assert_eq!(cache.get_cached("user1", start), AvatarCacheLookup::Miss);
+        assert_eq!(
+            cache.get_cached("user4", start),
+            AvatarCacheLookup::Hit(Some("https://cdn.example/u4.png".to_string()))
+        );
+
+        cache.record_failure(
+            &["f1".to_string(), "f2".to_string(), "f3".to_string()],
+            start,
+        );
+        assert_eq!(cache.failed_at_ms.len(), 3);
+        cache.record_failure(&["f4".to_string()], start + AVATAR_NEGATIVE_TTL_MS + 10);
+        assert_eq!(cache.failed_at_ms.len(), 1);
+        assert!(cache.failed_at_ms.contains_key("f4"));
     }
 }

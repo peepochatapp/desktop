@@ -295,9 +295,9 @@ impl Query {
             } else {
                 system.is_some_and(|m| {
                     m.badges.iter().any(|badge| match role {
-                        "mod" => badge.set == "moderator",
-                        "subscriber" => matches!(badge.set.as_str(), "subscriber" | "founder"),
-                        _ => !role.is_empty() && badge.set == role,
+                        "mod" => &*badge.set == "moderator",
+                        "subscriber" => matches!(&*badge.set, "subscriber" | "founder"),
+                        _ => !role.is_empty() && &*badge.set == role,
                     })
                 })
             }
