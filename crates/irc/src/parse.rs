@@ -2361,7 +2361,10 @@ mod tests {
             }
         }
 
-        assert!(Arc::ptr_eq(&parsed_msgs[0].channel, &parsed_msgs[1].channel));
+        assert!(Arc::ptr_eq(
+            &parsed_msgs[0].channel,
+            &parsed_msgs[1].channel
+        ));
         assert!(Arc::ptr_eq(
             parsed_msgs[0].room_id.as_ref().unwrap(),
             parsed_msgs[1].room_id.as_ref().unwrap()
@@ -2405,7 +2408,8 @@ mod tests {
             parse_clearmsg(&parse_line(clearmsg).unwrap())
         );
 
-        let clearchat = "@ban-duration=60;room-id=1;target-user-id=9 :tmi.twitch.tv CLEARCHAT #forsen :spammer";
+        let clearchat =
+            "@ban-duration=60;room-id=1;target-user-id=9 :tmi.twitch.tv CLEARCHAT #forsen :spammer";
         assert_eq!(
             parse_clearchat_borrowed(&parse_line_borrowed(clearchat).unwrap()),
             parse_clearchat(&parse_line(clearchat).unwrap())

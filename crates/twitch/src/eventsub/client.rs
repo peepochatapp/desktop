@@ -1018,16 +1018,18 @@ impl<T: EventSubTransportFactory> EventSubClientActor<T> {
             .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
             .map(|dt| dt.with_timezone(&Utc));
 
-        self.emit(EventSubEvent::Notification(Box::new(EventSubNotification {
-            message_id,
-            message_timestamp,
-            subscription_type,
-            subscription_version,
-            subscription_id,
-            condition,
-            event: event.clone(),
-            channel_login,
-        })));
+        self.emit(EventSubEvent::Notification(Box::new(
+            EventSubNotification {
+                message_id,
+                message_timestamp,
+                subscription_type,
+                subscription_version,
+                subscription_id,
+                condition,
+                event: event.clone(),
+                channel_login,
+            },
+        )));
     }
 
     fn handle_revocation(&mut self, payload: Option<&Value>) {

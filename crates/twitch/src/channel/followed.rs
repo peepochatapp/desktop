@@ -150,11 +150,7 @@ pub fn build_followed_channel_rows(
     rows
 }
 
-fn matches_normalized_query(
-    row: &FollowedChannelRow,
-    needle: &str,
-    needle_is_ascii: bool,
-) -> bool {
+fn matches_normalized_query(row: &FollowedChannelRow, needle: &str, needle_is_ascii: bool) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -234,7 +230,11 @@ pub fn build_followed_channel_list_rows(
     };
 
     let mut list = Vec::with_capacity(
-        live.len() + offline.len() + usize::from(!live.is_empty()) + usize::from(!offline.is_empty()) + usize::from(add_row.is_some()),
+        live.len()
+            + offline.len()
+            + usize::from(!live.is_empty())
+            + usize::from(!offline.is_empty())
+            + usize::from(add_row.is_some()),
     );
 
     if live.is_empty()

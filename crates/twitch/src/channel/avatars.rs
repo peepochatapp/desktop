@@ -116,12 +116,7 @@ impl UserAvatarCache {
         }
         if self.cap > 0 && self.failed_at_ms.len() > self.cap {
             let overflow = self.failed_at_ms.len() - self.cap;
-            let keys: Vec<String> = self
-                .failed_at_ms
-                .keys()
-                .take(overflow)
-                .cloned()
-                .collect();
+            let keys: Vec<String> = self.failed_at_ms.keys().take(overflow).cloned().collect();
             for key in keys {
                 self.failed_at_ms.remove(&key);
             }

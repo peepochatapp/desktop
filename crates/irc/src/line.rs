@@ -176,11 +176,7 @@ impl<'a> BorrowedParams<'a> {
     }
 
     pub fn last(&self) -> Option<&'a str> {
-        self.extra
-            .last()
-            .copied()
-            .or(self.second)
-            .or(self.first)
+        self.extra.last().copied().or(self.second).or(self.first)
     }
 
     pub fn body_after_first(&self) -> Cow<'a, str> {

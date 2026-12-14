@@ -314,8 +314,7 @@ impl Timeline {
                 self.items
                     .retain(|entry| !(entry.is_historical && entry.id() == promoted_id));
                 self.ids.remove(promoted_id.as_str());
-                self.ids
-                    .insert(TimelineEntryKey(item.entry.clone()), false);
+                self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
                 self.items.push(item);
                 self.trim_excess();
                 self.revision = self.revision.saturating_add(1);
@@ -328,8 +327,7 @@ impl Timeline {
             None => {}
         }
 
-        self.ids
-            .insert(TimelineEntryKey(item.entry.clone()), false);
+        self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
         self.items.push(item);
         self.trim_excess();
         self.revision = self.revision.saturating_add(1);
@@ -357,8 +355,7 @@ impl Timeline {
                 Some(true) => {
                     let message_id = item.id().to_owned();
                     self.ids.remove(message_id.as_str());
-                    self.ids
-                        .insert(TimelineEntryKey(item.entry.clone()), false);
+                    self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
                     promoted_set.insert(message_id.clone());
                     promoted_ids.push(message_id);
                     to_add.push(item);
@@ -367,8 +364,7 @@ impl Timeline {
                     skipped_ids.push(item.id().to_owned());
                 }
                 None => {
-                    self.ids
-                        .insert(TimelineEntryKey(item.entry.clone()), false);
+                    self.ids.insert(TimelineEntryKey(item.entry.clone()), false);
                     to_add.push(item);
                 }
             }

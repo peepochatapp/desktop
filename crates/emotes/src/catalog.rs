@@ -279,7 +279,8 @@ impl EmoteCatalog {
             let Some(slot) = third_party_slot(provider) else {
                 continue;
             };
-            third_party_by_id[slot].reserve(provider_sets.channel.len() + provider_sets.global.len());
+            third_party_by_id[slot]
+                .reserve(provider_sets.channel.len() + provider_sets.global.len());
 
             for emote in provider_sets
                 .channel
@@ -402,7 +403,10 @@ impl EmoteCatalog {
     }
 
     pub fn get_third_party(&self, code: &str) -> Option<&Arc<CatalogEmote>> {
-        self.inner.third_party_by_code.get(code).map(|entry| &entry.0)
+        self.inner
+            .third_party_by_code
+            .get(code)
+            .map(|entry| &entry.0)
     }
 
     pub fn get_twitch_by_code(&self, code: &str) -> Option<&Arc<CatalogEmote>> {
@@ -617,7 +621,10 @@ mod tests {
                 .map(|e| &*e.image.url_1x),
             Some("https://example.test/id-1.webp")
         );
-        assert!(c1.get_third_party_by_id(EmoteProvider::Twitch, "id-1").is_none());
+        assert!(
+            c1.get_third_party_by_id(EmoteProvider::Twitch, "id-1")
+                .is_none()
+        );
 
         let merged = EmoteCatalog::merge(&[c1, c2.clone()]);
         assert_eq!(merged, c2);
