@@ -34,6 +34,7 @@ use peepochat_twitch::user_card::twitch_channel_url;
 const RECENT_LIMIT: usize = 30;
 
 pub struct UserCard {
+    owner: gpui_kit::WeakEntity<ChatPane>,
     frame: WindowFrame,
     focus: FocusHandle,
     pinned: bool,
@@ -111,6 +112,7 @@ impl UserCard {
         })
         .detach();
         let mut card = Self {
+            owner: owner.downgrade(),
             frame: WindowFrame::new(owner, title, window, cx),
             focus,
             pinned: false,
@@ -430,9 +432,17 @@ impl UserCard {
             .gap_1p5()
             .child(
                 control("card-search", "search")
-                    .cursor_not_allowed()
-                    .text_color(palette.muted_foreground)
-                    .app_tooltip(Tooltip::text("Message search is coming soon")),
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(palette.accent))
+                    .app_tooltip(Tooltip::text("Search messages from this user"))
+                    .on_click(cx.listener(|card, _, window, cx| {
+                        let _ = card.owner.update(cx, |_, cx| {
+                            cx.emit(super::pane::PaneEvent::SearchUser(
+                                card.target.login.clone(),
+                            ))
+                        });
+                        window.remove_window();
+                    })),
             )
             .child(
                 control("card-more", "ellipsis")

@@ -43,6 +43,9 @@ impl Workspace {
         let Some((owner, login)) = tag.split_once(':') else {
             return;
         };
+        let (login, message) = login
+            .split_once(':')
+            .map_or((login, None), |(login, id)| (login, Some(id)));
         let session = self.session.read(cx);
         if session.active_account_id().unwrap_or_default() != owner || session.room(login).is_none()
         {
@@ -50,7 +53,7 @@ impl Workspace {
         }
         cx.activate(true);
         window.activate_window();
-        self.open_notification(login, cx);
+        self.open_notification(login, message, window, cx);
     }
 
     pub(super) fn deliver_alert(&self, alert: &Alert, window: &Window, cx: &mut Context<Self>) {
@@ -128,9 +131,19 @@ impl Workspace {
         .detach();
     }
 
-    fn open_notification(&mut self, channel: &str, cx: &mut Context<Self>) {
+    fn open_notification(
+        &mut self,
+        channel: &str,
+        message: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_history(Action::Read(channel.to_owned()), cx);
-        self.show_channel(channel, cx);
+        if let Some(id) = message {
+            self.jump_to_message(channel, id, window, cx);
+        } else {
+            self.show_channel(channel, cx);
+        }
     }
 
     pub(super) fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
@@ -564,6 +577,7 @@ impl Workspace {
     ) -> AnyElement {
         let palette = *cx.palette();
         let channel = ping.channel.clone();
+        let message = (!live).then(|| ping.message_id.clone());
         let name = if ping.name.is_empty() {
             &ping.login
         } else {
@@ -711,12 +725,12 @@ impl Workspace {
                             }),
                     )
                     .child(text)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(selection) = &mut this.selection {
                             selection.toggle(id);
                             cx.notify();
                         } else {
-                            this.open_notification(&channel, cx);
+                            this.open_notification(&channel, message.as_deref(), window, cx);
                         }
                     })),
             )

@@ -1,9 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::{Bounds, Pixels, Point, ShapedLine, SharedString, px};
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, DispatchPhase, FocusHandle, HitboxBehavior, IntoElement,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ShapedLine, SharedString, Styled, Window, canvas, point, px,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionPoint {
@@ -348,6 +352,167 @@ impl ChatSelection {
             }
         }
         lines.join("\n").trim_start().to_owned()
+    }
+}
+
+const SELECTION_SCROLL_MAX: f32 = 24.;
+
+pub struct SelectionController {
+    pub state: ChatSelection,
+    pub focus_handle: FocusHandle,
+    selection_pointer: Option<Point<Pixels>>,
+    messages_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl SelectionController {
+    pub fn new(state: ChatSelection, cx: &mut App) -> Self {
+        Self {
+            state,
+            focus_handle: cx.focus_handle(),
+            selection_pointer: None,
+            messages_bounds: Rc::default(),
+        }
+    }
+
+    pub fn begin_frame<V: 'static>(
+        &mut self,
+        list: &ListState,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) {
+        self.step_selection_scroll(list, window, cx);
+        self.state.begin_frame();
+    }
+
+    fn begin_selection<V: 'static>(&mut self, event: &MouseDownEvent, cx: &mut Context<V>) {
+        let Some(point) = self.state.hit(event.position) else {
+            if self.state.clear() {
+                cx.notify();
+            }
+            return;
+        };
+        if event.modifiers.shift && self.state.has_selection() {
+            self.state.resume(point);
+        } else {
+            let granularity = match event.click_count {
+                0 | 1 => Granularity::Character,
+                2 => Granularity::Word,
+                _ => Granularity::Flow,
+            };
+            self.state.start(point, granularity);
+        }
+        self.selection_pointer = Some(event.position);
+        cx.notify();
+    }
+
+    fn drag_selection<V: 'static>(&mut self, position: Point<Pixels>, cx: &mut Context<V>) {
+        self.selection_pointer = Some(position);
+        let target = match self.messages_bounds.get() {
+            Some(bounds) => point(
+                position.x,
+                position.y.clamp(bounds.top(), bounds.bottom() - px(1.)),
+            ),
+            None => position,
+        };
+        if let Some(point) = self.state.hit(target)
+            && self.state.extend(point)
+        {
+            cx.notify();
+        }
+    }
+
+    fn end_selection<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
+        self.selection_pointer = None;
+        if self.state.finish() {
+            if self.state.has_selection() {
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn step_selection_scroll<V: 'static>(
+        &mut self,
+        list: &ListState,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) {
+        if !self.state.is_selecting() {
+            return;
+        }
+        let (Some(pointer), Some(bounds)) = (self.selection_pointer, self.messages_bounds.get())
+        else {
+            return;
+        };
+        let overshoot = if pointer.y < bounds.top() {
+            pointer.y - bounds.top()
+        } else if pointer.y > bounds.bottom() {
+            pointer.y - bounds.bottom()
+        } else {
+            return;
+        };
+        let step = overshoot.clamp(px(-SELECTION_SCROLL_MAX), px(SELECTION_SCROLL_MAX));
+        list.scroll_by(step);
+        self.drag_selection(pointer, cx);
+        window.request_animation_frame();
+    }
+
+    pub fn listener<V: 'static>(
+        &self,
+        get: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) -> AnyElement {
+        let bounds_cell = self.messages_bounds.clone();
+        let pane = cx.weak_entity();
+        canvas(
+            move |bounds, window, _| {
+                bounds_cell.set(Some(bounds));
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |_, hitbox, window, _| {
+                let down = pane.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && hitbox.is_hovered(window)
+                    {
+                        let _ = down.update(cx, |view, cx| {
+                            let pane = get(view);
+                            pane.begin_selection(event, cx);
+                            if pane.state.has_selection() {
+                                window.focus(&pane.focus_handle, cx);
+                            }
+                        });
+                    }
+                });
+                let moved = pane.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let _ = moved.update(cx, |view, cx| {
+                        let pane = get(view);
+                        if !pane.state.is_selecting() {
+                            return;
+                        }
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            pane.drag_selection(event.position, cx);
+                        } else {
+                            pane.end_selection(window, cx);
+                        }
+                    });
+                });
+                let up = pane.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = up.update(cx, |view, cx| get(view).end_selection(window, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
     }
 }
 

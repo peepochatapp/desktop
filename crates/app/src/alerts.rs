@@ -40,6 +40,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alert {
     pub kind: Kind,
+    pub message_id: Option<String>,
     pub channel: String,
     pub sender: String,
     pub title: String,
@@ -58,7 +59,11 @@ impl Alert {
             self.body.clone()
         };
         gpui_kit::SystemNotification {
-            tag: format!("{owner}:{}", self.channel).into(),
+            tag: match &self.message_id {
+                Some(id) => format!("{owner}:{}:{id}", self.channel),
+                None => format!("{owner}:{}", self.channel),
+            }
+            .into(),
             title: self.title.clone().into(),
             body: body.into(),
             actions: Vec::new(),
@@ -207,6 +212,7 @@ mod tests {
         let mut config = HighlightsConfig::default();
         let mut alert = Alert {
             kind: Kind::Ping,
+            message_id: Some("message".into()),
             channel: "one".into(),
             sender: "alice".into(),
             title: "title".into(),

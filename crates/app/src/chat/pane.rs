@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,12 +6,10 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity,
-    EventEmitter, FocusHandle, Focusable, FollowMode, FontWeight, HitboxBehavior,
-    InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, list,
-    point, prelude::FluentBuilder, px, size,
+    Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, FollowMode, FontWeight, InteractiveElement, IntoElement, ListAlignment,
+    ListState, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, WeakEntity, Window, div, list, prelude::FluentBuilder, px, size,
 };
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
@@ -27,7 +25,7 @@ use super::row::{
     BodyModel, ModerationContext, RowCallbacks, RowEnv, RowState, UserTarget, build_chat_body,
     build_system_details, lucide,
 };
-use super::selection::{ChatSelection, Granularity};
+use super::selection::{ChatSelection, SelectionController};
 use super::user_card::UserCard;
 use crate::images::{ImageStore, remote_image};
 use crate::session::{ModerationAction, NoticeLevel, Room, RoomStatus, Session, SessionEvent};
@@ -51,12 +49,12 @@ pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
 
 const CHATLOGS_URL: &str = "https://logs.rcw.lol";
 const LIST_OVERDRAW: f32 = 600.;
-const SELECTION_SCROLL_MAX: f32 = 24.;
 pub const SELECTION_KEY_CONTEXT: &str = "ChatPane";
 
 gpui_kit::actions!(chat_pane, [CopySelection, ClearSelection]);
 
 pub enum PaneEvent {
+    SearchUser(String),
     Mention(String),
     RemoveFromSplit(String),
     HeaderPressed(Point<Pixels>),
@@ -120,7 +118,7 @@ fn entry_ping(item: &TimelineItem, pings: &PingMatcher) -> Option<Option<std::op
     }
 }
 
-fn same_entry(left: &TimelineItem, right: &TimelineItem) -> bool {
+pub(crate) fn same_entry(left: &TimelineItem, right: &TimelineItem) -> bool {
     if left.is_historical != right.is_historical {
         return false;
     }
@@ -167,6 +165,7 @@ pub struct ChatPane {
     room: Entity<Room>,
     composer: Entity<Composer>,
     list: ListState,
+    jump: Option<(String, Task<()>)>,
     entries: Vec<Entry>,
     seen_revision: Option<u64>,
     seen_hidden: Option<usize>,
@@ -183,12 +182,9 @@ pub struct ChatPane {
     reply_tray: Option<ReplyTray>,
     following: bool,
     resume: Option<ResumeScroll>,
-    focus_handle: FocusHandle,
     uptime_task: Option<Task<()>>,
-    selection: ChatSelection,
+    selection: SelectionController,
     row_ids: Vec<SharedString>,
-    selection_pointer: Option<Point<Pixels>>,
-    messages_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     options_trigger: TriggerBounds,
     _subscriptions: Vec<Subscription>,
 }
@@ -197,7 +193,7 @@ impl EventEmitter<PaneEvent> for ChatPane {}
 
 impl Focusable for ChatPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        self.selection.focus_handle.clone()
     }
 }
 
@@ -257,6 +253,7 @@ impl ChatPane {
             room,
             composer,
             list,
+            jump: None,
             entries: Vec::new(),
             seen_revision: None,
             seen_hidden: None,
@@ -274,12 +271,9 @@ impl ChatPane {
             reply_tray: None,
             following: true,
             resume: None,
-            focus_handle: cx.focus_handle(),
             uptime_task: None,
-            selection,
+            selection: SelectionController::new(selection, cx),
             row_ids: Vec::new(),
-            selection_pointer: None,
-            messages_bounds: Rc::default(),
             options_trigger: TriggerBounds::default(),
             _subscriptions: subscriptions,
         }
@@ -368,6 +362,46 @@ impl ChatPane {
                 });
             }
         };
+        let timeout_menu = {
+            let weak = weak.clone();
+            move |message: Arc<ChatMessage>,
+                  position: Point<Pixels>,
+                  trigger: Option<Bounds<Pixels>>,
+                  _: &mut Window,
+                  cx: &mut App| {
+                let _ = weak.update(cx, |pane, cx| {
+                    let open = matches!(
+                        &pane.menu,
+                        Some(PaneMenu::Timeout { message: current, .. }) if current.id == message.id
+                    );
+                    pane.menu = (!open).then_some(PaneMenu::Timeout {
+                        message,
+                        position,
+                        trigger,
+                    });
+                    cx.notify();
+                });
+            }
+        };
+        Self::row_callbacks(
+            login,
+            session,
+            Box::new(open_user),
+            Box::new(reply),
+            Box::new(timeout_menu),
+            cx,
+        )
+    }
+
+    pub(crate) fn row_callbacks<V: 'static>(
+        login: &str,
+        session: &Entity<Session>,
+        open_user: super::row::UserHandler,
+        reply: super::row::MessageHandler,
+        timeout_menu: super::row::MessageMenuHandler,
+        cx: &Context<V>,
+    ) -> Rc<RowCallbacks> {
+        let weak = cx.weak_entity();
         let delete = {
             let session = session.downgrade();
             let login = login.to_owned();
@@ -389,27 +423,6 @@ impl ChatPane {
                     session
                         .moderate_user(&login, &user_id, &message.display_name, action, cx)
                         .detach();
-                });
-            }
-        };
-        let timeout_menu = {
-            let weak = weak.clone();
-            move |message: Arc<ChatMessage>,
-                  position: Point<Pixels>,
-                  trigger: Option<Bounds<Pixels>>,
-                  _: &mut Window,
-                  cx: &mut App| {
-                let _ = weak.update(cx, |pane, cx| {
-                    let open = matches!(
-                        &pane.menu,
-                        Some(PaneMenu::Timeout { message: current, .. }) if current.id == message.id
-                    );
-                    pane.menu = (!open).then_some(PaneMenu::Timeout {
-                        message,
-                        position,
-                        trigger,
-                    });
-                    cx.notify();
                 });
             }
         };
@@ -442,17 +455,17 @@ impl ChatPane {
             }
         };
         Rc::new(RowCallbacks {
-            open_user: Box::new(open_user),
-            reply: Box::new(reply),
+            open_user,
+            reply,
             delete: Box::new(delete),
             ban: Box::new(ban),
-            timeout_menu: Box::new(timeout_menu),
+            timeout_menu,
             automod: Box::new(automod),
             automod_pending,
         })
     }
 
-    fn build_env(
+    pub(crate) fn build_env(
         config: &AppConfig,
         session: &Entity<Session>,
         room: &Entity<Room>,
@@ -470,6 +483,7 @@ impl ChatPane {
             .map(|entry| (entry.login.to_lowercase(), entry.nickname.clone()))
             .collect();
         RowEnv {
+            search: None,
             palette: *cx.palette(),
             metrics: ChatMetrics::from_config(&config.chat),
             font_family: resolve_font_family(&chat_font_family(&config.chat), cx),
@@ -537,7 +551,7 @@ impl ChatPane {
             &self.session,
             &self.room,
             callbacks,
-            self.selection.clone(),
+            self.selection.state.clone(),
             window,
             cx,
         ));
@@ -584,7 +598,7 @@ impl ChatPane {
             .iter()
             .map(|entry| SharedString::from(entry.item.id().to_owned()))
             .collect();
-        self.selection.set_order(self.row_ids.iter().cloned());
+        self.selection.state.set_order(self.row_ids.iter().cloned());
     }
 
     fn apply_timeline(&mut self, hidden: Option<&BlockedUsers>, cx: &App) {
@@ -750,7 +764,7 @@ impl ChatPane {
         .detach();
     }
 
-    pub(super) fn open_user_card(
+    pub(crate) fn open_user_card(
         &mut self,
         target: UserTarget,
         position: Option<Point<Pixels>>,
@@ -840,84 +854,34 @@ impl ChatPane {
             is_alternate: entry.alternate,
             ping_range: entry.ping.clone(),
         };
-        self.env.render_item(&entry.item, body.as_deref(), &state)
-    }
-
-    fn begin_selection(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(point) = self.selection.hit(event.position) else {
-            if self.selection.clear() {
-                cx.notify();
-            }
-            return;
-        };
-        if event.modifiers.shift && self.selection.has_selection() {
-            self.selection.resume(point);
-        } else {
-            let granularity = match event.click_count {
-                0 | 1 => Granularity::Character,
-                2 => Granularity::Word,
-                _ => Granularity::Flow,
-            };
-            self.selection.start(point, granularity);
-        }
-        self.selection_pointer = Some(event.position);
-        cx.notify();
-    }
-
-    fn drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.selection_pointer = Some(position);
-        let target = match self.messages_bounds.get() {
-            Some(bounds) => point(
-                position.x,
-                position.y.clamp(bounds.top(), bounds.bottom() - px(1.)),
-            ),
-            None => position,
-        };
-        if let Some(point) = self.selection.hit(target)
-            && self.selection.extend(point)
+        let row = self.env.render_item(&entry.item, body.as_deref(), &state);
+        if self
+            .jump
+            .as_ref()
+            .is_some_and(|(id, _)| id == entry.item.id())
         {
-            cx.notify();
-        }
-    }
-
-    fn end_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selection_pointer = None;
-        if self.selection.finish() {
-            if self.selection.has_selection() {
-                window.focus(&self.focus_handle, cx);
-            }
-            cx.notify();
-        }
-    }
-
-    fn step_selection_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selection.is_selecting() {
-            return;
-        }
-        let (Some(pointer), Some(bounds)) = (self.selection_pointer, self.messages_bounds.get())
-        else {
-            return;
-        };
-        let overshoot = if pointer.y < bounds.top() {
-            pointer.y - bounds.top()
-        } else if pointer.y > bounds.bottom() {
-            pointer.y - bounds.bottom()
+            div()
+                .relative()
+                .child(row)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(cx.palette().primary.opacity(0.22)),
+                )
+                .into_any_element()
         } else {
-            return;
-        };
-        let step = overshoot.clamp(px(-SELECTION_SCROLL_MAX), px(SELECTION_SCROLL_MAX));
-        self.list.scroll_by(step);
-        self.drag_selection(pointer, cx);
-        window.request_animation_frame();
+            row
+        }
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if !self.selection.has_selection() {
+        if !self.selection.state.has_selection() {
             cx.propagate();
             return;
         }
         let entries = &self.entries;
-        let text = self.selection.copy_text(&self.row_ids, |index| {
+        let text = self.selection.state.copy_text(&self.row_ids, |index| {
             entries
                 .get(index)
                 .map_or_else(String::new, |entry| match &entry.item.entry {
@@ -939,56 +903,44 @@ impl ChatPane {
         }
     }
 
-    fn render_selection_listener(&self, cx: &mut Context<Self>) -> AnyElement {
-        let bounds_cell = self.messages_bounds.clone();
-        let pane = cx.weak_entity();
-        canvas(
-            move |bounds, window, _| {
-                bounds_cell.set(Some(bounds));
-                window.insert_hitbox(bounds, HitboxBehavior::Normal)
-            },
-            move |_, hitbox, window, _| {
-                let down = pane.clone();
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble
-                        && event.button == MouseButton::Left
-                        && hitbox.is_hovered(window)
-                    {
-                        let _ = down.update(cx, |pane, cx| {
-                            pane.begin_selection(event, cx);
-                            if pane.selection.has_selection() {
-                                window.focus(&pane.focus_handle, cx);
-                            }
-                        });
-                    }
+    #[cfg(test)]
+    pub(crate) fn jump_position(&self) -> Option<(&str, usize)> {
+        self.jump
+            .as_ref()
+            .map(|(id, _)| (id.as_str(), self.list.logical_scroll_top().item_ix))
+    }
+
+    pub(crate) fn jump_to_message(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sync_entries(cx);
+        self.jump = None;
+        let Some(index) = self.entries.iter().position(|entry| entry.item.id() == id) else {
+            self.session.update(cx, |session, cx| {
+                session.notice(
+                    NoticeLevel::Error,
+                    "This message is no longer available in chat.",
+                    cx,
+                )
+            });
+            cx.notify();
+            return;
+        };
+        self.resume = None;
+        self.following = false;
+        self.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+        self.jump = Some((
+            id.to_owned(),
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update(cx, |pane, cx| {
+                    pane.jump = None;
+                    cx.notify();
                 });
-                let moved = pane.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let _ = moved.update(cx, |pane, cx| {
-                        if !pane.selection.is_selecting() {
-                            return;
-                        }
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            pane.drag_selection(event.position, cx);
-                        } else {
-                            pane.end_selection(window, cx);
-                        }
-                    });
-                });
-                let up = pane.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                        let _ = up.update(cx, |pane, cx| pane.end_selection(window, cx));
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full()
-        .into_any_element()
+            }),
+        ));
+        cx.notify();
     }
 
     fn resume_scroll(&mut self, cx: &mut Context<Self>) {
@@ -1321,35 +1273,53 @@ impl ChatPane {
                 message,
                 position,
                 trigger,
-            } => {
-                let mut menu = Menu::new("timeout-menu", dismiss)
-                    .trigger(*trigger)
-                    .width(px(160.))
-                    .entry(MenuEntry::Label("Timeout".into()));
-                for (label, seconds) in TIMEOUT_PRESETS {
-                    let session = self.session.downgrade();
-                    let login = self.login.clone();
-                    let message = message.clone();
-                    menu = menu.entry(MenuItem::new(label, move |_, cx| {
-                        let Some(user_id) = message.user_id.clone() else {
-                            return;
-                        };
-                        let _ = session.update(cx, |session, cx| {
-                            session
-                                .moderate_user(
-                                    &login,
-                                    &user_id,
-                                    &message.display_name,
-                                    ModerationAction::Timeout(seconds),
-                                    cx,
-                                )
-                                .detach();
-                        });
-                    }));
-                }
-                Some(popup_at(*position, Anchor::TopRight, menu.render(cx)))
-            }
+            } => Some(Self::timeout_menu(
+                &self.session,
+                &self.login,
+                message,
+                *position,
+                *trigger,
+                dismiss,
+                cx,
+            )),
         }
+    }
+
+    pub(crate) fn timeout_menu(
+        session: &Entity<Session>,
+        login: &str,
+        message: &Arc<ChatMessage>,
+        position: Point<Pixels>,
+        trigger: Option<Bounds<Pixels>>,
+        dismiss: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        let mut menu = Menu::new("timeout-menu", dismiss)
+            .trigger(trigger)
+            .width(px(160.))
+            .entry(MenuEntry::Label("Timeout".into()));
+        for (label, seconds) in TIMEOUT_PRESETS {
+            let session = session.downgrade();
+            let login = login.to_owned();
+            let message = message.clone();
+            menu = menu.entry(MenuItem::new(label, move |_, cx| {
+                let Some(user_id) = message.user_id.clone() else {
+                    return;
+                };
+                let _ = session.update(cx, |session, cx| {
+                    session
+                        .moderate_user(
+                            &login,
+                            &user_id,
+                            &message.display_name,
+                            ModerationAction::Timeout(seconds),
+                            cx,
+                        )
+                        .detach();
+                });
+            }));
+        }
+        popup_at(position, Anchor::TopRight, menu.render(cx))
     }
 
     fn render_empty(&self, cx: &App) -> AnyElement {
@@ -1416,8 +1386,7 @@ impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_env(window, cx);
         self.sync_entries(cx);
-        self.step_selection_scroll(window, cx);
-        self.selection.begin_frame();
+        self.selection.begin_frame(&self.list, window, cx);
         self.step_resume_scroll(window);
         self.refresh_bodies(cx);
         let live = self.room.read(cx).stream.is_some();
@@ -1439,11 +1408,11 @@ impl Render for ChatPane {
 
         div()
             .id(SharedString::from(format!("pane-{}", self.login)))
-            .track_focus(&self.focus_handle)
+            .track_focus(&self.selection.focus_handle)
             .key_context(SELECTION_KEY_CONTEXT)
             .on_action(cx.listener(|pane, _: &CopySelection, _, cx| pane.copy_selection(cx)))
             .on_action(cx.listener(|pane, _: &ClearSelection, _, cx| {
-                if pane.selection.clear() {
+                if pane.selection.state.clear() {
                     cx.notify();
                 } else {
                     cx.propagate();
@@ -1465,7 +1434,7 @@ impl Render for ChatPane {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.render_selection_listener(cx))
+                    .child(self.selection.listener(|pane| &mut pane.selection, cx))
                     .child(messages)
                     .when(paused, |this| {
                         this.child(

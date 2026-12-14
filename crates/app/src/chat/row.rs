@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent,
@@ -80,7 +81,17 @@ pub struct RowCallbacks {
     pub automod_pending: Rc<std::cell::RefCell<HashMap<String, bool>>>,
 }
 
+type JumpHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+type HighlightRanges = Box<dyn Fn(&str) -> Vec<Range<usize>>>;
+
+pub(crate) struct SearchPresentation {
+    pub channel_label: Option<String>,
+    pub jump: JumpHandler,
+    pub highlights: HighlightRanges,
+}
+
 pub struct RowEnv {
+    pub(crate) search: Option<SearchPresentation>,
     pub palette: Palette,
     pub metrics: ChatMetrics,
     pub font_family: SharedString,
@@ -184,11 +195,11 @@ pub struct BodyModel {
     pub tokens: Vec<BodyToken>,
 }
 
-pub fn build_chat_body(
+pub(crate) fn chat_emotes(
     message: &ChatMessage,
     catalog: &EmoteCatalog,
     zero_width: bool,
-) -> BodyModel {
+) -> Vec<Emote> {
     let options = HydrateOptions {
         zero_width_enabled: zero_width,
         bits: message.bits,
@@ -199,7 +210,15 @@ pub fn build_chat_body(
             .collect::<Vec<_>>(),
         cheermotes: None,
     };
-    let emotes = hydrate_message_emotes(&message.text, &message.emotes, catalog, &options);
+    hydrate_message_emotes(&message.text, &message.emotes, catalog, &options)
+}
+
+pub fn build_chat_body(
+    message: &ChatMessage,
+    catalog: &EmoteCatalog,
+    zero_width: bool,
+) -> BodyModel {
+    let emotes = chat_emotes(message, catalog, zero_width);
     let offset = message
         .reply
         .as_ref()
@@ -344,6 +363,20 @@ impl RowEnv {
     }
 
     fn timestamp_items(&self, at: chrono::DateTime<chrono::Utc>, items: &mut Vec<FlowItem>) {
+        if let Some(label) = self
+            .search
+            .as_ref()
+            .and_then(|search| search.channel_label.as_ref())
+        {
+            items.push(
+                TextSpan::new(format!("#{label}"), self.palette.muted_foreground)
+                    .font_size(self.metrics.timestamp_size)
+                    .line_height(self.metrics.timestamp_line_height)
+                    .nowrap()
+                    .into(),
+            );
+            items.push(Atom::new(px(6.), px(0.), div()).copy_text(" ").into());
+        }
         if let Some(stamp) = format_timestamp(at, self.timestamp_format) {
             items.push(
                 TextSpan::new(stamp, self.palette.chat_timestamp)
@@ -506,6 +539,44 @@ impl RowEnv {
         .copy_text(gif.url.clone())
     }
 
+    fn push_span(
+        &self,
+        items: &mut Vec<FlowItem>,
+        span: TextSpan,
+        start: usize,
+        highlights: &[Range<usize>],
+    ) {
+        let mut cursor = 0;
+        let mut push = |range: Range<usize>, marked: bool| {
+            if let Some(text) = span.text.get(range).filter(|text| !text.is_empty()) {
+                let mut part = span.clone();
+                part.text = text.to_owned().into();
+                if marked {
+                    part.background = Some(self.palette.primary.opacity(0.25));
+                    part.color = self.palette.foreground;
+                    part.weight = FontWeight::MEDIUM;
+                    part.italic = false;
+                }
+                items.push(part.into());
+            }
+        };
+        for hit in highlights {
+            let left = hit.start.saturating_sub(start).min(span.text.len());
+            let right = hit.end.saturating_sub(start).min(span.text.len());
+            if left < right && span.text.is_char_boundary(left) && span.text.is_char_boundary(right)
+            {
+                push(cursor..left, false);
+                push(left..right, true);
+                cursor = right;
+            }
+        }
+        if cursor == 0 {
+            items.push(span.into());
+        } else {
+            push(cursor..span.text.len(), false);
+        }
+    }
+
     fn body_items(
         &self,
         body: &BodyModel,
@@ -516,6 +587,11 @@ impl RowEnv {
         items: &mut Vec<FlowItem>,
     ) {
         let text = body.text.as_ref();
+        let hits = self
+            .search
+            .as_ref()
+            .map(|search| (search.highlights)(text))
+            .unwrap_or_default();
         let highlight = self.palette.primary.opacity(0.35);
         let push_text = |items: &mut Vec<FlowItem>, range: Range<usize>| {
             let mut cursor = range.start;
@@ -535,16 +611,21 @@ impl RowEnv {
                 segments.push((cursor..range.end, false));
             }
             for (segment, marked) in segments {
-                let Some(slice) = text.get(segment) else {
+                let Some(slice) = text.get(segment.clone()) else {
                     continue;
                 };
-                items.push(
-                    TextSpan::new(collapse_whitespace(slice), color)
-                        .italic(italic)
-                        .strikethrough(strikethrough)
-                        .background(marked.then_some(highlight))
-                        .into(),
-                );
+                let span = TextSpan::new(
+                    if hits.is_empty() {
+                        collapse_whitespace(slice)
+                    } else {
+                        slice.to_owned()
+                    },
+                    color,
+                )
+                .italic(italic)
+                .strikethrough(strikethrough)
+                .background(marked.then_some(highlight));
+                self.push_span(items, span, segment.start, &hits);
             }
         };
         for token in &body.tokens {
@@ -560,7 +641,8 @@ impl RowEnv {
                         Some(nickname) => format!("@{nickname}"),
                         None => mention.to_owned(),
                     };
-                    items.push(
+                    self.push_span(
+                        items,
                         TextSpan::new(label, mention_color)
                             .weight(FontWeight::SEMIBOLD)
                             .italic(italic)
@@ -570,21 +652,24 @@ impl RowEnv {
                                 user_id: None,
                                 login: login.clone(),
                                 display_name: mention.trim_start_matches('@').to_owned(),
-                            }))
-                            .into(),
+                            })),
+                        range.start,
+                        &hits,
                     );
                 }
                 BodyToken::Url { range, url } => {
                     let Some(label) = text.get(range.clone()) else {
                         continue;
                     };
-                    items.push(
+                    self.push_span(
+                        items,
                         TextSpan::new(label.to_owned(), self.palette.chat_link)
                             .hover_color(self.palette.chat_link_hover)
                             .underline(true)
                             .strikethrough(strikethrough)
-                            .on_click(Self::link_click(url.clone()))
-                            .into(),
+                            .on_click(Self::link_click(url.clone())),
+                        range.start,
+                        &hits,
                     );
                 }
                 BodyToken::Emote(emote) => {
@@ -600,12 +685,14 @@ impl RowEnv {
                 }
                 BodyToken::Gif(gif) => match self.gif_appearance {
                     GifMessageAppearance::Display => items.push(self.gif_atom(gif).into()),
-                    GifMessageAppearance::Links => items.push(
+                    GifMessageAppearance::Links => self.push_span(
+                        items,
                         TextSpan::new(gif.url.clone(), self.palette.chat_link)
                             .hover_color(self.palette.chat_link_hover)
                             .underline(true)
-                            .on_click(Self::link_click(gif.url.clone()))
-                            .into(),
+                            .on_click(Self::link_click(gif.url.clone())),
+                        gif.range.start,
+                        &hits,
                     ),
                     GifMessageAppearance::Disabled => {}
                 },
@@ -629,7 +716,11 @@ impl RowEnv {
         .items(items)
         .selectable(FlowSelectable {
             selection: self.selection.clone(),
-            row: SharedString::from(row.to_owned()),
+            row: if self.search.is_some() {
+                SharedString::from(format!("{}:{row}", self.moderation.channel_login))
+            } else {
+                SharedString::from(row.to_owned())
+            },
             flow,
             color: self.palette.primary.opacity(0.35),
         })
@@ -725,18 +816,13 @@ impl RowEnv {
         body: Option<&BodyModel>,
         state: &RowState,
     ) -> AnyElement {
+        let historical = item.is_historical && self.search.is_none();
         match &item.entry {
-            TimelineEntry::Chat(message) => {
-                self.render_chat(message, item.is_historical, body, state)
-            }
-            TimelineEntry::System(message) => {
-                self.render_system(message, item.is_historical, body, state)
-            }
-            TimelineEntry::Automod(held) => {
-                self.render_automod(held, item.is_historical, body, state)
-            }
+            TimelineEntry::Chat(message) => self.render_chat(message, historical, body, state),
+            TimelineEntry::System(message) => self.render_system(message, historical, body, state),
+            TimelineEntry::Automod(held) => self.render_automod(held, historical, body, state),
             TimelineEntry::Suspicious(suspicious) => {
-                self.render_suspicious(suspicious, item.is_historical, body, state)
+                self.render_suspicious(suspicious, historical, body, state)
             }
         }
     }
@@ -884,7 +970,7 @@ impl RowEnv {
         let deleted = message.deleted_at.is_some();
         let can_ban = self.moderation.can_target(message);
         let can_delete = self.moderation.can_delete();
-        let mut buttons: Vec<AnyElement> = Vec::new();
+        let mut buttons: Vec<AnyElement> = self.jump_button(&message.id).into_iter().collect();
         for id in &config.order {
             let button = |icon: &str, label: &str, destructive: bool| {
                 let hover = if destructive {
@@ -964,9 +1050,37 @@ impl RowEnv {
                 _ => {}
             }
         }
+        self.action_strip(buttons)
+    }
+
+    fn jump_button(&self, id: &str) -> Option<AnyElement> {
+        let jump = self.search.as_ref()?.jump.clone();
+        let id = id.to_owned();
+        let palette = self.palette;
+        Some(
+            div()
+                .id(SharedString::from(format!("jump-{id}")))
+                .test_support()
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .tw_text_xs()
+                .tw_rounded_sm()
+                .cursor_pointer()
+                .text_color(palette.muted_foreground)
+                .hover(move |s| s.bg(palette.accent).text_color(palette.foreground))
+                .child("Jump")
+                .on_click(move |_, window, cx| jump(&id, window, cx))
+                .into_any_element(),
+        )
+    }
+
+    fn action_strip(&self, buttons: Vec<AnyElement>) -> AnyElement {
         if buttons.is_empty() {
             return div().into_any_element();
         }
+        let palette = &self.palette;
         div()
             .absolute()
             .top(px(-14.))
@@ -1058,7 +1172,11 @@ impl RowEnv {
     ) -> AnyElement {
         let palette = &self.palette;
         let id = SharedString::from(format!("sys-{}", message.id));
-        let shell = self.row_shell(id.clone(), state, historical, false);
+        let shell = self
+            .row_shell(id.clone(), state, historical, false)
+            .when_some(self.jump_button(&message.id), |shell, jump| {
+                shell.child(self.action_strip(vec![jump]))
+            });
         match message.event {
             SystemEventKind::Subscription | SystemEventKind::Raid => {
                 let is_raid = message.event == SystemEventKind::Raid;
@@ -1283,7 +1401,13 @@ impl RowEnv {
         let prefix = |items: &mut Vec<FlowItem>| {
             self.timestamp_items(message.received_at, items);
             self.badge_items(message, items);
-            items.push(
+            let hits = self
+                .search
+                .as_ref()
+                .map(|search| (search.highlights)(&name))
+                .unwrap_or_default();
+            self.push_span(
+                items,
                 TextSpan::new(
                     name.clone(),
                     name_color.unwrap_or(palette.chat_message_foreground),
@@ -1294,8 +1418,9 @@ impl RowEnv {
                     user_id: message.user_id.clone(),
                     login: message.user_name.clone(),
                     display_name: message.display_name.clone(),
-                }))
-                .into(),
+                })),
+                0,
+                &hits,
             );
             if action {
                 items.push(TextSpan::new(" ", palette.chat_colon).into());

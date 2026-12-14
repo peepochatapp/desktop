@@ -1,6 +1,7 @@
 mod account_menu;
 pub mod hotkeys;
 mod notifications;
+mod search;
 mod sidebar;
 mod split;
 mod title_bar;
@@ -91,6 +92,7 @@ pub struct Workspace {
     sidebar_visible: bool,
     menu: Option<WorkspaceMenu>,
     dialog: Option<Dialog>,
+    search: Option<search::SearchWindow>,
     settings: Option<SettingsWindow>,
     closing_dialog: Option<Dialog>,
     focus: FocusHandle,
@@ -161,6 +163,7 @@ impl Workspace {
             sidebar_visible,
             menu: None,
             dialog: None,
+            search: None,
             settings: None,
             closing_dialog: None,
             focus: cx.focus_handle(),
@@ -252,6 +255,28 @@ impl Workspace {
         self.close_menu(cx);
     }
 
+    fn jump_to_message(
+        &mut self,
+        channel: &str,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if hotkeys::visible_logins(self.config(cx))
+            .iter()
+            .any(|login| login == channel)
+        {
+            self.close_menu(cx);
+        } else {
+            self.show_channel(channel, cx);
+        }
+        let removable = active_split(self.config(cx)).is_some();
+        if let Some(pane) = self.pane(channel, removable, window, cx) {
+            pane.update(cx, |pane, cx| pane.jump_to_message(id, cx));
+        }
+        window.activate_window();
+    }
+
     fn prune_panes(&mut self, cx: &App) {
         let logins: HashSet<&str> = self
             .config(cx)
@@ -284,6 +309,10 @@ impl Workspace {
             &pane,
             window,
             |workspace, pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::SearchUser(login) => {
+                    let channel = pane.read(cx).login();
+                    workspace.open_search(Some(format!("in:{channel} from:{login} ")), window, cx);
+                }
                 PaneEvent::Mention(token) => {
                     let login = pane.read(cx).login().to_owned();
                     if !hotkeys::visible_logins(workspace.config(cx)).contains(&login) {

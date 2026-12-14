@@ -250,6 +250,13 @@ impl Workspace {
                                     this.pr_1()
                                 }
                             })
+                            .child(
+                                icon_button("search-messages", "search", false, cx)
+                                    .app_tooltip(Tooltip::text("Search messages"))
+                                    .on_click(cx.listener(|workspace, _, window, cx| {
+                                        workspace.open_search(None, window, cx)
+                                    })),
+                            )
                             .child(bell)
                             .child(self.render_account_button(cx)),
                     ),

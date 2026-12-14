@@ -16,6 +16,7 @@ use super::selection::{
 
 pub type FlowClickHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
+#[derive(Clone)]
 pub struct TextSpan {
     pub text: SharedString,
     pub color: Hsla,

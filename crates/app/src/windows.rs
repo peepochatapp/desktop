@@ -79,6 +79,15 @@ impl WindowFrame {
     }
 
     pub fn render(&self, control: Option<AnyElement>, cx: &App) -> Div {
+        self.render_with_trailing(control, None, cx)
+    }
+
+    pub fn render_with_trailing(
+        &self,
+        control: Option<AnyElement>,
+        trailing: Option<AnyElement>,
+        cx: &App,
+    ) -> Div {
         let palette = *cx.palette();
         div()
             .relative()
@@ -110,7 +119,8 @@ impl WindowFrame {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(self.title.clone()),
                             ),
-                    ),
+                    )
+                    .children(trailing),
             )
             .child(self.tooltips.clone())
     }
@@ -213,6 +223,193 @@ pub(crate) mod tests {
             });
         }
         assert_eq!(cx.windows(), vec![main]);
+    }
+
+    fn seed_chat(session: &Entity<Session>, channel: &str, cx: &mut TestAppContext) {
+        let room = session.read_with(cx, |session, _| session.room(channel).unwrap());
+        let messages = peepochat_irc::recent::parse_recent_chat_messages(
+            &(0..100).map(|i| format!("@id=ping{i} :alice!alice@alice.tmi.twitch.tv PRIVMSG #{channel} :hello number{i}")).collect::<Vec<_>>(),
+            chrono::Utc::now(),
+        );
+        room.update(cx, |room, cx| {
+            for message in messages {
+                room.push_message(message.into(), None, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn jump_from_search(search: &mut VisualTestContext, row: &'static str) {
+        let position = search.update(|window, _| {
+            let bounds = gpui_kit::base::test_support::find(window, &[], &row.into())
+                .unwrap()
+                .bounds();
+            gpui_kit::point(bounds.center().x, bounds.bottom() - gpui_kit::px(6.))
+        });
+        search.simulate_mouse_move(position, None, Modifiers::default());
+        search.run_until_parked();
+        click(search, "jump-ping42");
+        search.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn search_header_and_sort_direction(cx: &mut TestAppContext) {
+        let (_dir, main, _, session) = workspace(cx);
+        seed_chat(&session, "channel", cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "search-messages");
+        view.run_until_parked();
+        let mut search = VisualTestContext::from_window(secondary(cx, main), cx);
+        search.simulate_input("in:* number4");
+        search.run_until_parked();
+        let bounds = |search: &mut VisualTestContext, id: &'static str| {
+            search.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id.into())
+                    .unwrap()
+                    .bounds()
+            })
+        };
+        let count = bounds(&mut search, "search-count");
+        let scope = bounds(&mut search, "search-scope");
+        let sort = bounds(&mut search, "search-sort");
+        assert!(count.right() <= scope.left() && scope.bottom() <= sort.top());
+        let newest = "search-result-channel-ping49";
+        let oldest = "search-result-channel-ping4";
+        assert!(bounds(&mut search, newest).top() < bounds(&mut search, oldest).top());
+        click(&mut search, "search-sort");
+        search.run_until_parked();
+        assert!(bounds(&mut search, oldest).top() < bounds(&mut search, newest).top());
+    }
+
+    #[gpui_kit::test]
+    fn search_suggestions_overlay_results_and_accept_exclusions(cx: &mut TestAppContext) {
+        let (_dir, main, _, session) = workspace(cx);
+        seed_chat(&session, "channel", cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "search-messages");
+        view.run_until_parked();
+        let mut search = VisualTestContext::from_window(secondary(cx, main), cx);
+        search.simulate_input("in:* !from:bob number42 !in:");
+        search.run_until_parked();
+        let (menu, row, first) = search.update(|window, _| {
+            let bounds = |id| {
+                gpui_kit::base::test_support::find(window, &[], &id)
+                    .unwrap()
+                    .bounds()
+            };
+            (
+                bounds("search-suggestions".into()),
+                bounds("search-result-channel-ping42".into()),
+                bounds(("suggestion", 0usize).into()),
+            )
+        });
+        assert!(menu.top() < row.center().y && menu.bottom() > row.center().y);
+        assert_eq!(first.size.height, gpui_kit::px(28.));
+        search.simulate_click(first.center(), Modifiers::default());
+        search.run_until_parked();
+        search.update(|window, _| {
+            assert!(
+                gpui_kit::base::test_support::find(window, &[], &"search-suggestions".into())
+                    .is_none()
+            );
+            let result = gpui_kit::base::test_support::find(
+                window,
+                &[],
+                &"search-result-channel-ping42".into(),
+            )
+            .unwrap();
+            assert_eq!(result.bounds().top(), row.top());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn search_reuses_window_and_jumps_to_loaded_message(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        seed_chat(&session, "other", cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "search-messages");
+        view.run_until_parked();
+        let handle = secondary(cx, main);
+        click(&mut view, "search-messages");
+        view.run_until_parked();
+        assert_eq!(secondary(cx, main), handle);
+        let mut search = VisualTestContext::from_window(handle, cx);
+        search.simulate_input("in:* from:alice number42");
+        search.run_until_parked();
+        jump_from_search(&mut search, "search-result-other-ping42");
+        search.run_until_parked();
+        let pane = workspace.read_with(cx, |workspace, _| workspace.pane_for("other").unwrap());
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position(), Some(("ping42", 42)))
+        });
+        assert_eq!(cx.windows(), vec![main]);
+    }
+
+    #[gpui_kit::test]
+    fn card_search_targets_its_original_channel(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        seed_chat(&session, "channel", cx);
+        let pane = workspace.read_with(cx, |view, _| view.pane_for("channel").unwrap());
+        let composer = pane.read_with(cx, |pane, _| pane.composer().clone());
+        open_card(&composer, cx);
+        let mut card = VisualTestContext::from_window(secondary(cx, main), cx);
+        click(&mut card, "card-search");
+        card.run_until_parked();
+        let mut search = VisualTestContext::from_window(secondary(cx, main), cx);
+        search.simulate_input("number42");
+        search.run_until_parked();
+        jump_from_search(&mut search, "search-result-channel-ping42");
+        search.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position(), Some(("ping42", 42)))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn search_completion_and_live_timeline_changes(cx: &mut TestAppContext) {
+        let (_dir, main, _, session) = workspace(cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "search-messages");
+        view.run_until_parked();
+        let mut search = VisualTestContext::from_window(secondary(cx, main), cx);
+        let has_result = |search: &mut VisualTestContext| {
+            search.update(|window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &"search-result-other-ping42".into(),
+                )
+                .is_some()
+            })
+        };
+        search.simulate_input("in:ot");
+        search.run_until_parked();
+        search.simulate_keystrokes("tab");
+        search.run_until_parked();
+        search.simulate_input("number42");
+        search.run_until_parked();
+        assert!(!has_result(&mut search));
+        seed_chat(&session, "other", cx);
+        assert!(has_result(&mut search));
+        let room = session.read_with(cx, |session, _| session.room("other").unwrap());
+        room.update(cx, |room, cx| room.remove_timeline_entry("ping42", cx));
+        search.run_until_parked();
+        assert!(!has_result(&mut search));
+    }
+
+    #[gpui_kit::test]
+    fn desktop_ping_activates_the_exact_message(cx: &mut TestAppContext) {
+        let (_dir, _, workspace, session) = workspace(cx);
+        seed_chat(&session, "other", cx);
+        cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+            tag: ":other:ping37".into(),
+            action_id: None,
+        });
+        cx.run_until_parked();
+        let pane = workspace.read_with(cx, |workspace, _| workspace.pane_for("other").unwrap());
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position(), Some(("ping37", 37)))
+        });
     }
 
     fn seed_pings(session: &Entity<Session>, count: usize, cx: &mut TestAppContext) {
@@ -318,7 +515,8 @@ pub(crate) mod tests {
     fn notification_menu_marks_read_and_navigates_without_opening_a_window(
         cx: &mut TestAppContext,
     ) {
-        let (_dir, main, _, session) = workspace(cx);
+        let (_dir, main, workspace, session) = workspace(cx);
+        seed_chat(&session, "other", cx);
         seed_pings(&session, 1, cx);
         let mut view = VisualTestContext::from_window(main, cx);
         click(&mut view, "notifications");
@@ -352,6 +550,10 @@ pub(crate) mod tests {
             assert!(s.pings.history.unread.is_empty());
         });
         assert_eq!(cx.windows(), vec![main]);
+        let pane = workspace.read_with(cx, |workspace, _| workspace.pane_for("other").unwrap());
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position(), Some(("ping0", 0)))
+        });
         for id in [
             "notifications",
             "select-delete",

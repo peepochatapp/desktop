@@ -17,6 +17,7 @@ actions!(
         ToggleEmotePicker,
         ReloadEmotes,
         FocusComposer,
+        SearchMessages,
         ToggleNotifications,
         ToggleDoNotDisturb,
         SelectSidebarEntry1,
@@ -68,6 +69,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("e"), ToggleEmotePicker, None),
         KeyBinding::new(secondary!("r"), ReloadEmotes, None),
         KeyBinding::new(secondary!("l"), FocusComposer, None),
+        KeyBinding::new(secondary!("f"), SearchMessages, None),
+        KeyBinding::new(secondary!("f"), SearchMessages, Some("Input")),
+        KeyBinding::new("alt-f", SearchMessages, None),
         KeyBinding::new(secondary!("n"), ToggleNotifications, None),
         KeyBinding::new(secondary!("shift-n"), ToggleDoNotDisturb, None),
         KeyBinding::new(secondary!("1"), SelectSidebarEntry1, None),
@@ -157,6 +161,11 @@ impl Workspace {
                         && let Some(pane) = workspace.target_pane(window, cx)
                     {
                         pane.update(cx, |pane, cx| pane.focus_composer(window, cx));
+                    }
+                }))
+                .on_action(cx.listener(|workspace, _: &SearchMessages, window, cx| {
+                    if workspace.surface().is_none() {
+                        workspace.open_search(None, window, cx);
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleNotifications, _, cx| {
@@ -332,13 +341,15 @@ mod tests {
     };
 
     use super::{
-        KEY_CONTEXT, SelectSidebarEntry3, SelectSidebarEntry10, ToggleSettings, bind_keys,
+        KEY_CONTEXT, SearchMessages, SelectSidebarEntry3, SelectSidebarEntry10, ToggleSettings,
+        bind_keys,
     };
 
     struct Host {
         focus: FocusHandle,
         input: Entity<TextareaState>,
         settings: usize,
+        searches: usize,
         selected: Vec<usize>,
     }
 
@@ -347,6 +358,7 @@ mod tests {
             div()
                 .key_context(KEY_CONTEXT)
                 .track_focus(&self.focus)
+                .on_action(cx.listener(|host, _: &SearchMessages, _, _| host.searches += 1))
                 .on_action(cx.listener(|host, _: &ToggleSettings, _, _| host.settings += 1))
                 .on_action(cx.listener(|host, _: &SelectSidebarEntry3, _, _| host.selected.push(2)))
                 .on_action(
@@ -366,6 +378,7 @@ mod tests {
             focus: cx.focus_handle(),
             input: cx.new(|cx| TextareaState::new(window, cx)),
             settings: 0,
+            searches: 0,
             selected: Vec::new(),
         });
         cx.update(|window, cx| {
@@ -376,11 +389,13 @@ mod tests {
 
         cx.simulate_keystrokes(secondary!("."));
         cx.simulate_keystrokes(secondary!(","));
+        cx.simulate_keystrokes(secondary!("f"));
         cx.simulate_keystrokes(secondary!("3"));
         cx.simulate_keystrokes(secondary!("0"));
 
         host.read_with(cx, |host, _| {
             assert_eq!(host.settings, 2);
+            assert_eq!(host.searches, 1);
             assert_eq!(host.selected, vec![2, 9]);
         });
 

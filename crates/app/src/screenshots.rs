@@ -255,6 +255,29 @@ fn render_screenshots() {
     });
     capture(&mut cx, window, &output, "workspace-dark");
     cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_search(Some("in:* ".into()), window, cx)
+        });
+    })
+    .expect("open search");
+    cx.run_until_parked();
+    let search = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("search window");
+    hover(&mut cx, search, point(px(180.), px(158.)));
+    capture(&mut cx, search, &output, "search-dark");
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_search(Some("in:* !from:rcwlol !in:".into()), window, cx)
+        });
+    })
+    .expect("show search suggestions");
+    cx.run_until_parked();
+    hover(&mut cx, search, point(px(10.), px(16.)));
+    capture(&mut cx, search, &output, "search-suggestions-dark");
+    cx.update_window(search, |_, window, _| window.remove_window())
+        .expect("close search");
+    cx.update_window(window, |_, window, cx| {
         let pane = workspace.read(cx).pane_for("lirik").expect("chat pane");
         pane.update(cx, |pane, cx| {
             pane.open_chatters("lirik".into(), window, cx)

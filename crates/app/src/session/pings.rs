@@ -18,6 +18,7 @@ const PAGE: usize = 50;
 #[derive(Debug)]
 pub struct Ping {
     pub id: i64,
+    pub message_id: String,
     pub channel: String,
     pub login: String,
     pub name: String,
@@ -86,9 +87,9 @@ pub enum Action {
 
 enum Command {
     Account(String),
-    Add(Vec<(String, Ping)>),
-    Scan(String, Vec<(String, Ping)>),
-    Live(String, Ping),
+    Add(Vec<Ping>),
+    Scan(String, Vec<Ping>),
+    Live(Ping),
     Edit(Action),
     Quit(i64, futures::channel::oneshot::Sender<()>),
 }
@@ -318,6 +319,7 @@ impl Session {
                 if !self.config.highlights.do_not_disturb_enabled {
                     cx.emit(super::SessionEvent::Alert(crate::alerts::Alert {
                         kind: crate::alerts::Kind::Ping,
+                        message_id: Some(message.id.clone()),
                         sender: message.user_name.to_ascii_lowercase(),
                         channel: channel.to_owned(),
                         title: format!("{} pinged you in #{channel}", message.display_name),
@@ -342,6 +344,7 @@ impl Session {
             (game, title) => format!("Playing {game} — {title}"),
         };
         let row = Ping {
+            message_id: format!("live:{}", stream.started_at.timestamp_millis()),
             id: 0,
             channel: channel.to_owned(),
             login: channel.to_owned(),
@@ -352,13 +355,11 @@ impl Session {
             unread: !self.visible_rooms.contains(channel),
             missed: false,
         };
-        let _ = self.pings.tx.try_send(Command::Live(
-            format!("live:{}", stream.started_at.timestamp_millis()),
-            row,
-        ));
+        let _ = self.pings.tx.try_send(Command::Live(row));
         if !self.config.highlights.do_not_disturb_enabled {
             cx.emit(super::SessionEvent::Alert(crate::alerts::Alert {
                 kind: crate::alerts::Kind::Live,
+                message_id: None,
                 sender: channel.to_owned(),
                 channel: channel.to_owned(),
                 title: format!("{} just went live!", stream.user_name),
@@ -391,20 +392,18 @@ impl Session {
                 }
                 let matched = self.pings.matcher.match_message(message)?;
                 on_match(message, matched.notify);
-                Some((
-                    message.id.clone(),
-                    Ping {
-                        id: 0,
-                        channel: channel.to_owned(),
-                        login: message.user_name.to_ascii_lowercase(),
-                        name: message.display_name.clone(),
-                        text: message.text.clone(),
-                        range: matched.range,
-                        at: message.received_at,
-                        unread,
-                        missed,
-                    },
-                ))
+                Some(Ping {
+                    message_id: message.id.clone(),
+                    id: 0,
+                    channel: channel.to_owned(),
+                    login: message.user_name.to_ascii_lowercase(),
+                    name: message.display_name.clone(),
+                    text: message.text.clone(),
+                    range: matched.range,
+                    at: message.received_at,
+                    unread,
+                    missed,
+                })
             })
             .collect();
         if missed {
@@ -475,12 +474,7 @@ impl Store {
         Ok(())
     }
 
-    fn insert(
-        &mut self,
-        rows: Vec<(String, Ping)>,
-        scan: Option<String>,
-        live: bool,
-    ) -> anyhow::Result<()> {
+    fn insert(&mut self, rows: Vec<Ping>, scan: Option<String>, live: bool) -> anyhow::Result<()> {
         let tx = self.db.transaction()?;
         let cutoff = if let Some(channel) = scan
             && tx.execute(
@@ -497,7 +491,7 @@ impl Store {
                 "INSERT INTO pings(owner,channel,message,login,name,body,start,end,at,unread,missed,live)
                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner,channel,message) DO NOTHING"
             )?;
-            for (message, ping) in rows {
+            for ping in rows {
                 let at = ping.at.timestamp_millis();
                 if at <= cutoff {
                     continue;
@@ -505,7 +499,7 @@ impl Store {
                 insert.execute(params![
                     self.owner,
                     ping.channel,
-                    message,
+                    ping.message_id,
                     ping.login,
                     ping.name,
                     ping.text,
@@ -531,7 +525,7 @@ impl Store {
             }
             Command::Add(rows) => self.insert(rows, None, false)?,
             Command::Scan(channel, rows) => self.insert(rows, Some(channel), false)?,
-            Command::Live(key, row) => self.insert(vec![(key, row)], None, true)?,
+            Command::Live(row) => self.insert(vec![row], None, true)?,
             Command::Edit(action) => match action {
                 Action::Read(channel) => {
                     self.db.execute(
@@ -591,7 +585,7 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut query = self.db.prepare_cached(
-            "SELECT id,channel,login,name,body,start,end,at,unread,missed
+            "SELECT id,channel,login,name,body,start,end,at,unread,missed,message
              FROM pings WHERE owner=? AND live=? ORDER BY at DESC,id DESC LIMIT ?",
         )?;
         let mut rows = query
@@ -612,6 +606,7 @@ impl Store {
                     at: DateTime::from_timestamp_millis(row.get(7)?).unwrap_or_default(),
                     unread: row.get(8)?,
                     missed: row.get(9)?,
+                    message_id: row.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -647,21 +642,19 @@ mod tests {
     use peepochat_irc::recent::parse_recent_chat_messages;
     use peepochat_model::ChatEvent;
 
-    fn ping(channel: &str, id: &str, at: i64, missed: bool) -> (String, Ping) {
-        (
-            id.into(),
-            Ping {
-                id: 0,
-                channel: channel.into(),
-                login: "alice".into(),
-                name: "Alice".into(),
-                text: "🦀 hey".into(),
-                range: Some(5..8),
-                at: DateTime::from_timestamp_millis(at).unwrap(),
-                unread: true,
-                missed,
-            },
-        )
+    fn ping(channel: &str, id: &str, at: i64, missed: bool) -> Ping {
+        Ping {
+            message_id: id.into(),
+            id: 0,
+            channel: channel.into(),
+            login: "alice".into(),
+            name: "Alice".into(),
+            text: "🦀 hey".into(),
+            range: Some(5..8),
+            at: DateTime::from_timestamp_millis(at).unwrap(),
+            unread: true,
+            missed,
+        }
     }
 
     #[gpui_kit::test]
@@ -829,8 +822,8 @@ mod tests {
     fn selection_covers_unloaded_rows_and_preserves_exclusions_and_new_arrivals() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().into(), 100).unwrap();
-        let (key, live) = ping("one", "live", 101, false);
-        store.apply(Command::Live(key, live)).unwrap();
+        let live = ping("one", "live", 101, false);
+        store.apply(Command::Live(live)).unwrap();
         store
             .apply(Command::Add(
                 (0..=PAGE)
@@ -932,12 +925,14 @@ mod tests {
             panic!("expected an alert")
         };
         assert_eq!(alert.channel, "other");
+        assert_eq!(alert.notification("owner").tag.as_ref(), "owner:other:ping");
         session.read_with(cx, |session, _| {
             assert_eq!(
                 session.ping_avatar(&alert.sender),
                 Some("https://cdn.example/alice.png")
             );
             assert_eq!(session.pings.history.rows[0].login, alert.sender);
+            assert_eq!(session.pings.history.rows[0].message_id, "ping");
         });
     }
 
