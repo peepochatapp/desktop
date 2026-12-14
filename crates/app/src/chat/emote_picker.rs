@@ -18,7 +18,7 @@ use peepochat_model::{CatalogEmote, EmoteProvider};
 use crate::chat::emote_tooltip::{EmoteTooltip, provider_icon};
 use crate::chat::row::lucide;
 use crate::images::remote_image;
-use crate::session::Room;
+use crate::session::{Room, Session};
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::menu::{self, TriggerBounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
@@ -41,10 +41,12 @@ pub enum EmotePickerEvent {
 }
 
 pub struct EmotePicker {
+    session: Entity<Session>,
     room: Entity<Room>,
     search: Entity<InputState>,
     focus: FocusHandle,
     platforms: Arc<Vec<EmotePickerPlatform>>,
+    picker_revision: Option<u64>,
     platform: Option<EmoteProvider>,
     category: String,
     chosen: bool,
@@ -127,6 +129,7 @@ fn icon_image(
 
 impl EmotePicker {
     pub fn new(
+        session: Entity<Session>,
         room: Entity<Room>,
         trigger: TriggerBounds,
         window: &mut Window,
@@ -147,10 +150,12 @@ impl EmotePicker {
             cx.observe(&room, |picker, _, cx| picker.rebuild(false, cx)),
         ];
         let mut picker = Self {
+            session,
             room,
             search,
             focus: cx.focus_handle(),
             platforms: Arc::default(),
+            picker_revision: None,
             platform: None,
             category: String::new(),
             chosen: false,
@@ -167,17 +172,25 @@ impl EmotePicker {
 
     fn rebuild(&mut self, force: bool, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_string();
-        let room = self.room.read(cx);
-        let platforms = room.picker.clone();
-        let catalog = room.catalog.clone();
-        let platforms_changed = !Arc::ptr_eq(&platforms, &self.platforms);
+        let (login, picker_revision, catalog) = {
+            let room = self.room.read(cx);
+            (
+                room.login.clone(),
+                room.picker_revision,
+                room.catalog.clone(),
+            )
+        };
+        let platforms_changed = self.picker_revision != Some(picker_revision);
         let catalog_changed = self.catalog_version != Some(catalog.version());
         let query_changed = query != self.query;
         if !force && !platforms_changed && !(catalog_changed && !query.is_empty()) && !query_changed
         {
             return;
         }
-        self.platforms = platforms;
+        if platforms_changed {
+            self.platforms = Arc::new(self.session.read(cx).picker_platforms(&login, cx));
+            self.picker_revision = Some(picker_revision);
+        }
         self.catalog_version = Some(catalog.version());
         self.query = query;
 
@@ -260,7 +273,7 @@ impl EmotePicker {
         }
     }
 
-    fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, index: usize, scale_factor: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let mut row = div()
             .w_full()
@@ -278,7 +291,7 @@ impl EmotePicker {
             let width = emote_picker_cell_width_px(ratio_bucket_for_emote(emote)) as f32;
             let (image_width, image_height) = picker_image_size(emote, width - 4.);
             let code = emote.code.clone();
-            let url = emote.image.best_for_scale(2.0).to_owned();
+            let url = emote.image.best_for_scale(scale_factor).to_owned();
             row =
                 row.child(
                     div()
@@ -461,7 +474,9 @@ impl EmotePicker {
         }
         list(
             self.list.clone(),
-            cx.processor(|picker, index, _, cx| picker.render_row(index, cx)),
+            cx.processor(|picker, index, window, cx| {
+                picker.render_row(index, window.scale_factor(), cx)
+            }),
         )
         .flex_1()
         .min_w_0()

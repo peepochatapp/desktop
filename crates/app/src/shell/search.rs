@@ -22,8 +22,7 @@ use crate::chat::{
         ClearSelection, CopySelection, SELECTION_KEY_CONTEXT, channel_avatar, format_viewer_count,
         same_entry,
     },
-    row::RowEnv,
-    row::lucide,
+    row::{BodyModel, RowEnv, lucide},
     selection::{ChatSelection, SelectionController},
 };
 use crate::session::{NoticeLevel, Room, Session};
@@ -172,6 +171,34 @@ struct Preferences {
     gifs: GifMessageAppearance,
 }
 
+struct GlobalEnvKey {
+    palette: crate::theme::Palette,
+    scale_factor: u32,
+    chat: peepochat_config::ChatConfig,
+    nicknames: NicknamesConfig,
+    account: Option<peepochat_config::TwitchAccount>,
+    member_badges: usize,
+    hidden_users: Option<usize>,
+    query_ptr: usize,
+    multi_scope: bool,
+}
+
+pub(super) struct CachedEnv {
+    pub(super) badges: usize,
+    pub(super) catalog: usize,
+    pub(super) room_id: Option<String>,
+    pub(super) self_state: Option<peepochat_model::SelfChatState>,
+    pub(super) channel_label: Option<String>,
+    pub(super) env: RowEnv,
+}
+
+pub(super) struct CachedBody {
+    pub(super) item: peepochat_model::TimelineItem,
+    pub(super) catalog_version: u64,
+    pub(super) zero_width: bool,
+    pub(super) body: Option<Rc<BodyModel>>,
+}
+
 struct Suggestion {
     label: String,
     description: String,
@@ -188,7 +215,9 @@ pub(super) struct Search {
     query: Rc<Query>,
     oldest_first: bool,
     timeout: Option<result::Timeout>,
-    environments: HashMap<String, RowEnv>,
+    env_key: Option<GlobalEnvKey>,
+    environments: HashMap<String, CachedEnv>,
+    bodies: HashMap<SharedString, CachedBody>,
     prefs: Option<Preferences>,
     scope: Vec<String>,
     sources: HashMap<String, Source>,
@@ -301,7 +330,9 @@ impl Search {
             query: Rc::default(),
             oldest_first: false,
             timeout: None,
+            env_key: None,
             environments: HashMap::new(),
+            bodies: HashMap::new(),
             prefs: None,
             scope: Vec::new(),
             sources: HashMap::new(),
@@ -357,20 +388,40 @@ impl Search {
             }
         }
         let session = self.session.clone();
-        let config = session.read(cx).config();
-        let prefs = Preferences {
-            nicknames: config.nicknames.clone(),
-            hidden: session.read(cx).hidden_users(),
-            deleted: config.chat.deleted_messages_behavior,
-            gifs: config.chat.gif_message_appearance,
+        let (prefs_changed, scope, hidden) = {
+            let session_ref = session.read(cx);
+            let config = session_ref.config();
+            let hidden = session_ref.hidden_users();
+            let prefs_changed = self.prefs.as_ref().is_none_or(|prefs| {
+                prefs.nicknames != config.nicknames
+                    || prefs.hidden != hidden
+                    || prefs.deleted != config.chat.deleted_messages_behavior
+                    || prefs.gifs != config.chat.gif_message_appearance
+            });
+            (prefs_changed, self.query.scope(config), hidden)
         };
-        let scope = self.query.scope(config);
-        let reset = changed || self.prefs.as_ref() != Some(&prefs) || self.scope != scope;
+        let reset = changed || prefs_changed || self.scope != scope;
         if reset {
             self.timeout = None;
-            self.sources.clear();
+            self.bodies.clear();
             self.scope = scope;
-            self.prefs = Some(prefs);
+            if prefs_changed {
+                let config = session.read(cx).config();
+                self.prefs = Some(Preferences {
+                    nicknames: config.nicknames.clone(),
+                    hidden,
+                    deleted: config.chat.deleted_messages_behavior,
+                    gifs: config.chat.gif_message_appearance,
+                });
+            }
+            self.sources
+                .retain(|login, _| self.scope.iter().any(|item| item == login));
+            for source in self.sources.values_mut() {
+                source.revision = None;
+                source.cache.clear();
+            }
+            self.environments
+                .retain(|login, _| self.scope.iter().any(|item| item == login));
         }
         let mut dirty = reset;
         if self.query.active {
@@ -756,13 +807,51 @@ impl Search {
             .child(scope)
             .into_any_element()
     }
+    fn sync_env_cache(&mut self, window: &Window, cx: &App) {
+        let palette = *cx.palette();
+        let scale_factor = window.scale_factor().to_bits();
+        let session = self.session.read(cx);
+        let config = session.config();
+        let member_badges = Arc::as_ptr(&session.member_badges()) as usize;
+        let hidden_users = session
+            .hidden_users()
+            .map(|hidden| Arc::as_ptr(&hidden) as usize);
+        let query_ptr = Rc::as_ptr(&self.query) as usize;
+        let multi_scope = self.scope.len() > 1;
+        let matches = self.env_key.as_ref().is_some_and(|key| {
+            key.palette == palette
+                && key.scale_factor == scale_factor
+                && key.chat == config.chat
+                && key.nicknames == config.nicknames
+                && key.account == config.twitch.account
+                && key.member_badges == member_badges
+                && key.hidden_users == hidden_users
+                && key.query_ptr == query_ptr
+                && key.multi_scope == multi_scope
+        });
+        if matches {
+            return;
+        }
+        self.env_key = Some(GlobalEnvKey {
+            palette,
+            scale_factor,
+            chat: config.chat.clone(),
+            nicknames: config.nicknames.clone(),
+            account: config.twitch.account.clone(),
+            member_badges,
+            hidden_users,
+            query_ptr,
+            multi_scope,
+        });
+        self.environments.clear();
+    }
 }
 
 impl Render for Search {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
         let palette = *cx.palette();
-        self.environments.clear();
+        self.sync_env_cache(window, cx);
         self.selection.begin_frame(&self.list, window, cx);
         let body = if self.rows.is_empty() {
             div()

@@ -9,7 +9,6 @@ use gpui_kit::{Context, EventEmitter};
 use indexmap::IndexMap;
 use peepochat_config::AppConfig;
 use peepochat_emotes::catalog::EmoteCatalog;
-use peepochat_emotes::picker::EmotePickerPlatform;
 use peepochat_irc::chatters::{ChatterIndex, ChatterSighting};
 use peepochat_irc::modes::format_chat_modes_notice;
 use peepochat_irc::parse::is_anonymous_ban_timeout_system_message;
@@ -51,7 +50,7 @@ pub struct Room {
     pub self_state: Option<SelfChatState>,
     pub status: RoomStatus,
     pub catalog: Arc<EmoteCatalog>,
-    pub picker: Arc<Vec<EmotePickerPlatform>>,
+    pub picker_revision: u64,
     pub badges: Arc<BadgeCatalog>,
     pub stream: Option<LiveStream>,
     pub last_stream_start: Option<Option<peepochat_model::Timestamp>>,
@@ -104,7 +103,7 @@ impl Room {
             self_state: None,
             status: RoomStatus::Connecting,
             catalog: Arc::new(EmoteCatalog::empty()),
-            picker: Arc::default(),
+            picker_revision: 0,
             badges: Arc::new(BadgeCatalog::default()),
             stream: None,
             last_stream_start: None,

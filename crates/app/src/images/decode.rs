@@ -4,11 +4,15 @@ use std::time::Duration;
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
+use image::imageops::FilterType;
 use image::{AnimationDecoder, Delay, Frame, ImageFormat, RgbaImage};
 
 const MAX_DIMENSION: u32 = 4096;
+const MAX_STATIC_DIMENSION: u32 = 1024;
+const MAX_ANIMATED_DIMENSION: u32 = 512;
+const MIN_DOWNSCALED_DIMENSION: u32 = 128;
 const MAX_FRAMES: usize = 1000;
-const MAX_DECODED_BYTES: usize = 96 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 const QUIRK_FRAME_DELAY: Duration = Duration::from_millis(100);
 
@@ -41,14 +45,14 @@ impl DecodedImage {
 
 pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
     let format = image::guess_format(bytes).map_err(|_| DecodeError::Unsupported)?;
-    let frames = match format {
+    let (frames, width, height) = match format {
         ImageFormat::Gif => collect_frames(GifDecoder::new(Cursor::new(bytes))?)?,
         ImageFormat::WebP => {
             let decoder = WebPDecoder::new(Cursor::new(bytes))?;
             if decoder.has_animation() {
                 collect_frames(decoder)?
             } else {
-                vec![static_frame(bytes, format)?]
+                static_frame(bytes, format)?
             }
         }
         ImageFormat::Png => {
@@ -56,31 +60,90 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
             if decoder.is_apng()? {
                 collect_frames(decoder.apng()?)?
             } else {
-                vec![static_frame(bytes, format)?]
+                static_frame(bytes, format)?
             }
         }
-        ImageFormat::Jpeg => vec![static_frame(bytes, format)?],
+        ImageFormat::Jpeg => static_frame(bytes, format)?,
         _ => return Err(DecodeError::Unsupported),
     };
-    finish(frames)
+    finish(frames, width, height)
 }
 
-fn static_frame(bytes: &[u8], format: ImageFormat) -> Result<Frame, DecodeError> {
+fn fit_dimensions(width: u32, height: u32, max_extent: u32) -> (u32, u32) {
+    let largest = width.max(height);
+    if largest <= max_extent {
+        return (width, height);
+    }
+    let scale = max_extent as f32 / largest as f32;
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+
+fn downscale_buffer(buffer: RgbaImage, max_extent: u32) -> RgbaImage {
+    let (width, height) = buffer.dimensions();
+    let (next_w, next_h) = fit_dimensions(width, height, max_extent);
+    if (next_w, next_h) == (width, height) {
+        return buffer;
+    }
+    image::imageops::resize(&buffer, next_w, next_h, FilterType::Triangle)
+}
+
+fn downscale_frame(frame: Frame, max_extent: u32) -> Frame {
+    let (width, height) = frame.buffer().dimensions();
+    let (next_w, next_h) = fit_dimensions(width, height, max_extent);
+    if (next_w, next_h) == (width, height) {
+        return frame;
+    }
+    let delay = frame.delay();
+    let resized = image::imageops::resize(frame.buffer(), next_w, next_h, FilterType::Triangle);
+    Frame::from_parts(resized, 0, 0, delay)
+}
+
+fn static_frame(bytes: &[u8], format: ImageFormat) -> Result<(Vec<Frame>, u32, u32), DecodeError> {
     let image = image::load_from_memory_with_format(bytes, format)?;
     let (width, height) = (image.width(), image.height());
     check_dimensions(width, height)?;
-    Ok(Frame::new(image.into_rgba8()))
+    let buffer = downscale_buffer(image.into_rgba8(), MAX_STATIC_DIMENSION);
+    Ok((vec![Frame::new(buffer)], width, height))
 }
 
-fn collect_frames<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Vec<Frame>, DecodeError> {
-    let mut frames = Vec::new();
+fn collect_frames<'a>(
+    decoder: impl AnimationDecoder<'a>,
+) -> Result<(Vec<Frame>, u32, u32), DecodeError> {
+    let mut frames: Vec<Frame> = Vec::new();
     let mut total = 0usize;
+    let mut original = None;
+    let mut max_extent = MAX_ANIMATED_DIMENSION;
     for frame in decoder.into_frames() {
         let frame = frame?;
         let (width, height) = frame.buffer().dimensions();
         check_dimensions(width, height)?;
+        original.get_or_insert((width, height));
+        let frame = downscale_frame(frame, max_extent);
         total = total.saturating_add(frame.buffer().as_raw().len());
         frames.push(frame);
+        if total > MAX_DECODED_BYTES && frames.len() > 1 {
+            let current_max = frames
+                .iter()
+                .map(|frame| {
+                    let (w, h) = frame.buffer().dimensions();
+                    w.max(h)
+                })
+                .max()
+                .unwrap_or(0);
+            if current_max > MIN_DOWNSCALED_DIMENSION {
+                max_extent = (current_max / 2).max(MIN_DOWNSCALED_DIMENSION);
+                total = 0;
+                for existing in &mut frames {
+                    let owned = std::mem::replace(existing, Frame::new(RgbaImage::new(1, 1)));
+                    let resized = downscale_frame(owned, max_extent);
+                    total = total.saturating_add(resized.buffer().as_raw().len());
+                    *existing = resized;
+                }
+            }
+        }
         if frames.len() >= MAX_FRAMES || total > MAX_DECODED_BYTES {
             break;
         }
@@ -88,7 +151,8 @@ fn collect_frames<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Vec<Frame>, 
     if total > MAX_DECODED_BYTES {
         frames.truncate(1);
     }
-    Ok(frames)
+    let (width, height) = original.ok_or(DecodeError::Empty)?;
+    Ok((frames, width, height))
 }
 
 fn check_dimensions(width: u32, height: u32) -> Result<(), DecodeError> {
@@ -112,9 +176,10 @@ fn normalized_delay(delay: Delay) -> Delay {
     }
 }
 
-fn finish(frames: Vec<Frame>) -> Result<DecodedImage, DecodeError> {
-    let first = frames.first().ok_or(DecodeError::Empty)?;
-    let (width, height) = first.buffer().dimensions();
+fn finish(frames: Vec<Frame>, width: u32, height: u32) -> Result<DecodedImage, DecodeError> {
+    if frames.is_empty() {
+        return Err(DecodeError::Empty);
+    }
     let animated = frames.len() > 1;
     let frames = frames
         .into_iter()
@@ -142,6 +207,7 @@ fn finish(frames: Vec<Frame>) -> Result<DecodedImage, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::codecs::gif::GifEncoder;
     use image::{ImageBuffer, Rgba};
 
     fn encode_png(width: u32, height: u32) -> Vec<u8> {
@@ -154,6 +220,28 @@ mod tests {
         bytes
     }
 
+    fn encode_gif(width: u32, height: u32, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            for index in 0..count {
+                let color = if index % 2 == 0 {
+                    Rgba([255, 0, 0, 255])
+                } else {
+                    Rgba([0, 255, 0, 255])
+                };
+                let frame = Frame::from_parts(
+                    ImageBuffer::from_pixel(width, height, color),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(40, 1),
+                );
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        bytes
+    }
+
     #[test]
     fn decodes_png_into_bgra() {
         let decoded = decode(&encode_png(4, 2)).unwrap();
@@ -161,6 +249,24 @@ mod tests {
         assert_eq!(decoded.frames.len(), 1);
         let pixel = decoded.frames[0].buffer().get_pixel(0, 0).0;
         assert_eq!(pixel, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn downscales_large_static_and_animated_images_preserving_reported_size() {
+        let static_decoded = decode(&encode_png(2048, 512)).unwrap();
+        assert_eq!((static_decoded.width, static_decoded.height), (2048, 512));
+        assert_eq!(
+            static_decoded.frames[0].buffer().dimensions(),
+            (MAX_STATIC_DIMENSION, 256)
+        );
+
+        let gif_decoded = decode(&encode_gif(768, 384, 3)).unwrap();
+        assert_eq!((gif_decoded.width, gif_decoded.height), (768, 384));
+        assert_eq!(gif_decoded.frames.len(), 3);
+        assert_eq!(
+            gif_decoded.frames[0].buffer().dimensions(),
+            (MAX_ANIMATED_DIMENSION, 256)
+        );
     }
 
     #[test]

@@ -89,6 +89,7 @@ pub struct Workspace {
     title: String,
     session: Entity<Session>,
     panes: HashMap<String, Entity<ChatPane>>,
+    visible_panes: Vec<String>,
     sidebar_visible: bool,
     menu: Option<WorkspaceMenu>,
     dialog: Option<Dialog>,
@@ -160,6 +161,7 @@ impl Workspace {
             title: String::new(),
             session,
             panes: HashMap::new(),
+            visible_panes: Vec::new(),
             sidebar_visible,
             menu: None,
             dialog: None,
@@ -551,49 +553,79 @@ impl Workspace {
         }
     }
 
+    fn sync_visible_rooms(&mut self, logins: &[String], cx: &mut Context<Self>) {
+        if self.visible_panes.as_slice() == logins {
+            return;
+        }
+        for old in &self.visible_panes {
+            if !logins.contains(old)
+                && let Some(pane) = self.panes.get(old)
+            {
+                pane.update(cx, |pane, _| pane.on_hidden());
+            }
+        }
+        self.visible_panes.clear();
+        self.visible_panes.extend(logins.iter().cloned());
+        let visible: HashSet<String> = logins.iter().cloned().collect();
+        self.session
+            .update(cx, |session, cx| session.set_visible_rooms(visible, cx));
+    }
+
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
-        let config = self.config(cx).clone();
-        if config.twitch.channels.is_empty() {
-            self.update_title(&config, &[], window);
-            self.session.update(cx, |session, cx| {
-                session.set_visible_rooms(HashSet::new(), cx)
-            });
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .tw_text_sm()
-                .text_color(palette.muted_foreground)
-                .child("Add a channel from the sidebar to start chatting.")
-                .into_any_element();
+        enum MainTarget {
+            Empty,
+            Split(peepochat_config::ChatSplit),
+            Channel(String),
         }
-        if let Some(split) = active_split(&config).cloned() {
-            self.update_title(&config, &split.channels, window);
-            let visible: HashSet<String> = split.channels.iter().cloned().collect();
-            self.session
-                .update(cx, |session, cx| session.set_visible_rooms(visible, cx));
-            return self.render_split(&split, window, cx);
-        }
-        let login = active_channel_login(&config);
-        let login = if config
-            .twitch
-            .channels
-            .iter()
-            .any(|channel| channel.login == login)
-        {
-            login
-        } else {
-            config.twitch.channels[0].login.clone()
+        let target = {
+            let config = self.config(cx);
+            if config.twitch.channels.is_empty() {
+                MainTarget::Empty
+            } else if let Some(split) = active_split(config) {
+                MainTarget::Split(split.clone())
+            } else {
+                let login = active_channel_login(config);
+                let login = if config
+                    .twitch
+                    .channels
+                    .iter()
+                    .any(|channel| channel.login == login)
+                {
+                    login
+                } else {
+                    config.twitch.channels[0].login.clone()
+                };
+                MainTarget::Channel(login)
+            }
         };
-        self.update_title(&config, std::slice::from_ref(&login), window);
-        self.session.update(cx, |session, cx| {
-            session.set_visible_rooms(HashSet::from([login.clone()]), cx)
-        });
-        match self.pane(&login, false, window, cx) {
-            Some(pane) => div().size_full().flex().child(pane).into_any_element(),
-            None => div().size_full().into_any_element(),
+        match target {
+            MainTarget::Empty => {
+                self.update_title(&[], window, cx);
+                self.sync_visible_rooms(&[], cx);
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tw_text_sm()
+                    .text_color(palette.muted_foreground)
+                    .child("Add a channel from the sidebar to start chatting.")
+                    .into_any_element()
+            }
+            MainTarget::Split(split) => {
+                self.update_title(&split.channels, window, cx);
+                self.sync_visible_rooms(&split.channels, cx);
+                self.render_split(&split, window, cx)
+            }
+            MainTarget::Channel(login) => {
+                self.update_title(std::slice::from_ref(&login), window, cx);
+                self.sync_visible_rooms(std::slice::from_ref(&login), cx);
+                match self.pane(&login, false, window, cx) {
+                    Some(pane) => div().size_full().flex().child(pane).into_any_element(),
+                    None => div().size_full().into_any_element(),
+                }
+            }
         }
     }
 
