@@ -44,7 +44,11 @@ impl ChatRateLimiter {
 
         let channel_len = if let Some(channel_times) = self.channel_sends.get_mut(channel) {
             Self::prune_window(channel_times, now_ms);
-            channel_times.len()
+            let len = channel_times.len();
+            if len == 0 {
+                self.channel_sends.remove(channel);
+            }
+            len
         } else {
             0
         };
@@ -79,10 +83,19 @@ impl ChatRateLimiter {
         Self::prune_window(&mut self.global_sends, now_ms);
         self.global_sends.push_back(now_ms);
 
-        let channel_times = self.channel_sends.entry(channel.to_owned()).or_default();
-        Self::prune_window(channel_times, now_ms);
-        channel_times.push_back(now_ms);
-        self.last_channel_send.insert(channel.to_owned(), now_ms);
+        if let Some(channel_times) = self.channel_sends.get_mut(channel) {
+            Self::prune_window(channel_times, now_ms);
+            channel_times.push_back(now_ms);
+        } else {
+            let mut channel_times = VecDeque::with_capacity(4);
+            channel_times.push_back(now_ms);
+            self.channel_sends.insert(channel.to_owned(), channel_times);
+        }
+        if let Some(last) = self.last_channel_send.get_mut(channel) {
+            *last = now_ms;
+        } else {
+            self.last_channel_send.insert(channel.to_owned(), now_ms);
+        }
     }
 
     pub fn unrecord_last(&mut self, channel: &str, now: Timestamp) {
@@ -103,7 +116,9 @@ impl ChatRateLimiter {
                 .and_then(|times| times.back().copied());
             match last_recorded {
                 Some(ts) => {
-                    self.last_channel_send.insert(channel.to_owned(), ts);
+                    if let Some(last) = self.last_channel_send.get_mut(channel) {
+                        *last = ts;
+                    }
                 }
                 None => {
                     self.last_channel_send.remove(channel);

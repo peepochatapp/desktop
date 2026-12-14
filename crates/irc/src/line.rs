@@ -1,4 +1,25 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_auth_failure_text(text: &str) -> bool {
+    contains_ascii_case_insensitive(text, "login authentication failed")
+        || contains_ascii_case_insensitive(text, "invalid oauth token")
+        || contains_ascii_case_insensitive(text, "failed to authenticate")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrcMessage {
@@ -112,21 +133,240 @@ impl IrcMessage {
         }
 
         let text = self.params.get(1).map(String::as_str)?;
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("login authentication failed")
-            || lower.contains("invalid oauth token")
-            || lower.contains("failed to authenticate")
-        {
-            Some(text)
-        } else {
-            None
-        }
+        is_auth_failure_text(text).then_some(text)
     }
 }
 
-pub fn decode_tag_value(value: &str) -> String {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BorrowedParams<'a> {
+    first: Option<&'a str>,
+    second: Option<&'a str>,
+    extra: Vec<&'a str>,
+}
+
+impl<'a> BorrowedParams<'a> {
+    fn push(&mut self, param: &'a str) {
+        if self.first.is_none() {
+            self.first = Some(param);
+        } else if self.second.is_none() {
+            self.second = Some(param);
+        } else {
+            self.extra.push(param);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + usize::from(self.second.is_some()) + self.extra.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    pub fn first(&self) -> Option<&'a str> {
+        self.first
+    }
+
+    pub fn get(&self, index: usize) -> Option<&'a str> {
+        match index {
+            0 => self.first,
+            1 => self.second,
+            i => self.extra.get(i - 2).copied(),
+        }
+    }
+
+    pub fn last(&self) -> Option<&'a str> {
+        self.extra
+            .last()
+            .copied()
+            .or(self.second)
+            .or(self.first)
+    }
+
+    pub fn body_after_first(&self) -> Cow<'a, str> {
+        match (self.second, self.extra.is_empty()) {
+            (None, _) => Cow::Borrowed(""),
+            (Some(second), true) => Cow::Borrowed(second),
+            (Some(second), false) => {
+                let mut total = second.len();
+                for part in &self.extra {
+                    total += 1 + part.len();
+                }
+                let mut joined = String::with_capacity(total);
+                joined.push_str(second);
+                for part in &self.extra {
+                    joined.push(' ');
+                    joined.push_str(part);
+                }
+                Cow::Owned(joined)
+            }
+        }
+    }
+
+    fn to_owned_vec(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.len());
+        if let Some(first) = self.first {
+            out.push(first.to_owned());
+        }
+        if let Some(second) = self.second {
+            out.push(second.to_owned());
+        }
+        for part in &self.extra {
+            out.push((*part).to_owned());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BorrowedIrcMessage<'a> {
+    pub raw_tags: Option<&'a str>,
+    pub prefix: Option<&'a str>,
+    pub command: &'a str,
+    pub params: BorrowedParams<'a>,
+}
+
+impl<'a> BorrowedIrcMessage<'a> {
+    pub fn iter_raw_tags(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.raw_tags
+            .into_iter()
+            .flat_map(|section| section.split(';'))
+            .filter_map(|pair| {
+                if pair.is_empty() {
+                    return None;
+                }
+                match pair.split_once('=') {
+                    Some((key, value)) if !key.is_empty() => Some((key, value)),
+                    Some(_) => None,
+                    None => Some((pair, "")),
+                }
+            })
+    }
+
+    pub fn has_tags(&self) -> bool {
+        self.iter_raw_tags().next().is_some()
+    }
+
+    pub fn tag_raw(&self, key: &str) -> Option<&'a str> {
+        let mut found = None;
+        for (k, v) in self.iter_raw_tags() {
+            if k == key {
+                found = Some(v);
+            }
+        }
+        found
+    }
+
+    pub fn tag(&self, key: &str) -> Option<Cow<'a, str>> {
+        self.tag_raw(key).map(decode_tag_value_cow)
+    }
+
+    pub fn nick(&self) -> Option<&'a str> {
+        let prefix = self.prefix?;
+        let nick = prefix.split(['!', '@']).next()?;
+        (!nick.is_empty()).then_some(nick)
+    }
+
+    pub fn channel(&self) -> Option<&'a str> {
+        let param = self.params.first()?;
+        let channel = param.strip_prefix('#')?;
+        (!channel.is_empty()).then_some(channel)
+    }
+
+    pub fn trailing(&self) -> Option<&'a str> {
+        self.params.last()
+    }
+
+    pub fn is_welcome(&self) -> bool {
+        self.prefix.is_some() && self.command == "001" && self.params.len() >= 2
+    }
+
+    pub fn is_ping(&self) -> bool {
+        self.command.eq_ignore_ascii_case("PING")
+    }
+
+    pub fn is_pong(&self) -> bool {
+        self.command.eq_ignore_ascii_case("PONG")
+    }
+
+    pub fn is_reconnect(&self) -> bool {
+        self.command.eq_ignore_ascii_case("RECONNECT")
+    }
+
+    pub fn is_join(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("JOIN")
+            && self.channel().is_some()
+    }
+
+    pub fn is_part(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("PART")
+            && self.channel().is_some()
+    }
+
+    pub fn is_roomstate(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("ROOMSTATE")
+            && self.channel().is_some()
+    }
+
+    pub fn is_userstate(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("USERSTATE")
+            && self.channel().is_some()
+    }
+
+    pub fn is_globaluserstate(&self) -> bool {
+        self.prefix.is_some() && self.command.eq_ignore_ascii_case("GLOBALUSERSTATE")
+    }
+
+    pub fn is_privmsg(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("PRIVMSG")
+            && self.channel().is_some()
+    }
+
+    pub fn is_usernotice(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("USERNOTICE")
+            && self.channel().is_some()
+    }
+
+    pub fn is_notice(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("NOTICE")
+            && self.channel().is_some()
+    }
+
+    pub fn is_clearmsg(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("CLEARMSG")
+            && self.channel().is_some()
+    }
+
+    pub fn is_clearchat(&self) -> bool {
+        self.prefix.is_some()
+            && self.command.eq_ignore_ascii_case("CLEARCHAT")
+            && self.channel().is_some()
+    }
+
+    pub fn auth_failure_notice(&self) -> Option<&'a str> {
+        if self.prefix.is_none()
+            || !self.command.eq_ignore_ascii_case("NOTICE")
+            || self.params.first() != Some("*")
+        {
+            return None;
+        }
+
+        let text = self.params.get(1)?;
+        is_auth_failure_text(text).then_some(text)
+    }
+}
+
+pub fn decode_tag_value_cow(value: &str) -> Cow<'_, str> {
     if !value.contains('\\') {
-        return value.to_owned();
+        return Cow::Borrowed(value);
     }
 
     let mut decoded = String::with_capacity(value.len());
@@ -150,10 +390,14 @@ pub fn decode_tag_value(value: &str) -> String {
             other => decoded.push(other),
         }
     }
-    decoded
+    Cow::Owned(decoded)
 }
 
-pub fn parse_line(raw: &str) -> Option<IrcMessage> {
+pub fn decode_tag_value(value: &str) -> String {
+    decode_tag_value_cow(value).into_owned()
+}
+
+pub fn parse_line_borrowed(raw: &str) -> Option<BorrowedIrcMessage<'_>> {
     let mut rest = raw
         .strip_suffix("\r\n")
         .or_else(|| raw.strip_suffix('\n'))
@@ -164,24 +408,11 @@ pub fn parse_line(raw: &str) -> Option<IrcMessage> {
         return None;
     }
 
-    let mut tags = HashMap::new();
+    let mut raw_tags = None;
     if let Some(after_at) = rest.strip_prefix('@') {
         let space_idx = after_at.find(' ')?;
-        let tags_section = &after_at[..space_idx];
+        raw_tags = Some(&after_at[..space_idx]);
         rest = after_at[space_idx + 1..].trim_start_matches(' ');
-
-        for pair in tags_section.split(';') {
-            if pair.is_empty() {
-                continue;
-            }
-            if let Some((key, value)) = pair.split_once('=') {
-                if !key.is_empty() {
-                    tags.insert(key.to_owned(), decode_tag_value(value));
-                }
-            } else {
-                tags.insert(pair.to_owned(), String::new());
-            }
-        }
     }
 
     let mut prefix = None;
@@ -191,7 +422,7 @@ pub fn parse_line(raw: &str) -> Option<IrcMessage> {
         if prefix_slice.is_empty() {
             return None;
         }
-        prefix = Some(prefix_slice.to_owned());
+        prefix = Some(prefix_slice);
         rest = after_colon[space_idx + 1..].trim_start_matches(' ');
     }
 
@@ -201,33 +432,51 @@ pub fn parse_line(raw: &str) -> Option<IrcMessage> {
 
     let command;
     if let Some(space_idx) = rest.find(' ') {
-        command = rest[..space_idx].to_owned();
+        command = &rest[..space_idx];
         rest = rest[space_idx + 1..].trim_start_matches(' ');
     } else {
-        command = rest.to_owned();
+        command = rest;
         rest = "";
     }
 
-    let mut params = Vec::new();
+    let mut params = BorrowedParams::default();
     while !rest.is_empty() {
         if let Some(trailing) = rest.strip_prefix(':') {
-            params.push(trailing.to_owned());
+            params.push(trailing);
             break;
         }
         if let Some(space_idx) = rest.find(' ') {
-            params.push(rest[..space_idx].to_owned());
+            params.push(&rest[..space_idx]);
             rest = rest[space_idx + 1..].trim_start_matches(' ');
         } else {
-            params.push(rest.to_owned());
+            params.push(rest);
             break;
         }
+    }
+
+    Some(BorrowedIrcMessage {
+        raw_tags,
+        prefix,
+        command,
+        params,
+    })
+}
+
+pub fn parse_line(raw: &str) -> Option<IrcMessage> {
+    let borrowed = parse_line_borrowed(raw)?;
+    let tag_count = borrowed
+        .raw_tags
+        .map_or(0, |s| s.bytes().filter(|&b| b == b';').count() + 1);
+    let mut tags = HashMap::with_capacity(tag_count);
+    for (key, raw_value) in borrowed.iter_raw_tags() {
+        tags.insert(key.to_owned(), decode_tag_value(raw_value));
     }
 
     Some(IrcMessage {
         tags,
-        prefix,
-        command,
-        params,
+        prefix: borrowed.prefix.map(str::to_owned),
+        command: borrowed.command.to_owned(),
+        params: borrowed.params.to_owned_vec(),
     })
 }
 
