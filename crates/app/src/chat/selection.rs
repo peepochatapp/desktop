@@ -186,6 +186,16 @@ impl ChatSelection {
         state.geometry.clear();
     }
 
+    pub fn clear_inactive_cache(&self) {
+        let mut state = self.0.borrow_mut();
+        if state.anchor.is_none() && state.head.is_none() {
+            state.geometry.clear();
+            state.texts.clear();
+            state.order.clear();
+            state.order_dirty = !state.rows.is_empty();
+        }
+    }
+
     pub fn set_order(&self, rows: impl IntoIterator<Item = SharedString>) {
         let mut state = self.0.borrow_mut();
         state.rows.clear();

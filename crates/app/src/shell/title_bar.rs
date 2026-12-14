@@ -75,13 +75,8 @@ fn window_title(config: &AppConfig, logins: &[String]) -> String {
 }
 
 impl Workspace {
-    pub(super) fn update_title(
-        &mut self,
-        config: &AppConfig,
-        logins: &[String],
-        window: &mut Window,
-    ) {
-        let title = window_title(config, logins);
+    pub(super) fn update_title(&mut self, logins: &[String], window: &mut Window, cx: &App) {
+        let title = window_title(self.config(cx), logins);
         if self.title != title {
             window.set_window_title(&title);
             self.title = title;
