@@ -33,6 +33,7 @@ use peepochat_twitch::moderation::permissions::{
 use peepochat_twitch::rcw::ResolvedMemberBadge;
 
 use super::emote_tooltip::EmoteTooltip;
+use super::hover_overlay::{HoverOverlay, hover_overlay};
 use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextSpan, inline_flow};
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
 use super::selection::ChatSelection;
@@ -816,7 +817,7 @@ impl RowEnv {
     }
 
     pub fn render_item(
-        &self,
+        self: &Rc<Self>,
         item: &TimelineItem,
         body: Option<&BodyModel>,
         state: &RowState,
@@ -833,7 +834,7 @@ impl RowEnv {
     }
 
     fn render_chat(
-        &self,
+        self: &Rc<Self>,
         message: &Arc<ChatMessage>,
         historical: bool,
         body: Option<&BodyModel>,
@@ -969,7 +970,13 @@ impl RowEnv {
             .into_any_element()
     }
 
-    fn quick_actions(&self, message: &Arc<ChatMessage>) -> AnyElement {
+    fn quick_actions(self: &Rc<Self>, message: &Arc<ChatMessage>) -> HoverOverlay {
+        let env = self.clone();
+        let message = message.clone();
+        hover_overlay("quick-actions", move || env.quick_action_strip(&message))
+    }
+
+    fn quick_action_strip(&self, message: &Arc<ChatMessage>) -> AnyElement {
         let palette = &self.palette;
         let config = &self.quick_actions;
         let deleted = message.deleted_at.is_some();
@@ -985,6 +992,7 @@ impl RowEnv {
                 };
                 div()
                     .id(SharedString::from(format!("qa-{label}-{}", message.id)))
+                    .test_support()
                     .size(px(24.))
                     .flex()
                     .items_center()

@@ -430,6 +430,86 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn quick_actions_are_built_for_the_hovered_row_and_survive_a_drag(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementId, MouseButton, px};
+        let (_dir, main, workspace, session) = workspace(cx);
+        seed_chat(&session, "channel", cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "search-messages");
+        view.run_until_parked();
+        let mut search = VisualTestContext::from_window(secondary(cx, main), cx);
+        search.simulate_input("in:* number4");
+        search.run_until_parked();
+        let actions = |search: &mut VisualTestContext| {
+            search.update(|window, _| {
+                let mut actions = gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .filter_map(|snapshot| match snapshot.path().last() {
+                        Some(ElementId::Name(name))
+                            if name.starts_with("jump-") || name.starts_with("qa-") =>
+                        {
+                            Some((name.to_string(), snapshot.bounds(), snapshot.visible()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                actions.sort_by(|a, b| a.1.left().partial_cmp(&b.1.left()).unwrap());
+                actions
+            })
+        };
+        let bounds = |search: &mut VisualTestContext, id: &'static str| {
+            search.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id.into())
+                    .unwrap()
+                    .bounds()
+            })
+        };
+        let away = bounds(&mut search, "search-count").center();
+        search.simulate_mouse_move(away, None, Modifiers::default());
+        search.run_until_parked();
+        assert!(actions(&mut search).is_empty());
+
+        let row = bounds(&mut search, "search-result-channel-ping42");
+        let inside = gpui_kit::point(row.center().x, row.bottom() - px(6.));
+        search.simulate_mouse_move(inside, None, Modifiers::default());
+        search.run_until_parked();
+        let shown = actions(&mut search);
+        assert!(shown.len() > 1);
+        assert!(shown.iter().all(|(name, bounds, visible)| {
+            name.ends_with("-ping42")
+                && *visible
+                && bounds.top() == row.top() - px(11.)
+                && bounds.size.height == px(24.)
+        }));
+        assert_eq!(shown[0].0, "jump-ping42");
+        assert_eq!(shown.last().unwrap().1.right(), row.right() - px(11.));
+        let jump = shown[0].1;
+        let hidden = shown
+            .iter()
+            .map(|(name, bounds, _)| (name.clone(), *bounds, false))
+            .collect::<Vec<_>>();
+
+        search.simulate_mouse_down(jump.center(), MouseButton::Left, Modifiers::default());
+        search.simulate_mouse_move(away, MouseButton::Left, Modifiers::default());
+        search.run_until_parked();
+        assert_eq!(actions(&mut search), hidden);
+        search.simulate_mouse_move(jump.center(), MouseButton::Left, Modifiers::default());
+        search.run_until_parked();
+        let (target, others): (Vec<_>, Vec<_>) = actions(&mut search)
+            .into_iter()
+            .partition(|(name, _, _)| name.ends_with("-ping42"));
+        assert_eq!(target, shown);
+        assert!(others.iter().all(|(_, _, visible)| !visible));
+        search.simulate_mouse_up(jump.center(), MouseButton::Left, Modifiers::default());
+        search.run_until_parked();
+        let pane = workspace.read_with(cx, |workspace, _| workspace.pane_for("channel").unwrap());
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position(), Some(("ping42", 42)))
+        });
+        assert_eq!(cx.windows(), vec![main]);
+    }
+
+    #[gpui_kit::test]
     fn card_search_targets_its_original_channel(cx: &mut TestAppContext) {
         let (_dir, main, workspace, session) = workspace(cx);
         seed_chat(&session, "channel", cx);
