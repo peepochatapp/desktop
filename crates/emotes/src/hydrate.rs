@@ -1,15 +1,79 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use peepochat_model::{CatalogEmote, ChatMessage, Emote, EmoteProvider, SystemMessage};
-use regex::Regex;
 
 use crate::catalog::EmoteCatalog;
 use crate::cheermotes::{CheermoteCatalog, hydrate_cheermotes};
 
-static NON_WHITESPACE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\S+").expect("valid non-whitespace regex"));
+pub(crate) struct NonWhitespaceSpans<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NonWhitespaceSpans<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+}
+
+#[inline]
+fn is_ascii_ws(byte: u8) -> bool {
+    matches!(byte, 0x09..=0x0d | 0x20)
+}
+
+impl<'a> Iterator for NonWhitespaceSpans<'a> {
+    type Item = (usize, usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = self.bytes.len();
+        while self.pos < len {
+            let b = self.bytes[self.pos];
+            if b < 0x80 {
+                if !is_ascii_ws(b) {
+                    break;
+                }
+                self.pos += 1;
+            } else {
+                let ch = self.text[self.pos..].chars().next()?;
+                if !ch.is_whitespace() {
+                    break;
+                }
+                self.pos += ch.len_utf8();
+            }
+        }
+
+        if self.pos >= len {
+            return None;
+        }
+
+        let start = self.pos;
+        while self.pos < len {
+            let b = self.bytes[self.pos];
+            if b < 0x80 {
+                if is_ascii_ws(b) {
+                    break;
+                }
+                self.pos += 1;
+            } else {
+                let ch = self.text[self.pos..].chars().next()?;
+                if ch.is_whitespace() {
+                    break;
+                }
+                self.pos += ch.len_utf8();
+            }
+        }
+
+        let end = self.pos;
+        Some((start, end, &self.text[start..end]))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HydrateOptions<'a> {
@@ -67,6 +131,7 @@ pub fn hydrate_message_emotes(
         );
     }
 
+    emotes.shrink_to_fit();
     emotes
 }
 
@@ -75,15 +140,21 @@ pub fn hydrate_chat_message(
     catalog: &EmoteCatalog,
     options: &HydrateOptions<'_>,
 ) -> bool {
-    let mut reserved: Vec<Range<usize>> =
-        Vec::with_capacity(message.gifs.len() + options.reserved_ranges.len());
-    reserved.extend(message.gifs.iter().map(|gif| gif.range.clone()));
-    reserved.extend(options.reserved_ranges.iter().cloned());
+    let owned_reserved: Vec<Range<usize>>;
+    let reserved_ranges: &[Range<usize>] = if message.gifs.is_empty() {
+        options.reserved_ranges
+    } else {
+        let mut combined = Vec::with_capacity(message.gifs.len() + options.reserved_ranges.len());
+        combined.extend(message.gifs.iter().map(|gif| gif.range.clone()));
+        combined.extend(options.reserved_ranges.iter().cloned());
+        owned_reserved = combined;
+        &owned_reserved
+    };
 
     let effective = HydrateOptions {
         zero_width_enabled: options.zero_width_enabled,
         bits: message.bits.or(options.bits),
-        reserved_ranges: &reserved,
+        reserved_ranges,
         cheermotes: options.cheermotes,
     };
 
@@ -125,7 +196,7 @@ pub fn hydrate_system_message_details(
 }
 
 fn upgrade_twitch_emote_images(emotes: &mut [Emote], catalog: &EmoteCatalog) {
-    if catalog.twitch_len() == 0 {
+    if emotes.is_empty() || catalog.twitch_len() == 0 {
         return;
     }
 
@@ -157,7 +228,35 @@ fn merge_emotes_from_lookup<'a, F>(
 where
     F: Fn(&str) -> Option<&'a Arc<CatalogEmote>>,
 {
-    let mut existing_by_range: HashMap<(usize, usize), usize> = HashMap::new();
+    if existing.is_empty() && reserved_ranges.is_empty() {
+        let mut result: Vec<Emote> = Vec::new();
+        let mut last_emote_index: Option<usize> = None;
+
+        for (start, end, code) in NonWhitespaceSpans::new(text) {
+            let Some(entry) = lookup(code) else {
+                last_emote_index = None;
+                continue;
+            };
+
+            let is_zero_width = entry.provider == EmoteProvider::SevenTv && entry.zero_width;
+            if is_zero_width
+                && zero_width_enabled
+                && let Some(target_idx) = last_emote_index
+            {
+                result[target_idx].overlays.push(entry.to_emote(start..end));
+                continue;
+            }
+
+            let new_index = result.len();
+            result.push(entry.to_emote(start..end));
+            last_emote_index = Some(new_index);
+        }
+
+        return result;
+    }
+
+    let mut existing_by_range: HashMap<(usize, usize), usize> =
+        HashMap::with_capacity(existing.len());
     let mut all_ranges: Vec<Range<usize>> =
         Vec::with_capacity(existing.len() + reserved_ranges.len());
 
@@ -177,11 +276,7 @@ where
     let mut last_emote_index: Option<usize> = None;
     let mut changed = false;
 
-    for token_match in NON_WHITESPACE_RE.find_iter(text) {
-        let code = token_match.as_str();
-        let start = token_match.start();
-        let end = token_match.end();
-
+    for (start, end, code) in NonWhitespaceSpans::new(text) {
         if let Some(&existing_idx) = existing_by_range.get(&(start, end)) {
             last_emote_index = Some(existing_idx);
             continue;
@@ -506,5 +601,32 @@ mod tests {
         assert!(result[0].cheermote.is_some());
         assert_eq!(result[1].provider, EmoteProvider::SevenTv);
         assert_eq!(result[2].provider, EmoteProvider::Twitch);
+    }
+
+    #[test]
+    fn non_whitespace_spans_match_regex_on_ascii_and_unicode() {
+        let re = regex::Regex::new(r"\S+").unwrap();
+        let mut all_ascii = String::new();
+        for b in 0u8..128 {
+            all_ascii.push(b as char);
+            all_ascii.push('x');
+        }
+        let samples = [
+            "",
+            "   \t\r\n\x0b\x0c  ",
+            "hello world",
+            "  PeepoHappy\tKappa\r\nPogU  ",
+            "😀\u{00A0}alpha\u{2003}beta\u{3000}gamma\u{0085}delta\u{200B}epsilon",
+            &all_ascii,
+        ];
+
+        for sample in samples {
+            let expected: Vec<(usize, usize, &str)> = re
+                .find_iter(sample)
+                .map(|m| (m.start(), m.end(), m.as_str()))
+                .collect();
+            let actual: Vec<(usize, usize, &str)> = NonWhitespaceSpans::new(sample).collect();
+            assert_eq!(actual, expected, "mismatch for {sample:?}");
+        }
     }
 }

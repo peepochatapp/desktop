@@ -14,6 +14,9 @@ pub struct MessageUrlMatch {
 }
 
 pub fn find_message_urls(text: &str) -> Vec<MessageUrlMatch> {
+    if !text.contains("://") {
+        return Vec::new();
+    }
     MESSAGE_URL_RE
         .find_iter(text)
         .map(|matched| MessageUrlMatch {
@@ -27,11 +30,7 @@ fn is_ascii_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-pub fn match_chat_mentions(text: &str) -> Vec<Range<usize>> {
-    let bytes = text.as_bytes();
-    let mut mentions = Vec::new();
-    let mut index = 0;
-
+fn next_chat_mention(bytes: &[u8], mut index: usize) -> Option<Range<usize>> {
     while index < bytes.len() {
         if bytes[index] == b'@' {
             let preceded_by_word = index > 0 && is_ascii_word_byte(bytes[index - 1]);
@@ -41,20 +40,30 @@ pub fn match_chat_mentions(text: &str) -> Vec<Range<usize>> {
                     end += 1;
                 }
                 if end > index + 1 {
-                    mentions.push(index..end);
-                    index = end;
-                    continue;
+                    return Some(index..end);
                 }
             }
         }
         index += 1;
+    }
+    None
+}
+
+pub fn match_chat_mentions(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut mentions = Vec::new();
+    let mut index = 0;
+
+    while let Some(range) = next_chat_mention(bytes, index) {
+        index = range.end;
+        mentions.push(range);
     }
 
     mentions
 }
 
 pub fn text_has_chat_mention(text: &str) -> bool {
-    !match_chat_mentions(text).is_empty()
+    next_chat_mention(text.as_bytes(), 0).is_some()
 }
 
 enum MessageBodySpan<'a> {
@@ -136,9 +145,10 @@ fn collect_message_body_spans<'a>(
 }
 
 fn push_plain_text_tokens(tokens: &mut Vec<BodyToken>, text: &str, segment_start: usize) {
+    let bytes = text.as_bytes();
     let mut last_index = 0;
 
-    for mention in match_chat_mentions(text) {
+    while let Some(mention) = next_chat_mention(bytes, last_index) {
         if mention.start > last_index {
             tokens.push(BodyToken::Text(
                 (segment_start + last_index)..(segment_start + mention.start),
@@ -163,27 +173,33 @@ fn push_text_tokens(tokens: &mut Vec<BodyToken>, text: &str, segment_start: usiz
         return;
     }
 
-    let urls = find_message_urls(text);
-    if urls.is_empty() {
+    if !text.contains("://") {
         push_plain_text_tokens(tokens, text, segment_start);
         return;
     }
 
     let mut last_idx = 0;
-    for matched in urls {
-        if matched.range.start > last_idx {
+    let mut found_url = false;
+    for matched in MESSAGE_URL_RE.find_iter(text) {
+        found_url = true;
+        if matched.start() > last_idx {
             push_plain_text_tokens(
                 tokens,
-                &text[last_idx..matched.range.start],
+                &text[last_idx..matched.start()],
                 segment_start + last_idx,
             );
         }
 
         tokens.push(BodyToken::Url {
-            range: (segment_start + matched.range.start)..(segment_start + matched.range.end),
-            url: matched.url,
+            range: (segment_start + matched.start())..(segment_start + matched.end()),
+            url: matched.as_str().to_string(),
         });
-        last_idx = matched.range.end;
+        last_idx = matched.end();
+    }
+
+    if !found_url {
+        push_plain_text_tokens(tokens, text, segment_start);
+        return;
     }
 
     if last_idx < text.len() {
@@ -193,10 +209,17 @@ fn push_text_tokens(tokens: &mut Vec<BodyToken>, text: &str, segment_start: usiz
 
 pub fn tokenize_body(text: &str, emotes: &[Emote], gifs: &[ChatGif]) -> Vec<BodyToken> {
     let mut tokens = Vec::new();
+    if emotes.is_empty() && gifs.is_empty() {
+        push_text_tokens(&mut tokens, text, 0);
+        tokens.shrink_to_fit();
+        return tokens;
+    }
+
     let spans = collect_message_body_spans(text, emotes, gifs);
 
     if spans.is_empty() {
         push_text_tokens(&mut tokens, text, 0);
+        tokens.shrink_to_fit();
         return tokens;
     }
 
@@ -225,6 +248,7 @@ pub fn tokenize_body(text: &str, emotes: &[Emote], gifs: &[ChatGif]) -> Vec<Body
         push_text_tokens(&mut tokens, &text[last_idx..], last_idx);
     }
 
+    tokens.shrink_to_fit();
     tokens
 }
 

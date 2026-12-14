@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use peepochat_model::{
@@ -795,13 +796,31 @@ fn enrich_owner_from_profile(
 }
 
 fn dedupe_catalog_emotes(emotes: Vec<Arc<CatalogEmote>>) -> Vec<Arc<CatalogEmote>> {
-    let mut seen: HashSet<(EmoteProvider, String)> = HashSet::new();
+    struct SeenEmote(Arc<CatalogEmote>);
+
+    impl PartialEq for SeenEmote {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.provider == other.0.provider && self.0.id == other.0.id
+        }
+    }
+
+    impl Eq for SeenEmote {}
+
+    impl Hash for SeenEmote {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.0.provider.hash(state);
+            self.0.id.hash(state);
+        }
+    }
+
+    let mut seen: HashSet<SeenEmote> = HashSet::with_capacity(emotes.len());
     let mut result = Vec::with_capacity(emotes.len());
     for emote in emotes {
-        if seen.insert((emote.provider, emote.id.clone())) {
+        if seen.insert(SeenEmote(emote.clone())) {
             result.push(emote);
         }
     }
+    result.shrink_to_fit();
     result
 }
 
