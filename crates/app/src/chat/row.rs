@@ -902,14 +902,14 @@ impl RowEnv {
             .into_any_element()
     }
 
-    fn reply_preview(&self, message: &ChatMessage, reply: &ChatReply) -> AnyElement {
+    fn reply_preview(&self, message: &Arc<ChatMessage>, reply: &ChatReply) -> AnyElement {
         let palette = &self.palette;
         let (name, color) = self.visible_identity(
             &reply.parent_user_name,
             &reply.parent_display_name,
             reply.parent_color.as_deref(),
         );
-        let reply_message = Arc::new(message.clone());
+        let reply_message = message.clone();
         let callbacks = self.callbacks.clone();
         let can_reply = self.quick_actions.reply_enabled && message.deleted_at.is_none();
         div()
