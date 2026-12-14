@@ -47,6 +47,34 @@ pub enum FollowedChannelListRow {
     },
 }
 
+fn compare_str_case_insensitive(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        for (l, r) in left.bytes().zip(right.bytes()) {
+            let ord = l.to_ascii_lowercase().cmp(&r.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+    }
+
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| left.cmp(right))
+}
+
+fn ascii_contains_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
 fn compare_followed_channel_rows(
     left: &FollowedChannelRow,
     right: &FollowedChannelRow,
@@ -63,10 +91,7 @@ fn compare_followed_channel_rows(
         return right.viewer_count.cmp(&left.viewer_count);
     }
 
-    left.display_name
-        .to_lowercase()
-        .cmp(&right.display_name.to_lowercase())
-        .then_with(|| left.display_name.cmp(&right.display_name))
+    compare_str_case_insensitive(&left.display_name, &right.display_name)
 }
 
 pub fn build_followed_channel_rows(
@@ -125,12 +150,27 @@ pub fn build_followed_channel_rows(
     rows
 }
 
-pub fn matches_followed_channel_query(row: &FollowedChannelRow, query: &str) -> bool {
-    let needle = normalize_channel_login(query);
+fn matches_normalized_query(
+    row: &FollowedChannelRow,
+    needle: &str,
+    needle_is_ascii: bool,
+) -> bool {
     if needle.is_empty() {
         return true;
     }
-    row.login.contains(&needle) || row.display_name.to_lowercase().contains(&needle)
+    if row.login.contains(needle) {
+        return true;
+    }
+    if needle_is_ascii && row.display_name.is_ascii() {
+        return ascii_contains_ignore_case(row.display_name.as_bytes(), needle.as_bytes());
+    }
+    row.display_name.to_lowercase().contains(needle)
+}
+
+pub fn matches_followed_channel_query(row: &FollowedChannelRow, query: &str) -> bool {
+    let needle = normalize_channel_login(query);
+    let needle_is_ascii = needle.is_ascii();
+    matches_normalized_query(row, &needle, needle_is_ascii)
 }
 
 pub fn filter_followed_channel_rows(
@@ -141,8 +181,9 @@ pub fn filter_followed_channel_rows(
     if needle.is_empty() {
         return rows.to_vec();
     }
+    let needle_is_ascii = needle.is_ascii();
     rows.iter()
-        .filter(|row| matches_followed_channel_query(row, &needle))
+        .filter(|row| matches_normalized_query(row, &needle, needle_is_ascii))
         .cloned()
         .collect()
 }
@@ -166,23 +207,42 @@ pub fn build_followed_channel_list_rows(
     rows: &[FollowedChannelRow],
     query: &str,
 ) -> Vec<FollowedChannelListRow> {
-    let filtered = filter_followed_channel_rows(rows, query);
-    let live: Vec<FollowedChannelRow> = filtered.iter().filter(|r| r.live).cloned().collect();
-    let offline: Vec<FollowedChannelRow> = filtered.iter().filter(|r| !r.live).cloned().collect();
-    let mut list = Vec::new();
     let needle = normalize_channel_login(query);
-    let has_exact_login = filtered.iter().any(|r| r.login == needle);
+    let needle_is_ascii = needle.is_ascii();
+    let mut live: Vec<&FollowedChannelRow> = Vec::new();
+    let mut offline: Vec<&FollowedChannelRow> = Vec::new();
+    let mut has_exact_login = false;
+
+    for row in rows {
+        if !matches_normalized_query(row, &needle, needle_is_ascii) {
+            continue;
+        }
+        if !needle.is_empty() && row.login == needle {
+            has_exact_login = true;
+        }
+        if row.live {
+            live.push(row);
+        } else {
+            offline.push(row);
+        }
+    }
+
     let add_row = if !needle.is_empty() && !has_exact_login {
         Some(FollowedChannelListRow::Add { login: needle })
     } else {
         None
     };
 
+    let mut list = Vec::with_capacity(
+        live.len() + offline.len() + usize::from(!live.is_empty()) + usize::from(!offline.is_empty()) + usize::from(add_row.is_some()),
+    );
+
     if live.is_empty()
         && offline.is_empty()
-        && let Some(ref add) = add_row
+        && let Some(add) = add_row
     {
-        list.push(add.clone());
+        list.push(add);
+        return list;
     }
 
     if !live.is_empty() {
@@ -191,7 +251,7 @@ pub fn build_followed_channel_list_rows(
             label: "Live",
             count: live.len(),
         });
-        for channel in &live {
+        for channel in live {
             list.push(FollowedChannelListRow::Channel(channel.clone()));
         }
     }
@@ -202,14 +262,12 @@ pub fn build_followed_channel_list_rows(
             label: "Offline",
             count: offline.len(),
         });
-        for channel in &offline {
+        for channel in offline {
             list.push(FollowedChannelListRow::Channel(channel.clone()));
         }
     }
 
-    if (!live.is_empty() || !offline.is_empty())
-        && let Some(add) = add_row
-    {
+    if let Some(add) = add_row {
         list.push(add);
     }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,11 +24,30 @@ pub fn find_nickname_by_login<'a>(
     entries: &'a [NicknameEntry],
     login: Option<&str>,
 ) -> Option<&'a str> {
-    let normalized = login?.trim().to_lowercase();
-    if normalized.is_empty() {
+    if entries.is_empty() {
+        return None;
+    }
+    let trimmed = login?.trim();
+    if trimmed.is_empty() {
         return None;
     }
 
+    if trimmed.is_ascii() {
+        let query_bytes = trimmed.as_bytes();
+        return entries
+            .iter()
+            .find(|entry| {
+                let entry_bytes = entry.login.as_bytes();
+                entry_bytes.len() == query_bytes.len()
+                    && entry_bytes
+                        .iter()
+                        .zip(query_bytes.iter())
+                        .all(|(&e, &q)| e == q.to_ascii_lowercase())
+            })
+            .map(|entry| entry.nickname.as_str());
+    }
+
+    let normalized = trimmed.to_lowercase();
     entries
         .iter()
         .find(|entry| entry.login == normalized)
@@ -140,11 +160,14 @@ impl NicknameStore {
     }
 
     pub fn get_nickname(&self, login: Option<&str>) -> Option<&str> {
-        let normalized = Self::normalize(login);
+        if self.nicknames.is_empty() {
+            return None;
+        }
+        let normalized = Self::normalize_cow(login?);
         if normalized.is_empty() {
             return None;
         }
-        self.nicknames.get(&normalized).map(String::as_str)
+        self.nicknames.get(normalized.as_ref()).map(String::as_str)
     }
 
     pub fn subscribe(
@@ -208,6 +231,15 @@ impl NicknameStore {
         match login {
             Some(value) => value.trim().to_lowercase(),
             None => String::new(),
+        }
+    }
+
+    fn normalize_cow(value: &str) -> Cow<'_, str> {
+        let trimmed = value.trim();
+        if trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(trimmed)
+        } else {
+            Cow::Owned(trimmed.to_lowercase())
         }
     }
 }

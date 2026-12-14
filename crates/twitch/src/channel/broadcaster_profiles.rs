@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use peepochat_model::TwitchUser;
 use serde::{Deserialize, Serialize};
@@ -16,8 +17,8 @@ pub struct BroadcasterProfileHint {
 
 #[derive(Debug, Clone, Default)]
 pub struct BroadcasterProfileCache {
-    by_id: HashMap<String, TwitchUser>,
-    by_login: HashMap<String, TwitchUser>,
+    by_id: HashMap<String, Arc<TwitchUser>>,
+    by_login: HashMap<String, Arc<TwitchUser>>,
 }
 
 impl BroadcasterProfileCache {
@@ -47,18 +48,20 @@ impl BroadcasterProfileCache {
     }
 
     pub fn remember_user(&mut self, user: TwitchUser) {
-        self.by_login
-            .insert(user.login.to_lowercase(), user.clone());
-        self.by_id.insert(user.id.clone(), user);
+        let login_key = user.login.to_lowercase();
+        let id_key = user.id.clone();
+        let shared = Arc::new(user);
+        self.by_login.insert(login_key, Arc::clone(&shared));
+        self.by_id.insert(id_key, shared);
     }
 
     pub fn get_by_id(&self, id: &str) -> Option<&TwitchUser> {
-        self.by_id.get(id)
+        self.by_id.get(id).map(Arc::as_ref)
     }
 
     pub fn get_by_login(&self, login: &str) -> Option<&TwitchUser> {
         let normalized = normalize_channel_login(login);
-        self.by_login.get(&normalized)
+        self.by_login.get(&normalized).map(Arc::as_ref)
     }
 
     pub fn seed_hints(&mut self, hints: &[BroadcasterProfileHint]) {
@@ -69,7 +72,7 @@ impl BroadcasterProfileCache {
 
             if let Some(existing) = self.by_login.get(&synthetic.login).cloned() {
                 if existing.profile_image_url.trim().is_empty() {
-                    let mut updated = existing;
+                    let mut updated = (*existing).clone();
                     updated.profile_image_url = synthetic.profile_image_url;
                     self.remember_user(updated);
                 }
@@ -144,16 +147,20 @@ impl BroadcasterProfileCache {
         let mut profiles: HashMap<String, TwitchUser> = self
             .by_id
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), (**v).clone()))
             .collect();
 
         let normalized_login = normalize_channel_login(channel_login);
-        let mut current = self.by_login.get(&normalized_login).cloned().or_else(|| {
-            profiles
-                .values()
-                .find(|user| user.login.eq_ignore_ascii_case(&normalized_login))
-                .cloned()
-        });
+        let mut current = self
+            .by_login
+            .get(&normalized_login)
+            .map(|u| (**u).clone())
+            .or_else(|| {
+                profiles
+                    .values()
+                    .find(|user| user.login.eq_ignore_ascii_case(&normalized_login))
+                    .cloned()
+            });
 
         if !current
             .as_ref()

@@ -229,12 +229,11 @@ pub struct EventSubNotification {
     pub channel_login: Option<String>,
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventSubEvent {
     Connected { session_id: String },
     Disconnected,
-    Notification(EventSubNotification),
+    Notification(Box<EventSubNotification>),
     AuthFailure,
 }
 
@@ -413,8 +412,8 @@ struct EventSubClientActor<T: EventSubTransportFactory> {
     sync_queued: bool,
     sync_auth_failure_emitted: bool,
 
-    seen_message_ids: HashSet<String>,
-    seen_message_id_order: VecDeque<String>,
+    seen_message_ids: HashSet<Arc<str>>,
+    seen_message_id_order: VecDeque<Arc<str>>,
 }
 
 impl<T: EventSubTransportFactory> EventSubClientActor<T> {
@@ -1019,7 +1018,7 @@ impl<T: EventSubTransportFactory> EventSubClientActor<T> {
             .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
             .map(|dt| dt.with_timezone(&Utc));
 
-        self.emit(EventSubEvent::Notification(EventSubNotification {
+        self.emit(EventSubEvent::Notification(Box::new(EventSubNotification {
             message_id,
             message_timestamp,
             subscription_type,
@@ -1028,7 +1027,7 @@ impl<T: EventSubTransportFactory> EventSubClientActor<T> {
             condition,
             event: event.clone(),
             channel_login,
-        }));
+        })));
     }
 
     fn handle_revocation(&mut self, payload: Option<&Value>) {
@@ -1460,8 +1459,9 @@ impl<T: EventSubTransportFactory> EventSubClientActor<T> {
     }
 
     fn remember_message_id(&mut self, message_id: String) {
-        self.seen_message_ids.insert(message_id.clone());
-        self.seen_message_id_order.push_back(message_id);
+        let shared: Arc<str> = Arc::from(message_id);
+        self.seen_message_ids.insert(Arc::clone(&shared));
+        self.seen_message_id_order.push_back(shared);
         while self.seen_message_id_order.len() > SEEN_MESSAGE_IDS_LIMIT {
             if let Some(oldest) = self.seen_message_id_order.pop_front() {
                 self.seen_message_ids.remove(&oldest);

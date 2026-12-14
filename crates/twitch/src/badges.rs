@@ -1,33 +1,40 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use peepochat_model::{Badge, ResolvedBadge, badge_key};
 
 use crate::helix::{ChatBadgeSet, HelixClient, HelixError};
 
-pub type BadgeCatalog = HashMap<String, ResolvedBadge>;
+pub type BadgeCatalog = HashMap<String, Arc<ResolvedBadge>>;
 
 pub fn create_empty_badge_catalog() -> BadgeCatalog {
     HashMap::new()
 }
 
 pub fn build_badge_catalog(sets: &[ChatBadgeSet]) -> BadgeCatalog {
-    let mut catalog = create_empty_badge_catalog();
+    let total: usize = sets.iter().map(|set| set.versions.len()).sum();
+    let mut catalog = HashMap::with_capacity(total);
     for set in sets {
         for version in &set.versions {
             catalog.insert(
                 badge_key(&set.set_id, &version.id),
-                version.to_resolved_badge(&set.set_id),
+                Arc::new(version.to_resolved_badge(&set.set_id)),
             );
         }
     }
+    catalog.shrink_to_fit();
     catalog
 }
 
 pub fn merge_badge_catalogs(global: &BadgeCatalog, channel: &BadgeCatalog) -> BadgeCatalog {
-    let mut merged = global.clone();
-    for (key, value) in channel {
-        merged.insert(key.clone(), value.clone());
+    let mut merged = HashMap::with_capacity(global.len() + channel.len());
+    for (key, value) in global {
+        merged.insert(key.clone(), Arc::clone(value));
     }
+    for (key, value) in channel {
+        merged.insert(key.clone(), Arc::clone(value));
+    }
+    merged.shrink_to_fit();
     merged
 }
 
@@ -37,7 +44,7 @@ pub fn resolve_message_badges<'a>(
 ) -> Vec<&'a ResolvedBadge> {
     badges
         .iter()
-        .filter_map(|badge| catalog.get(&badge.key()))
+        .filter_map(|badge| catalog.get(&badge.key()).map(Arc::as_ref))
         .collect()
 }
 
@@ -114,6 +121,14 @@ mod tests {
             merged.get(&badge_key("vip", "1")).map(|b| b.title.as_str()),
             Some("vip 1")
         );
+        assert!(Arc::ptr_eq(
+            merged.get(&badge_key("vip", "1")).unwrap(),
+            global.get(&badge_key("vip", "1")).unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            merged.get(&badge_key("subscriber", "0")).unwrap(),
+            channel.get(&badge_key("subscriber", "0")).unwrap(),
+        ));
     }
 
     #[test]
