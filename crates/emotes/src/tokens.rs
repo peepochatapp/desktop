@@ -210,8 +210,12 @@ pub fn tokenize_body(text: &str, emotes: &[Emote], gifs: &[ChatGif]) -> Vec<Body
         }
 
         match span {
-            MessageBodySpan::Gif { gif, .. } => tokens.push(BodyToken::Gif(gif.clone())),
-            MessageBodySpan::Emote { emote, .. } => tokens.push(BodyToken::Emote(emote.clone())),
+            MessageBodySpan::Gif { gif, .. } => {
+                tokens.push(BodyToken::Gif(Box::new(gif.clone())))
+            }
+            MessageBodySpan::Emote { emote, .. } => {
+                tokens.push(BodyToken::Emote(Box::new(emote.clone())))
+            }
         }
 
         last_idx = span_end;

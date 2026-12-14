@@ -200,7 +200,7 @@ mod tests {
             .map(|m| (m.id.as_str(), m.text.as_str()))
             .collect();
         assert_eq!(pairs, vec![("a", "hello"), ("b", "world")]);
-        assert_eq!(messages[0].channel, "room");
+        assert_eq!(&*messages[0].channel, "room");
         assert_eq!(messages[0].user_name, "alice");
         assert_eq!(messages[0].display_name, "Alice");
         assert_eq!(messages[0].user_id.as_deref(), Some("42"));

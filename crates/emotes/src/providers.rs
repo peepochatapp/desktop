@@ -487,9 +487,9 @@ fn map_bttv_emote(
         code: code.to_string(),
         provider: EmoteProvider::Bttv,
         image: EmoteImage {
-            url_1x: bttv_cdn_url(id, "1x"),
-            url_2x: Some(bttv_cdn_url(id, "2x")),
-            url_4x: Some(bttv_cdn_url(id, "3x")),
+            url_1x: bttv_cdn_url(id, "1x").into(),
+            url_2x: Some(bttv_cdn_url(id, "2x").into()),
+            url_4x: Some(bttv_cdn_url(id, "3x").into()),
             size_1x: size_if_positive(emote.width, emote.height),
         },
         zero_width: false,
@@ -625,9 +625,9 @@ fn map_ffz_emote(emote: &FfzEmotePayload) -> Option<CatalogEmote> {
         code: code.to_string(),
         provider: EmoteProvider::Ffz,
         image: EmoteImage {
-            url_1x,
-            url_2x,
-            url_4x,
+            url_1x: url_1x.into(),
+            url_2x: url_2x.map(Into::into),
+            url_4x: url_4x.map(Into::into),
             size_1x: size_if_positive(emote.width, emote.height),
         },
         zero_width: false,
@@ -747,9 +747,9 @@ fn build_seventv_image(host: &SevenTvHost) -> Option<EmoteImage> {
         });
 
     Some(EmoteImage {
-        url_1x,
-        url_2x,
-        url_4x,
+        url_1x: url_1x.into(),
+        url_2x: url_2x.map(Into::into),
+        url_4x: url_4x.map(Into::into),
         size_1x,
     })
 }
@@ -1645,7 +1645,7 @@ mod tests {
 
         assert_eq!(emotes[0].code, "SourPls");
         assert_eq!(
-            emotes[0].image.url_1x,
+            &*emotes[0].image.url_1x,
             "https://cdn.betterttv.net/emote/55028cd2135896936880fdd7/1x.webp"
         );
         assert_eq!(
@@ -1729,7 +1729,7 @@ mod tests {
         assert_eq!(emotes.len(), 1);
         assert_eq!(emotes[0].code, "CatBag");
         assert_eq!(
-            emotes[0].image.url_1x,
+            &*emotes[0].image.url_1x,
             "https://cdn.frankerfacez.com/emote/25927/animated/1.webp"
         );
         assert_eq!(
@@ -1819,7 +1819,7 @@ mod tests {
         assert!(!emote.listed);
         assert_eq!(emote.animated, Some(true));
         assert_eq!(emote.aliases, vec!["hazmat"]);
-        assert_eq!(emote.image.url_1x, "https://cdn.7tv.app/emote/e1/1x.webp");
+        assert_eq!(&*emote.image.url_1x, "https://cdn.7tv.app/emote/e1/1x.webp");
         assert_eq!(
             emote.image.url_2x.as_deref(),
             Some("https://cdn.7tv.app/emote/e1/2x.webp")
@@ -2298,7 +2298,7 @@ mod tests {
         let parsed = parse_seventv_emote_set_response(avif_only).unwrap();
         assert_eq!(parsed.emotes.len(), 1);
         assert_eq!(
-            parsed.emotes[0].image.url_1x,
+            &*parsed.emotes[0].image.url_1x,
             "https://cdn.7tv.app/emote/a1/1x.webp"
         );
         assert_eq!(

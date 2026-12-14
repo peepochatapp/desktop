@@ -79,9 +79,9 @@ pub fn build_sync_channels_key(channel_logins: &[String]) -> String {
 pub fn self_state_from_message(message: &ChatMessage) -> SelfChatState {
     SelfChatState {
         channel: normalize_login(&message.channel),
-        room_id: message.room_id.clone(),
+        room_id: message.room_id.as_deref().map(str::to_owned),
         display_name: message.display_name.clone(),
-        color: message.color.clone(),
+        color: message.color.as_deref().map(str::to_owned),
         badges: message.badges.clone(),
         is_broadcaster: message.flags.is_broadcaster,
         is_moderator: message.flags.is_moderator,

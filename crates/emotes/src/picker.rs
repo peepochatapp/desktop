@@ -1337,7 +1337,7 @@ mod tests {
             code: "WidePeepo".to_string(),
             provider: EmoteProvider::SevenTv,
             image: EmoteImage {
-                url_1x: "https://cdn.7tv.app/emote/7c/1x.webp".to_string(),
+                url_1x: "https://cdn.7tv.app/emote/7c/1x.webp".into(),
                 url_2x: None,
                 url_4x: None,
                 size_1x: Some(ImageSize {

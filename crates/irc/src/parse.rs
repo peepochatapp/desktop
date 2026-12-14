@@ -3,7 +3,7 @@ use peepochat_model::{
     Badge, ChatEvent, ChatGif, ChatMessage, ChatModesPatch, ChatReply, ClearChatEvent,
     ClearMessageEvent, Emote, EmoteImage, EmoteProvider, ImageSize, MessageFlags, ModActionKind,
     NoticeActor, RoomStateUpdate, SelfChatState, SystemEventKind, SystemLevel, SystemMessage,
-    Timestamp, normalize_login,
+    Timestamp, intern_channel, intern_color, intern_room_id, normalize_login,
 };
 
 use crate::line::{IrcMessage, decode_tag_value};
@@ -12,13 +12,14 @@ use crate::positions::code_point_range_to_byte_range;
 pub fn build_twitch_emote_image(emote_id: &str) -> EmoteImage {
     let encoded = percent_encode_segment(emote_id);
     EmoteImage {
-        url_1x: format!("https://static-cdn.jtvnw.net/emoticons/v2/{encoded}/default/dark/1.0"),
-        url_2x: Some(format!(
-            "https://static-cdn.jtvnw.net/emoticons/v2/{encoded}/default/dark/2.0"
-        )),
-        url_4x: Some(format!(
-            "https://static-cdn.jtvnw.net/emoticons/v2/{encoded}/default/dark/3.0"
-        )),
+        url_1x: format!("https://static-cdn.jtvnw.net/emoticons/v2/{encoded}/default/dark/1.0")
+            .into(),
+        url_2x: Some(
+            format!("https://static-cdn.jtvnw.net/emoticons/v2/{encoded}/default/dark/2.0").into(),
+        ),
+        url_4x: Some(
+            format!("https://static-cdn.jtvnw.net/emoticons/v2/{encoded}/default/dark/3.0").into(),
+        ),
         size_1x: Some(ImageSize {
             width: 28,
             height: 28,
@@ -119,16 +120,13 @@ pub fn parse_badges_tag(raw: &str) -> Vec<Badge> {
             if set.is_empty() {
                 return None;
             }
-            Some(Badge {
-                set: set.to_owned(),
-                version: version.to_owned(),
-            })
+            Some(Badge::interned(set, version))
         })
         .collect()
 }
 
 struct SharedChatSource {
-    source_room_id: Option<String>,
+    source_room_id: Option<std::sync::Arc<str>>,
     badges: Vec<Badge>,
     badge_info: Vec<Badge>,
 }
@@ -152,7 +150,7 @@ fn resolve_shared_chat_source(message: &IrcMessage, room_id: Option<&str>) -> Sh
     let source_badge_info = parse_badges_tag(message.tag("source-badge-info").unwrap_or(""));
 
     SharedChatSource {
-        source_room_id: Some(source_room_id.to_owned()),
+        source_room_id: Some(intern_room_id(source_room_id)),
         badges: if !source_badges.is_empty() {
             source_badges
         } else {
@@ -375,7 +373,7 @@ pub fn parse_privmsg(message: &IrcMessage, now: Timestamp) -> Option<ChatMessage
     }
 
     let user_name = message.nick()?.to_owned();
-    let channel = message.channel()?.to_owned();
+    let channel = intern_channel(message.channel()?);
     let raw_body = message_body(message);
 
     let (text, is_action) = if let Some(inner) = raw_body
@@ -387,24 +385,33 @@ pub fn parse_privmsg(message: &IrcMessage, now: Timestamp) -> Option<ChatMessage
         (raw_body, false)
     };
 
-    let room_id = non_empty_tag(message, "room-id");
+    let room_id = message
+        .tag("room-id")
+        .filter(|value| !value.is_empty())
+        .map(intern_room_id);
     let source = resolve_shared_chat_source(message, room_id.as_deref());
     let emotes = parse_emotes_tag(message.tag("emotes").unwrap_or(""), &text);
     let gifs = parse_gifs_tag_unescaped(message.tag("gifs").unwrap_or(""), &text);
 
     let display_name = non_empty_tag(message, "display-name").unwrap_or_else(|| user_name.clone());
-    let color = non_empty_tag(message, "color");
+    let color = message
+        .tag("color")
+        .filter(|value| !value.is_empty())
+        .map(intern_color);
     let id = non_empty_tag(message, "id")
         .unwrap_or_else(|| stable_message_id(&channel, &user_name, &text, now));
     let user_id = non_empty_tag(message, "user-id");
-    let reply = parse_reply_tag(message);
+    let reply = parse_reply_tag(message).map(Box::new);
     let received_at = parse_message_received_at(message, now);
     let from_other_room = source.source_room_id.is_some();
 
     let flags = MessageFlags {
-        is_broadcaster: source.badges.iter().any(|badge| badge.set == "broadcaster"),
+        is_broadcaster: source
+            .badges
+            .iter()
+            .any(|badge| &*badge.set == "broadcaster"),
         is_moderator: if from_other_room {
-            source.badges.iter().any(|badge| badge.set == "moderator")
+            source.badges.iter().any(|badge| &*badge.set == "moderator")
         } else {
             message.tag("mod") == Some("1")
         },
@@ -412,12 +419,12 @@ pub fn parse_privmsg(message: &IrcMessage, now: Timestamp) -> Option<ChatMessage
             source
                 .badges
                 .iter()
-                .any(|badge| badge.set == "subscriber" || badge.set == "founder")
+                .any(|badge| &*badge.set == "subscriber" || &*badge.set == "founder")
         } else {
             message.tag("subscriber") == Some("1")
         },
         is_vip: if from_other_room {
-            source.badges.iter().any(|badge| badge.set == "vip")
+            source.badges.iter().any(|badge| &*badge.set == "vip")
         } else {
             message.tag("vip").is_some()
         },
@@ -425,7 +432,7 @@ pub fn parse_privmsg(message: &IrcMessage, now: Timestamp) -> Option<ChatMessage
         is_action,
     };
 
-    Some(ChatMessage {
+    let mut chat_message = ChatMessage {
         id,
         channel,
         room_id,
@@ -444,7 +451,9 @@ pub fn parse_privmsg(message: &IrcMessage, now: Timestamp) -> Option<ChatMessage
         bits: parse_optional_u64(message.tag("bits")),
         deleted_at: None,
         flags,
-    })
+    };
+    chat_message.shrink_to_fit();
+    Some(chat_message)
 }
 
 pub fn parse_clearmsg(message: &IrcMessage) -> Option<ClearMessageEvent> {
@@ -573,10 +582,10 @@ pub fn parse_userstate(message: &IrcMessage) -> Option<SelfChatState> {
         room_id: non_empty_tag(message, "room-id"),
         display_name: message.tag("display-name").unwrap_or("").to_owned(),
         color: non_empty_tag(message, "color"),
-        is_broadcaster: badges.iter().any(|badge| badge.set == "broadcaster"),
+        is_broadcaster: badges.iter().any(|badge| &*badge.set == "broadcaster"),
         is_moderator: message.tag("mod") == Some("1"),
         is_subscriber: message.tag("subscriber") == Some("1"),
-        is_vip: badges.iter().any(|badge| badge.set == "vip"),
+        is_vip: badges.iter().any(|badge| &*badge.set == "vip"),
         badges,
     })
 }
@@ -1119,14 +1128,14 @@ mod tests {
             msg,
             ChatMessage {
                 id: "b3f5c7a9-1111-2222-3333-444455556666".to_owned(),
-                channel: "forsen".to_owned(),
-                room_id: Some("22484632".to_owned()),
+                channel: "forsen".into(),
+                room_id: Some("22484632".into()),
                 source_room_id: None,
                 user_id: Some("12345".to_owned()),
                 user_name: "coolguy".to_owned(),
                 display_name: "CoolGuy".to_owned(),
                 text: "hello chat".to_owned(),
-                color: Some("#1E90FF".to_owned()),
+                color: Some("#1E90FF".into()),
                 received_at: ts(TMI_TS),
                 badges: vec![Badge::new("moderator", "1"), Badge::new("subscriber", "12")],
                 badge_info: vec![Badge::new("subscriber", "14")],
@@ -1231,7 +1240,7 @@ mod tests {
         assert_eq!(msg.emotes[0].provider, EmoteProvider::Twitch);
         assert_eq!(msg.emotes[0].image, build_twitch_emote_image("25"));
         assert_eq!(
-            msg.emotes[0].image.url_1x,
+            &*msg.emotes[0].image.url_1x,
             "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0"
         );
         assert_eq!(
@@ -1272,8 +1281,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            msg.reply,
-            Some(ChatReply {
+            msg.reply.as_deref(),
+            Some(&ChatReply {
                 parent_message_id: "parent-id".to_owned(),
                 thread_root_message_id: "root-id".to_owned(),
                 parent_display_name: "Parent".to_owned(),

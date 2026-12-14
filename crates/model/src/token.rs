@@ -9,6 +9,23 @@ pub enum BodyToken {
     Text(Range<usize>),
     Mention(Range<usize>),
     Url { range: Range<usize>, url: String },
-    Emote(Emote),
-    Gif(ChatGif),
+    Emote(Box<Emote>),
+    Gif(Box<ChatGif>),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+
+    use super::BodyToken;
+    use crate::{Badge, ChatMessage, Emote, EmoteImage};
+
+    #[test]
+    fn keeps_compact_in_memory_layouts() {
+        assert!(size_of::<BodyToken>() <= 48);
+        assert!(size_of::<EmoteImage>() <= 64);
+        assert!(size_of::<Badge>() <= 32);
+        assert!(size_of::<Emote>() <= 168);
+        assert!(size_of::<ChatMessage>() <= 344);
+    }
 }

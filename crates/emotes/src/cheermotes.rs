@@ -189,9 +189,9 @@ fn pick_cheermote_image(map: &BTreeMap<String, String>) -> Option<(String, Emote
     let url_4x = map.get("4").filter(|value| !value.is_empty()).cloned();
 
     let image = EmoteImage {
-        url_1x: url_1x.clone(),
-        url_2x,
-        url_4x,
+        url_1x: url_1x.clone().into(),
+        url_2x: url_2x.map(Into::into),
+        url_4x: url_4x.map(Into::into),
         size_1x: None,
     };
 
@@ -347,11 +347,11 @@ fn cheermote_to_emote(emote: &Emote, matched: &CheermoteMatch) -> Emote {
         provider: EmoteProvider::Twitch,
         image: matched.preferred_image(),
         range: emote.range.clone(),
-        cheermote: Some(CheermoteMeta {
+        cheermote: Some(Box::new(CheermoteMeta {
             prefix: matched.prefix.clone(),
             amount: matched.amount,
             color: matched.color.clone(),
-        }),
+        })),
         overlays: emote.overlays.clone(),
     }
 }
@@ -363,11 +363,11 @@ fn create_cheermote_emote(matched: &CheermoteMatch, range: Range<usize>, code: S
         provider: EmoteProvider::Twitch,
         image: matched.preferred_image(),
         range,
-        cheermote: Some(CheermoteMeta {
+        cheermote: Some(Box::new(CheermoteMeta {
             prefix: matched.prefix.clone(),
             amount: matched.amount,
             color: matched.color.clone(),
-        }),
+        })),
         overlays: Vec::new(),
     }
 }
@@ -552,8 +552,8 @@ mod tests {
         assert_eq!(result[0].code, "Cheer100");
         assert_eq!(result[0].range, cheer100_start..(cheer100_start + 8));
         assert_eq!(
-            result[0].cheermote,
-            Some(CheermoteMeta {
+            result[0].cheermote.as_deref(),
+            Some(&CheermoteMeta {
                 prefix: "Cheer".to_string(),
                 amount: 100,
                 color: "#9c3ee8".to_string(),
@@ -570,8 +570,8 @@ mod tests {
         assert_eq!(result[2].code, "cheer1");
         assert_eq!(result[2].range, cheer1_start..(cheer1_start + 6));
         assert_eq!(
-            result[2].cheermote,
-            Some(CheermoteMeta {
+            result[2].cheermote.as_deref(),
+            Some(&CheermoteMeta {
                 prefix: "Cheer".to_string(),
                 amount: 1,
                 color: "#979797".to_string(),

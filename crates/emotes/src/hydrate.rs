@@ -346,13 +346,9 @@ mod tests {
         let mut upgraded =
             (*make_catalog_emote("25", "Kappa", EmoteProvider::Twitch, false)).clone();
         upgraded.image = EmoteImage {
-            url_1x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0".to_string(),
-            url_2x: Some(
-                "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".to_string(),
-            ),
-            url_4x: Some(
-                "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0".to_string(),
-            ),
+            url_1x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0".into(),
+            url_2x: Some("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".into()),
+            url_4x: Some("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0".into()),
             size_1x: None,
         };
 
@@ -386,8 +382,8 @@ mod tests {
 
         let mut msg = ChatMessage {
             id: "m1".to_string(),
-            channel: "forsen".to_string(),
-            room_id: Some("1".to_string()),
+            channel: "forsen".into(),
+            room_id: Some("1".into()),
             source_room_id: None,
             user_id: None,
             user_name: "u".to_string(),
