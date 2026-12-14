@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
-use peepochat_model::{CatalogEmote, ChatMessage, Emote, EmoteProvider, SystemMessage};
+use peepochat_model::{ChatMessage, Emote, EmoteProvider, SystemMessage};
 
 use crate::catalog::EmoteCatalog;
 use crate::cheermotes::{CheermoteCatalog, hydrate_cheermotes};
@@ -107,25 +106,11 @@ pub fn hydrate_message_emotes(
     let mut emotes = hydrate_cheermotes(text, twitch_emotes, options.bits, cheermote_catalog);
     upgrade_twitch_emote_images(&mut emotes, catalog);
 
-    if catalog.third_party_len() > 0 {
-        emotes = merge_emotes_from_lookup(
+    if !catalog.is_empty() {
+        emotes = merge_catalog_emotes(
             text,
             emotes,
-            |code| catalog.get_third_party(code),
-            options.reserved_ranges,
-            options.zero_width_enabled,
-        );
-    }
-
-    if catalog.twitch_len() > 0 {
-        emotes = merge_emotes_from_lookup(
-            text,
-            emotes,
-            |code| {
-                catalog
-                    .get_twitch_by_code(code)
-                    .filter(|entry| entry.provider == EmoteProvider::Twitch)
-            },
+            catalog,
             options.reserved_ranges,
             options.zero_width_enabled,
         );
@@ -218,43 +203,14 @@ fn upgrade_twitch_emote_images(emotes: &mut [Emote], catalog: &EmoteCatalog) {
     }
 }
 
-fn merge_emotes_from_lookup<'a, F>(
+fn merge_catalog_emotes(
     text: &str,
     existing: Vec<Emote>,
-    lookup: F,
+    catalog: &EmoteCatalog,
     reserved_ranges: &[Range<usize>],
     zero_width_enabled: bool,
-) -> Vec<Emote>
-where
-    F: Fn(&str) -> Option<&'a Arc<CatalogEmote>>,
-{
-    if existing.is_empty() && reserved_ranges.is_empty() {
-        let mut result: Vec<Emote> = Vec::new();
-        let mut last_emote_index: Option<usize> = None;
-
-        for (start, end, code) in NonWhitespaceSpans::new(text) {
-            let Some(entry) = lookup(code) else {
-                last_emote_index = None;
-                continue;
-            };
-
-            let is_zero_width = entry.provider == EmoteProvider::SevenTv && entry.zero_width;
-            if is_zero_width
-                && zero_width_enabled
-                && let Some(target_idx) = last_emote_index
-            {
-                result[target_idx].overlays.push(entry.to_emote(start..end));
-                continue;
-            }
-
-            let new_index = result.len();
-            result.push(entry.to_emote(start..end));
-            last_emote_index = Some(new_index);
-        }
-
-        return result;
-    }
-
+) -> Vec<Emote> {
+    let has_existing = !existing.is_empty();
     let mut existing_by_range: HashMap<(usize, usize), usize> =
         HashMap::with_capacity(existing.len());
     let mut all_ranges: Vec<Range<usize>> =
@@ -290,7 +246,11 @@ where
             continue;
         }
 
-        let Some(entry) = lookup(code) else {
+        let Some(entry) = catalog.get_third_party(code) else {
+            if let Some(twitch) = catalog.get_twitch_by_code(code) {
+                result.push(twitch.to_emote(start..end));
+                changed = true;
+            }
             last_emote_index = None;
             continue;
         };
@@ -301,19 +261,17 @@ where
             && let Some(target_idx) = last_emote_index
         {
             result[target_idx].overlays.push(entry.to_emote(start..end));
-            existing_by_range.insert((start, end), target_idx);
             changed = true;
             continue;
         }
 
         let new_index = result.len();
         result.push(entry.to_emote(start..end));
-        existing_by_range.insert((start, end), new_index);
         last_emote_index = Some(new_index);
         changed = true;
     }
 
-    if changed {
+    if has_existing && changed {
         result.sort_by_key(|emote| emote.range.start);
     }
 
@@ -344,10 +302,12 @@ fn normalize_ranges(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use peepochat_model::CatalogEmote;
     use peepochat_model::{
         ChatGif, EmoteImage, MessageFlags, SystemEventKind, SystemLevel, SystemMessage,
     };
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     use crate::catalog::{ThirdPartyEmoteSets, ThirdPartyProviderEmotes};
     use crate::providers::ThirdPartyEmoteFetchOptions;
@@ -571,6 +531,31 @@ mod tests {
             &catalog,
             &HydrateOptions::default()
         ));
+    }
+
+    #[test]
+    fn only_tagged_twitch_emotes_can_receive_overlays_during_lookup() {
+        let twitch = make_catalog_emote("25", "Kappa", EmoteProvider::Twitch, false);
+        let overlay = make_catalog_emote("zw", "Rain", EmoteProvider::SevenTv, true);
+        let catalog = EmoteCatalog::from_sets_and_twitch(
+            &ThirdPartyEmoteSets {
+                seventv: ThirdPartyProviderEmotes {
+                    channel: vec![overlay],
+                    global: vec![],
+                },
+                ..Default::default()
+            },
+            std::slice::from_ref(&twitch),
+            &ThirdPartyEmoteFetchOptions::default(),
+        );
+        let text = "😀 Kappa Rain Kappa Rain";
+        let tagged = twitch.to_emote(5..10);
+        let result = hydrate_message_emotes(text, &[tagged], &catalog, &HydrateOptions::default());
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].overlays[0].range, 11..15);
+        assert_eq!(result[1].range, 16..21);
+        assert!(result[1].overlays.is_empty());
+        assert_eq!(result[2].range, 22..26);
     }
 
     #[test]
