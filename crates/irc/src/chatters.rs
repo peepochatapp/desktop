@@ -145,6 +145,12 @@ impl ChatterIndex {
 
             self.order.insert(seq, slot);
         } else {
+            if self.len() == self.cap
+                && let Some((_, &oldest)) = self.order.first_key_value()
+            {
+                self.remove_slot(oldest);
+            }
+
             let display_name = display_name_str.to_owned();
             let login_owned = login.into_owned();
             let user_id = user_id_str.map(str::to_owned);
@@ -161,7 +167,6 @@ impl ChatterIndex {
             }
             self.order.insert(seq, slot);
             self.by_login.insert(login_owned, slot);
-            self.evict_excess();
         }
     }
 
@@ -313,25 +318,6 @@ impl ChatterIndex {
                 && self.by_user_id.get(uid).copied() == Some(slot)
             {
                 self.by_user_id.remove(uid);
-            }
-        }
-    }
-
-    fn evict_excess(&mut self) {
-        while self.by_login.len() > self.cap {
-            let Some((_, oldest_slot)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(removed) = self.entries[oldest_slot].take() {
-                self.free_slots.push(oldest_slot);
-                if self.by_login.get(&removed.login).copied() == Some(oldest_slot) {
-                    self.by_login.remove(&removed.login);
-                }
-                if let Some(ref uid) = removed.user_id
-                    && self.by_user_id.get(uid).copied() == Some(oldest_slot)
-                {
-                    self.by_user_id.remove(uid);
-                }
             }
         }
     }
@@ -995,7 +981,7 @@ mod tests {
         }
 
         assert_eq!(index.len(), 4);
-        assert!(index.entries.len() <= 5);
+        assert_eq!(index.entries.len(), 4);
         assert_eq!(index.by_login.len(), 4);
         assert_eq!(index.by_user_id.len(), 4);
         assert_eq!(index.order.len(), 4);
