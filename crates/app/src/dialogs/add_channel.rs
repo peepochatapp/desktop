@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
@@ -245,15 +245,15 @@ impl AddChannelDialog {
         };
         let key = followed_channel_list_row_key(&row);
         let active = self.active.as_deref() == Some(key.as_str());
-        let added: HashSet<String> = self
-            .session
-            .read(cx)
-            .config()
-            .twitch
-            .channels
-            .iter()
-            .map(|channel| channel.login.clone())
-            .collect();
+        let is_added = |login: &str, cx: &Context<Self>| {
+            self.session
+                .read(cx)
+                .config()
+                .twitch
+                .channels
+                .iter()
+                .any(|channel| channel.login == login)
+        };
         let is_last = index + 1 == self.rows.len();
         let row_shell = |id: String| {
             let hover_key = key.clone();
@@ -365,11 +365,11 @@ impl AddChannelDialog {
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!("Add {login}")),
                     )
-                    .when(active, |this| this.child(action(added.contains(&login))))
+                    .when(active, |this| this.child(action(is_added(&login, cx))))
                     .into_any_element()
             }
             FollowedChannelListRow::Channel(channel) => {
-                let is_added = added.contains(&channel.login);
+                let is_added = is_added(&channel.login, cx);
                 let click_login = channel.login.clone();
                 let avatar = self.avatars.get(&channel.login).cloned();
                 let game = channel.game_name.trim().to_owned();
