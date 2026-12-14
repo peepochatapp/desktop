@@ -809,7 +809,16 @@ impl Session {
             .map(|channel| channel.login.clone())
             .collect();
         let desired_set: HashSet<&String> = desired.iter().collect();
+        let departed_room_ids: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(login, _)| !desired_set.contains(login))
+            .filter_map(|(_, room)| room.read(cx).room_id.clone())
+            .collect();
         self.rooms.retain(|login, _| desired_set.contains(login));
+        for room_id in &departed_room_ids {
+            self.release_room_emotes(room_id, cx);
+        }
         self.room_assets
             .retain(|login, _| desired_set.contains(login));
         self.last_sent_at
@@ -845,6 +854,16 @@ impl Session {
             self.request_recent_messages(&login, startup, cx);
         }
         self.sync_eventsub(cx);
+    }
+
+    fn release_room_emotes(&self, room_id: &str, cx: &App) {
+        let in_use = self
+            .rooms
+            .values()
+            .any(|room| room.read(cx).room_id.as_deref() == Some(room_id));
+        if !in_use {
+            self.emote_service.clear_room_cache(room_id);
+        }
     }
 
     fn handle_room_event(&mut self, login: &str, event: &RoomEvent, cx: &mut Context<Self>) {
@@ -1409,6 +1428,7 @@ impl Session {
                         assets.third_party = Some(Arc::new(room_emotes));
                     }
                     session.rebuild_room_catalog(&login, cx);
+                    session.release_room_emotes(&room_id, cx);
                 });
             }
             if let Some(task) = helix_assets
@@ -2951,5 +2971,80 @@ mod tests {
             let after = session.room("alpha").unwrap().read(cx).picker_revision;
             assert!(after > before);
         });
+    }
+
+    #[gpui_kit::test]
+    fn removing_a_channel_releases_its_third_party_emote_cache(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use peepochat_emotes::providers::{
+            BoxFuture, HttpResponse, HttpTransport, ProviderError, ThirdPartyEmoteFetchOptions,
+            ThirdPartyEmoteService,
+        };
+
+        struct Counting(Arc<AtomicUsize>);
+
+        impl HttpTransport for Counting {
+            fn get(&self, _: String) -> BoxFuture<'_, Result<HttpResponse, ProviderError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 404,
+                        body: String::new(),
+                    })
+                })
+            }
+        }
+
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = create_default_config();
+        config.twitch.channels = vec![
+            peepochat_config::create_twitch_channel("alpha", None, None),
+            peepochat_config::create_twitch_channel("beta", None, None),
+        ];
+        let session = cx.update(|cx| Session::offline(dir.path().into(), config, cx));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let service = ThirdPartyEmoteService::with_transport(Arc::new(Counting(requests.clone())));
+        session.update(cx, |session, cx| {
+            session.emote_service = service.clone();
+            for (login, room_id) in [("alpha", "100"), ("beta", "200")] {
+                session
+                    .room(login)
+                    .unwrap()
+                    .update(cx, |room, _| room.room_id = Some(room_id.into()));
+            }
+        });
+        let load = |room_id: &'static str| {
+            let service = service.clone();
+            futures::executor::block_on(runtime::spawn(async move {
+                service
+                    .load_room(room_id, &ThirdPartyEmoteFetchOptions::default())
+                    .await
+            }))
+            .unwrap();
+        };
+
+        load("100");
+        load("200");
+        let warmed = requests.load(Ordering::SeqCst);
+        assert!(warmed > 0);
+        load("100");
+        load("200");
+        assert_eq!(requests.load(Ordering::SeqCst), warmed);
+
+        session.update(cx, |session, cx| {
+            session.update_config(cx, |config| {
+                let mut next = config.clone();
+                next.twitch
+                    .channels
+                    .retain(|channel| channel.login != "alpha");
+                next
+            })
+        });
+        load("200");
+        assert_eq!(requests.load(Ordering::SeqCst), warmed);
+        load("100");
+        assert!(requests.load(Ordering::SeqCst) > warmed);
     }
 }
