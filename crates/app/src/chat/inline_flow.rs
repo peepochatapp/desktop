@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
@@ -180,10 +181,9 @@ impl From<Atom> for FlowItem {
     }
 }
 
-#[derive(Clone)]
 struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    run: TextRun,
     font_size: Pixels,
     line_height: Pixels,
     nowrap: bool,
@@ -195,7 +195,6 @@ struct AtomMeasure {
     outer_height: Pixels,
 }
 
-#[derive(Clone)]
 enum MeasureItem {
     Text(TextMeasure),
     Atom(AtomMeasure),
@@ -269,11 +268,12 @@ struct Line {
     extent: VerticalExtent,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 struct FlowLayout {
     width: Pixels,
     lines: Vec<Line>,
     height: Pixels,
+    shaped_items: Vec<Option<ShapedLine>>,
 }
 
 pub struct FlowShared {
@@ -316,6 +316,13 @@ pub fn inline_flow(
     }
 }
 
+fn tabular_numbers_features() -> FontFeatures {
+    static TABULAR_NUMBERS: OnceLock<FontFeatures> = OnceLock::new();
+    TABULAR_NUMBERS
+        .get_or_init(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
+}
+
 impl InlineFlow {
     pub fn items(mut self, items: impl IntoIterator<Item = FlowItem>) -> Self {
         self.items.extend(items);
@@ -327,7 +334,7 @@ impl InlineFlow {
         self
     }
 
-    fn copy_offsets(&self) -> (String, Vec<usize>) {
+    fn copy_offsets(&self) -> (SharedString, Vec<usize>) {
         let mut text = String::new();
         let mut starts = Vec::with_capacity(self.items.len());
         for item in &self.items {
@@ -337,25 +344,25 @@ impl InlineFlow {
                 FlowItem::Atom(atom) => text.push_str(&atom.copy_text),
             }
         }
-        (text, starts)
+        (text.into(), starts)
     }
 
-    fn text_runs(&self, span: &TextSpan, hovered: bool) -> Vec<TextRun> {
+    fn text_run(&self, span: &TextSpan, hovered: bool, len: usize) -> TextRun {
         let mut run_font = font(self.font_family.clone());
         run_font.weight = span.weight;
         if span.italic {
             run_font.style = FontStyle::Italic;
         }
         if span.tabular_numbers {
-            run_font.features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+            run_font.features = tabular_numbers_features();
         }
         let color = match (hovered, span.hover_color) {
             (true, Some(color)) => color,
             _ => span.color,
         };
         let underline = span.underline || (hovered && span.hover_underline);
-        vec![TextRun {
-            len: span.text.len(),
+        TextRun {
+            len,
             font: run_font,
             color,
             background_color: span.background,
@@ -368,11 +375,12 @@ impl InlineFlow {
                 thickness: px(1.),
                 color: Some(color),
             }),
-        }]
+        }
     }
 }
 
 pub struct FlowPrepaint {
+    clipped: bool,
     layout: FlowLayout,
     hitboxes: Vec<(usize, Hitbox)>,
     text_hitbox: Option<Hitbox>,
@@ -403,7 +411,7 @@ impl Element for InlineFlow {
             .map(|item| match item {
                 FlowItem::Text(span) => MeasureItem::Text(TextMeasure {
                     text: span.text.clone(),
-                    runs: self.text_runs(span, false),
+                    run: self.text_run(span, false, span.text.len()),
                     font_size: span.font_size.unwrap_or(self.font_size),
                     line_height: span.line_height.unwrap_or(self.line_height),
                     nowrap: span.nowrap,
@@ -447,9 +455,18 @@ impl Element for InlineFlow {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        if bounds.intersect(&window.content_mask().bounds).is_empty() {
+            return FlowPrepaint {
+                clipped: true,
+                layout: FlowLayout::default(),
+                hitboxes: Vec::new(),
+                text_hitbox: None,
+            };
+        }
         let layout = {
             let mut state = shared.borrow_mut();
-            ensure_layout(&mut state, bounds.size.width, window, cx).clone()
+            let _ = ensure_layout(&mut state, bounds.size.width, window, cx);
+            state.layout.take().unwrap_or_default()
         };
         let text_hitbox = self
             .selectable
@@ -495,6 +512,7 @@ impl Element for InlineFlow {
             }
         }
         FlowPrepaint {
+            clipped: false,
             layout,
             hitboxes,
             text_hitbox,
@@ -511,26 +529,29 @@ impl Element for InlineFlow {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let hovered_items: Vec<usize> = prepaint
-            .hitboxes
-            .iter()
-            .filter(|(_, hitbox)| hitbox.is_hovered(window))
-            .map(|(item, _)| *item)
-            .collect();
+        if prepaint.clipped {
+            return;
+        }
 
-        let (copy_text, starts) = self.copy_offsets();
-        let selected = self.selectable.as_ref().and_then(|selectable| {
+        let selectable = self.selectable.as_ref();
+        let copy_info = selectable.map(|_| self.copy_offsets());
+        let selected = selectable.and_then(|selectable| {
+            let len = copy_info.as_ref().map_or(0, |(text, _)| text.len());
             selectable
                 .selection
-                .range_for(&selectable.row, selectable.flow, copy_text.len())
+                .range_for(&selectable.row, selectable.flow, len)
         });
-        let highlight = self.selectable.as_ref().map(|selectable| selectable.color);
-        let mut geometry_lines = Vec::with_capacity(prepaint.layout.lines.len());
+        let highlight = selectable.map(|selectable| selectable.color);
+        let mut geometry_lines = selectable
+            .map(|_| Vec::with_capacity(prepaint.layout.lines.len()))
+            .unwrap_or_default();
 
         for line in &prepaint.layout.lines {
             let line_top = bounds.origin.y + line.top;
             let line_bottom = line_top + line.height;
-            let mut geometry_fragments = Vec::with_capacity(line.fragments.len());
+            let mut geometry_fragments = selectable
+                .map(|_| Vec::with_capacity(line.fragments.len()))
+                .unwrap_or_default();
             for fragment in &line.fragments {
                 let left = bounds.origin.x + fragment.x;
                 let right = left + fragment.width;
@@ -539,21 +560,42 @@ impl Element for InlineFlow {
                         let FlowItem::Text(span) = &self.items[*item] else {
                             continue;
                         };
-                        let hovered = hovered_items.contains(item);
-                        let font_size = span.font_size.unwrap_or(self.font_size);
-                        let text: SharedString = if range.start == 0 && range.end == span.text.len()
+                        let hovered = !prepaint.hitboxes.is_empty()
+                            && prepaint.hitboxes.iter().any(|(hit_item, hitbox)| {
+                                hit_item == item && hitbox.is_hovered(window)
+                            });
+                        let restyle_hover = hovered
+                            && (span.hover_color.is_some()
+                                || (span.hover_underline && !span.underline));
+                        let shaped = if !restyle_hover
+                            && range.start == 0
+                            && range.end == span.text.len()
+                            && let Some(cached) = prepaint
+                                .layout
+                                .shaped_items
+                                .get_mut(*item)
+                                .and_then(Option::take)
                         {
-                            span.text.clone()
+                            cached
                         } else {
-                            span.text[range.clone()].to_string().into()
+                            let font_size = span.font_size.unwrap_or(self.font_size);
+                            let text: SharedString =
+                                if range.start == 0 && range.end == span.text.len() {
+                                    span.text.clone()
+                                } else {
+                                    span.text[range.clone()].to_string().into()
+                                };
+                            let runs = [self.text_run(span, hovered, text.len())];
+                            window
+                                .text_system()
+                                .shape_line(text, font_size, &runs, None)
                         };
-                        let mut runs = self.text_runs(span, hovered);
-                        runs[0].len = text.len();
-                        let shaped = window
-                            .text_system()
-                            .shape_line(text, font_size, &runs, None);
-                        let copy_range = starts[*item] + range.start..starts[*item] + range.end;
-                        if let (Some(selected), Some(color)) = (&selected, highlight) {
+                        let copy_range = copy_info.as_ref().map(|(_, starts)| {
+                            starts[*item] + range.start..starts[*item] + range.end
+                        });
+                        if let (Some(selected), Some(color), Some(copy_range)) =
+                            (&selected, highlight, &copy_range)
+                        {
                             let from = selected.start.max(copy_range.start);
                             let to = selected.end.min(copy_range.end);
                             if from < to {
@@ -576,18 +618,23 @@ impl Element for InlineFlow {
                         );
                         let _ =
                             shaped.paint(origin, content_height, TextAlign::Left, None, window, cx);
-                        geometry_fragments.push(FragmentGeometry {
-                            left,
-                            right,
-                            range: copy_range,
-                            carets: FragmentCarets::Text(Box::new(shaped)),
-                        });
+                        if let Some(copy_range) = copy_range {
+                            geometry_fragments.push(FragmentGeometry {
+                                left,
+                                right,
+                                range: copy_range,
+                                carets: FragmentCarets::Text(Box::new(shaped)),
+                            });
+                        }
                     }
                     FragmentKind::Atom { item } => {
                         if let FlowItem::Atom(atom) = &mut self.items[*item] {
-                            let start = starts[*item];
-                            let copy_range = start..start + atom.copy_text.len();
-                            if let (Some(selected), Some(color)) = (&selected, highlight)
+                            let copy_range = copy_info.as_ref().map(|(_, starts)| {
+                                let start = starts[*item];
+                                start..start + atom.copy_text.len()
+                            });
+                            if let (Some(selected), Some(color), Some(copy_range)) =
+                                (&selected, highlight, &copy_range)
                                 && selected.start <= copy_range.start
                                 && copy_range.end <= selected.end
                                 && selected.start < selected.end
@@ -604,23 +651,27 @@ impl Element for InlineFlow {
                                 ));
                             }
                             atom.element.paint(window, cx);
-                            geometry_fragments.push(FragmentGeometry {
-                                left,
-                                right,
-                                range: copy_range,
-                                carets: FragmentCarets::Atom,
-                            });
+                            if let Some(copy_range) = copy_range {
+                                geometry_fragments.push(FragmentGeometry {
+                                    left,
+                                    right,
+                                    range: copy_range,
+                                    carets: FragmentCarets::Atom,
+                                });
+                            }
                         }
                     }
                 }
             }
-            geometry_lines.push(LineGeometry {
-                bottom: line_bottom,
-                fragments: geometry_fragments,
-            });
+            if selectable.is_some() {
+                geometry_lines.push(LineGeometry {
+                    bottom: line_bottom,
+                    fragments: geometry_fragments,
+                });
+            }
         }
 
-        if let Some(selectable) = &self.selectable {
+        if let (Some(selectable), Some((copy_text, _))) = (selectable, copy_info) {
             if let Some(hitbox) = &prepaint.text_hitbox {
                 window.set_cursor_style(CursorStyle::IBeam, hitbox);
             }
@@ -635,17 +686,20 @@ impl Element for InlineFlow {
 
         for (item, hitbox) in &prepaint.hitboxes {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
-            let was_hovered = hovered_items.contains(item);
-            let hover_hitbox = hitbox.clone();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
-                if phase == DispatchPhase::Bubble && hover_hitbox.is_hovered(window) != was_hovered
-                {
-                    window.refresh();
-                }
-            });
             let FlowItem::Text(span) = &self.items[*item] else {
                 continue;
             };
+            if span.hover_color.is_some() || (span.hover_underline && !span.underline) {
+                let was_hovered = hitbox.is_hovered(window);
+                let hover_hitbox = hitbox.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+                    if phase == DispatchPhase::Bubble
+                        && hover_hitbox.is_hovered(window) != was_hovered
+                    {
+                        window.refresh();
+                    }
+                });
+            }
             let Some(handler) = span.on_click.clone() else {
                 continue;
             };
@@ -704,6 +758,21 @@ impl LineBuilder {
     }
 
     fn push(&mut self, kind: FragmentKind, width: Pixels, extent: VerticalExtent) {
+        if let (Some(prev), FragmentKind::Text { item, range }) =
+            (self.current.fragments.last_mut(), &kind)
+            && let FragmentKind::Text {
+                item: prev_item,
+                range: prev_range,
+            } = &mut prev.kind
+            && *prev_item == *item
+            && prev_range.end == range.start
+        {
+            prev_range.end = range.end;
+            prev.width += width;
+            self.current.extent = self.current.extent.union(extent);
+            self.x += width;
+            return;
+        }
         self.current.fragments.push(Fragment {
             kind,
             x: self.x,
@@ -723,7 +792,7 @@ impl LineBuilder {
         self.x = Pixels::ZERO;
     }
 
-    fn finish(mut self, width: Pixels) -> FlowLayout {
+    fn finish(mut self, width: Pixels, shaped_items: Vec<Option<ShapedLine>>) -> FlowLayout {
         if !self.current.fragments.is_empty() || self.lines.is_empty() {
             self.break_line();
         }
@@ -736,6 +805,7 @@ impl LineBuilder {
             width,
             lines: self.lines,
             height: top,
+            shaped_items,
         }
     }
 }
@@ -772,6 +842,7 @@ fn compute_layout(
         strut: metrics.strut,
     };
 
+    let mut shaped_items = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         match item {
             MeasureItem::Atom(atom) => {
@@ -783,24 +854,27 @@ fn compute_layout(
                     atom.outer_width,
                     VerticalExtent::middle(atom.outer_height, metrics.x_height),
                 );
+                shaped_items.push(None);
             }
             MeasureItem::Text(text) => {
                 if text.text.is_empty() {
+                    shaped_items.push(None);
                     continue;
                 }
                 let shaped = window.text_system().shape_line(
                     text.text.clone(),
                     text.font_size,
-                    &text.runs,
+                    std::slice::from_ref(&text.run),
                     None,
                 );
                 let extent = VerticalExtent::text(shaped.ascent, shaped.descent, text.line_height);
                 place_text(&mut builder, index, text, &shaped, extent);
+                shaped_items.push(Some(shaped));
             }
         }
     }
 
-    builder.finish(max_width)
+    builder.finish(max_width, shaped_items)
 }
 
 fn place_text(
@@ -905,8 +979,8 @@ fn word_chunks(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{VerticalExtent, word_chunks};
-    use gpui_kit::px;
+    use super::{FragmentKind, Line, LineBuilder, VerticalExtent, word_chunks};
+    use gpui_kit::{Pixels, px};
 
     fn outfit(font_size: f32, line_height: f32) -> VerticalExtent {
         VerticalExtent::text(px(font_size), px(-0.26 * font_size), px(line_height))
@@ -929,5 +1003,61 @@ mod tests {
         assert_eq!(word_chunks("ab  cd e"), vec![0..4, 4..7, 7..8]);
         assert_eq!(word_chunks(" ab"), vec![0..1, 1..3]);
         assert_eq!(word_chunks(""), Vec::<std::ops::Range<usize>>::new());
+    }
+
+    #[test]
+    fn coalesces_contiguous_text_fragments_on_same_line() {
+        let extent = outfit(13., 16.25);
+        let mut builder = LineBuilder {
+            lines: Vec::new(),
+            current: Line::default(),
+            x: Pixels::ZERO,
+            max_width: px(200.),
+            strut: extent,
+        };
+        builder.push(
+            FragmentKind::Text {
+                item: 0,
+                range: 0..4,
+            },
+            px(20.),
+            extent,
+        );
+        builder.push(
+            FragmentKind::Text {
+                item: 0,
+                range: 4..9,
+            },
+            px(25.),
+            extent,
+        );
+        builder.push(
+            FragmentKind::Text {
+                item: 1,
+                range: 0..3,
+            },
+            px(15.),
+            extent,
+        );
+        builder.break_line();
+        builder.push(
+            FragmentKind::Text {
+                item: 0,
+                range: 9..12,
+            },
+            px(12.),
+            extent,
+        );
+        let layout = builder.finish(px(200.), Vec::new());
+
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.lines[0].fragments.len(), 2);
+        assert!(matches!(
+            layout.lines[0].fragments[0].kind,
+            FragmentKind::Text { item: 0, range: ref r } if *r == (0..9)
+        ));
+        assert_eq!(layout.lines[0].fragments[0].width, px(45.));
+        assert_eq!(layout.lines[0].fragments[1].x, px(45.));
+        assert_eq!(layout.lines[1].fragments.len(), 1);
     }
 }

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -67,7 +67,7 @@ pub(crate) struct FlowGeometry {
     pub row: SharedString,
     pub flow: u32,
     pub bounds: Bounds<Pixels>,
-    pub text: String,
+    pub text: SharedString,
     pub lines: Vec<LineGeometry>,
 }
 
@@ -95,16 +95,20 @@ impl FlowGeometry {
     }
 }
 
+type FlowTexts = HashMap<SharedString, (u64, Vec<(u32, SharedString)>)>;
+
 #[derive(Default)]
 struct SelectionState {
     anchor: Option<SelectionPoint>,
     head: Option<SelectionPoint>,
     granularity: Granularity,
     selecting: bool,
+    rows: Vec<SharedString>,
     order: HashMap<SharedString, usize>,
+    order_dirty: bool,
     frame: u64,
     geometry: Vec<FlowGeometry>,
-    texts: HashMap<SharedString, (u64, BTreeMap<u32, String>)>,
+    texts: FlowTexts,
 }
 
 #[derive(Clone, Default)]
@@ -132,6 +136,49 @@ fn word_range(text: &str, offset: usize) -> Range<usize> {
     start..end
 }
 
+fn ensure_order(state: &mut SelectionState) {
+    if !state.order_dirty {
+        return;
+    }
+    state.order.clear();
+    state.order.reserve(state.rows.len());
+    for (index, row) in state.rows.iter().enumerate() {
+        state.order.insert(row.clone(), index);
+    }
+    state.order_dirty = false;
+}
+
+fn record_flow_text(
+    texts: &mut FlowTexts,
+    frame: u64,
+    row: &SharedString,
+    flow: u32,
+    text: &SharedString,
+) {
+    let entry = texts
+        .entry(row.clone())
+        .or_insert_with(|| (frame, Vec::new()));
+    if entry.0 != frame {
+        entry.0 = frame;
+        entry.1.clear();
+    }
+    if entry.1.last().is_none_or(|(last, _)| *last < flow) {
+        entry.1.push((flow, text.clone()));
+    } else {
+        match entry.1.binary_search_by_key(&flow, |(id, _)| *id) {
+            Ok(index) => entry.1[index].1 = text.clone(),
+            Err(index) => entry.1.insert(index, (flow, text.clone())),
+        }
+    }
+}
+
+fn snapshot_geometry_texts(state: &mut SelectionState) {
+    let frame = state.frame;
+    for flow in &state.geometry {
+        record_flow_text(&mut state.texts, frame, &flow.row, flow.flow, &flow.text);
+    }
+}
+
 impl ChatSelection {
     pub fn begin_frame(&self) {
         let mut state = self.0.borrow_mut();
@@ -141,21 +188,28 @@ impl ChatSelection {
 
     pub fn set_order(&self, rows: impl IntoIterator<Item = SharedString>) {
         let mut state = self.0.borrow_mut();
-        state.order = rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| (row, index))
-            .collect();
-        let order = &state.order;
-        let missing = |point: &Option<SelectionPoint>| {
+        state.rows.clear();
+        state.rows.extend(rows);
+        state.order_dirty = true;
+        if state.anchor.is_none() && state.head.is_none() {
+            state.order.clear();
+            state.texts.clear();
+            return;
+        }
+        ensure_order(&mut state);
+        let missing = |point: &Option<SelectionPoint>, order: &HashMap<SharedString, usize>| {
             point
                 .as_ref()
                 .is_some_and(|point| !order.contains_key(&point.row))
         };
-        if missing(&state.anchor) || missing(&state.head) {
+        if missing(&state.anchor, &state.order) || missing(&state.head, &state.order) {
             state.anchor = None;
             state.head = None;
             state.selecting = false;
+            state.texts.clear();
+            state.order.clear();
+            state.order_dirty = true;
+            return;
         }
         let order = std::mem::take(&mut state.order);
         state.texts.retain(|row, _| order.contains_key(row));
@@ -164,15 +218,16 @@ impl ChatSelection {
 
     pub(crate) fn register(&self, geometry: FlowGeometry) {
         let mut state = self.0.borrow_mut();
-        let frame = state.frame;
-        let entry = state
-            .texts
-            .entry(geometry.row.clone())
-            .or_insert_with(|| (frame, BTreeMap::new()));
-        if entry.0 != frame {
-            *entry = (frame, BTreeMap::new());
+        if state.anchor.is_some() {
+            let frame = state.frame;
+            record_flow_text(
+                &mut state.texts,
+                frame,
+                &geometry.row,
+                geometry.flow,
+                &geometry.text,
+            );
         }
-        entry.1.insert(geometry.flow, geometry.text.clone());
         state.geometry.push(geometry);
     }
 
@@ -193,29 +248,40 @@ impl ChatSelection {
             Granularity::Character => {}
             Granularity::Word => {
                 if let Some(text) = Self::flow_text(state, &start) {
-                    start.offset = word_range(&text, start.offset).start;
+                    start.offset = word_range(text, start.offset).start;
                 }
                 if let Some(text) = Self::flow_text(state, &end) {
-                    end.offset = word_range(&text, end.offset).end;
+                    end.offset = word_range(text, end.offset).end;
                 }
             }
             Granularity::Flow => {
                 start.offset = 0;
-                end.offset = Self::flow_text(state, &end).map_or(usize::MAX, |text| text.len());
+                end.offset = Self::flow_text(state, &end).map_or(usize::MAX, str::len);
             }
         }
         Some((start, end))
     }
 
-    fn flow_text(state: &SelectionState, point: &SelectionPoint) -> Option<String> {
-        state
-            .texts
-            .get(&point.row)
-            .and_then(|(_, flows)| flows.get(&point.flow))
-            .cloned()
+    fn flow_text<'a>(state: &'a SelectionState, point: &SelectionPoint) -> Option<&'a str> {
+        state.texts.get(&point.row).and_then(|(_, flows)| {
+            flows
+                .binary_search_by_key(&point.flow, |(flow, _)| *flow)
+                .ok()
+                .map(|index| flows[index].1.as_ref())
+        })
     }
 
     pub fn range_for(&self, row: &SharedString, flow: u32, len: usize) -> Option<Range<usize>> {
+        {
+            let state = self.0.borrow();
+            if state.anchor.is_none() || state.head.is_none() {
+                return None;
+            }
+        }
+        {
+            let mut state = self.0.borrow_mut();
+            ensure_order(&mut state);
+        }
         let state = self.0.borrow();
         let (start, end) = Self::bounds(&state)?;
         let index = *state.order.get(row)?;
@@ -269,16 +335,20 @@ impl ChatSelection {
 
     pub fn start(&self, point: SelectionPoint, granularity: Granularity) {
         let mut state = self.0.borrow_mut();
+        ensure_order(&mut state);
         state.anchor = Some(point.clone());
         state.head = Some(point);
         state.granularity = granularity;
         state.selecting = true;
+        snapshot_geometry_texts(&mut state);
     }
 
     pub fn resume(&self, point: SelectionPoint) {
         let mut state = self.0.borrow_mut();
+        ensure_order(&mut state);
         state.head = Some(point);
         state.selecting = true;
+        snapshot_geometry_texts(&mut state);
     }
 
     pub fn extend(&self, point: SelectionPoint) -> bool {
@@ -307,15 +377,33 @@ impl ChatSelection {
         state.anchor = None;
         state.head = None;
         state.selecting = false;
+        state.texts.clear();
         had
     }
 
     pub fn has_selection(&self) -> bool {
+        {
+            let state = self.0.borrow();
+            if state.anchor.is_none() || state.head.is_none() {
+                return false;
+            }
+        }
+        {
+            let mut state = self.0.borrow_mut();
+            ensure_order(&mut state);
+        }
         let state = self.0.borrow();
         Self::bounds(&state).is_some_and(|(start, end)| start != end)
     }
 
     pub fn copy_text(&self, rows: &[SharedString], fallback: impl Fn(usize) -> String) -> String {
+        {
+            let mut state = self.0.borrow_mut();
+            if state.anchor.is_none() || state.head.is_none() {
+                return String::new();
+            }
+            ensure_order(&mut state);
+        }
         let state = self.0.borrow();
         let Some((start, end)) = Self::bounds(&state) else {
             return String::new();
@@ -328,8 +416,8 @@ impl ChatSelection {
         for (index, row) in rows.iter().enumerate().take(last + 1).skip(first) {
             match state.texts.get(row) {
                 Some((_, flows)) => {
-                    for (&flow, text) in flows {
-                        let key = (index, flow);
+                    for (flow, text) in flows {
+                        let key = (index, *flow);
                         let start_key = (first, start.flow);
                         let end_key = (last, end.flow);
                         if key < start_key || key > end_key {
@@ -549,7 +637,7 @@ mod tests {
             row: row.to_owned().into(),
             flow,
             bounds: Bounds::new(point(px(0.), px(top)), size(px(200.), px(20.))),
-            text: text.to_owned(),
+            text: text.to_owned().into(),
             lines: vec![LineGeometry {
                 bottom: px(top + 20.),
                 fragments,
@@ -670,5 +758,32 @@ mod tests {
     #[test]
     fn word_range_snaps_offsets_inside_multibyte_chars() {
         assert_eq!(super::word_range("héllo world", 2), 0..6);
+    }
+
+    #[test]
+    fn idle_selection_defers_order_and_text_caches_until_started() {
+        let selection = ChatSelection::default();
+        let order = rows(&["a", "b"]);
+        selection.set_order(order.clone());
+        selection.begin_frame();
+        selection.register(flow("a", 0, 0., "alice: hi", Vec::new()));
+        selection.register(flow("b", 1, 20., "bob: yo", Vec::new()));
+        selection.register(flow("b", 0, 20., "reply", Vec::new()));
+
+        assert!(selection.0.borrow().order.is_empty());
+        assert!(selection.0.borrow().texts.is_empty());
+
+        selection.start(point_at("a", 0, 0), Granularity::Character);
+        selection.extend(point_at("b", 1, 7));
+
+        assert_eq!(selection.0.borrow().order.len(), 2);
+        assert_eq!(selection.0.borrow().texts.len(), 2);
+        assert_eq!(
+            selection.copy_text(&order, |_| String::new()),
+            "alice: hi\nreply\nbob: yo"
+        );
+
+        assert!(selection.clear());
+        assert!(selection.0.borrow().texts.is_empty());
     }
 }
