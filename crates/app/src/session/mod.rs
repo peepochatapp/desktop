@@ -2928,14 +2928,14 @@ mod tests {
             let mut global = BadgeCatalog::default();
             global.insert(
                 "staff/1".into(),
-                ResolvedBadge {
+                Arc::new(ResolvedBadge {
                     set: "staff".into(),
                     version: "1".into(),
                     title: "Staff".into(),
                     description: None,
                     image: EmoteImage::single("https://cdn.example/staff.png"),
                     click_url: None,
-                },
+                }),
             );
             session.global_badges = Arc::new(global);
             session.rebuild_room_badges("alpha", cx);
