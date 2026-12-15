@@ -198,15 +198,6 @@ impl UserCard {
     pub(super) fn render_moderation(&self, cx: &Context<Self>) -> Option<AnyElement> {
         self.moderation_target(cx)?;
         let palette = *cx.palette();
-        let group = || {
-            div()
-                .flex()
-                .overflow_hidden()
-                .tw_rounded_md()
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.background.opacity(0.4))
-        };
         let button = |id: SharedString,
                       label: &'static str,
                       icon: Option<&'static str>,
@@ -220,31 +211,11 @@ impl UserCard {
             } else {
                 palette.foreground
             };
-            div()
-                .id(id)
-                .test_support()
-                .flex_1()
-                .min_w_0()
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
+            action_button(id, index, count, cx)
                 .text_color(if danger {
                     color
                 } else {
                     palette.muted_foreground
-                })
-                .when(index == 0, |button| {
-                    button.rounded_tl(px(7.)).rounded_bl(px(7.))
-                })
-                .when(index + 1 == count, |button| {
-                    button.rounded_tr(px(7.)).rounded_br(px(7.))
-                })
-                .when(index != 0, |button| {
-                    button.border_l_1().border_color(palette.border)
                 })
                 .when(self.moderation_pending.is_some(), |button| {
                     button.opacity(0.55)
@@ -260,7 +231,7 @@ impl UserCard {
                 })
                 .child(if pending { "…" } else { label })
         };
-        let mut timeouts = group();
+        let mut timeouts = action_group(cx);
         for (index, (label, seconds)) in TIMEOUT_PRESETS.into_iter().enumerate() {
             timeouts = timeouts.child(button(
                 format!("card-timeout-{seconds}").into(),
@@ -272,19 +243,10 @@ impl UserCard {
             ));
         }
         Some(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .border_t_1()
-                .border_color(palette.border)
-                .bg(palette.muted.opacity(0.35))
-                .px_3()
-                .py_2()
+            action_footer(cx)
                 .child(timeouts)
                 .child(
-                    group()
+                    action_group(cx)
                         .child(button(
                             "card-ban".into(),
                             "Ban",
@@ -305,4 +267,59 @@ impl UserCard {
                 .into_any_element(),
         )
     }
+}
+
+pub(crate) fn action_footer(cx: &App) -> gpui_kit::Div {
+    let palette = *cx.palette();
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .border_t_1()
+        .border_color(palette.border)
+        .bg(palette.muted.opacity(0.35))
+        .px_3()
+        .py_2()
+}
+
+pub(crate) fn action_group(cx: &App) -> gpui_kit::Div {
+    let palette = *cx.palette();
+    div()
+        .flex()
+        .overflow_hidden()
+        .tw_rounded_md()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.background.opacity(0.4))
+}
+
+pub(crate) fn action_button(
+    id: SharedString,
+    index: usize,
+    count: usize,
+    cx: &App,
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
+    let palette = *cx.palette();
+    div()
+        .id(id)
+        .test_support()
+        .flex_1()
+        .min_w_0()
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .when(index == 0, |button| {
+            button.rounded_tl(px(7.)).rounded_bl(px(7.))
+        })
+        .when(index + 1 == count, |button| {
+            button.rounded_tr(px(7.)).rounded_br(px(7.))
+        })
+        .when(index != 0, |button| {
+            button.border_l_1().border_color(palette.border)
+        })
 }

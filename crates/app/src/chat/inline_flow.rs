@@ -549,6 +549,9 @@ impl Element for InlineFlow {
             return;
         }
 
+        if let Some(hitbox) = &prepaint.text_hitbox {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        }
         let selectable = self.selectable.as_ref();
         let copy_info = selectable.map(|_| self.copy_offsets());
         let selected = selectable.and_then(|selectable| {
@@ -688,9 +691,6 @@ impl Element for InlineFlow {
         }
 
         if let (Some(selectable), Some((copy_text, _))) = (selectable, copy_info) {
-            if let Some(hitbox) = &prepaint.text_hitbox {
-                window.set_cursor_style(CursorStyle::IBeam, hitbox);
-            }
             selectable.selection.register(FlowGeometry {
                 row: selectable.row.clone(),
                 flow: selectable.flow,

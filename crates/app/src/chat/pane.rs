@@ -17,6 +17,7 @@ use peepochat_model::{AutomodHeldMessage, BlockedUsers, ChatMessage, TimelineEnt
 
 use super::chatters::Chatters;
 use super::composer::{Composer, ComposerEvent};
+use super::emote_card::{EmoteHandler, EmoteMenu};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
 use super::highlights::PingMatcher;
 use super::presentation::{ChatMetrics, chat_font_family};
@@ -331,6 +332,7 @@ pub(crate) fn same_entry(left: &TimelineItem, right: &TimelineItem) -> bool {
 }
 
 enum PaneMenu {
+    Emote(EmoteMenu),
     Options(Point<Pixels>),
     Timeout {
         message: Arc<ChatMessage>,
@@ -541,6 +543,10 @@ impl ChatPane {
                     pane.composer
                         .update(cx, |composer, cx| composer.append_token(&code, window, cx));
                 }
+                EmotePickerEvent::Menu(menu) => {
+                    pane.menu = Some(PaneMenu::Emote(menu.clone()));
+                    cx.notify();
+                }
                 EmotePickerEvent::Dismiss => {
                     pane.emote_picker = None;
                     pane.composer
@@ -600,10 +606,22 @@ impl ChatPane {
                 });
             }
         };
+        let emote: EmoteHandler = Box::new(move |menu, button, window, cx| {
+            let _ = weak.update(cx, |pane, cx| {
+                if button == gpui_kit::MouseButton::Right {
+                    pane.menu = Some(PaneMenu::Emote(menu));
+                } else {
+                    pane.menu = None;
+                    menu.open(&pane.session, window, cx);
+                }
+                cx.notify();
+            });
+        });
         Self::row_callbacks(
             login,
             session,
             Box::new(open_user),
+            emote,
             Box::new(reply),
             Box::new(timeout_menu),
             cx,
@@ -614,6 +632,7 @@ impl ChatPane {
         login: &str,
         session: &Entity<Session>,
         open_user: super::row::UserHandler,
+        emote: EmoteHandler,
         reply: super::row::MessageHandler,
         timeout_menu: super::row::MessageMenuHandler,
         cx: &Context<V>,
@@ -672,6 +691,7 @@ impl ChatPane {
             }
         };
         Rc::new(RowCallbacks {
+            emote,
             open_user,
             reply,
             delete: Box::new(delete),
@@ -1412,6 +1432,7 @@ impl ChatPane {
             }
         };
         match menu {
+            PaneMenu::Emote(menu) => Some(menu.render(&self.session, dismiss, cx)),
             PaneMenu::Options(position) => {
                 let login = self.login.clone();
                 let session = self.session.downgrade();

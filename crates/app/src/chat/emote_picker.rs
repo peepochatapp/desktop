@@ -37,6 +37,7 @@ const SEARCH_LIMIT: usize = 96;
 
 pub enum EmotePickerEvent {
     Pick(String),
+    Menu(super::emote_card::EmoteMenu),
     Dismiss,
 }
 
@@ -291,6 +292,7 @@ impl EmotePicker {
             let width = emote_picker_cell_width_px(ratio_bucket_for_emote(emote)) as f32;
             let (image_width, image_height) = picker_image_size(emote, width - 4.);
             let code = emote.code.clone();
+            let selected = emote.clone();
             let url = emote.image.best_for_scale(scale_factor).to_owned();
             row =
                 row.child(
@@ -314,6 +316,20 @@ impl EmotePicker {
                         })
                         .cursor_pointer()
                         .hover(move |style| style.bg(palette.muted.opacity(0.5)))
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let target = super::emote_card::Target::new(
+                                    &selected.to_emote(0..0),
+                                    Some(&selected),
+                                );
+                                cx.emit(EmotePickerEvent::Menu(super::emote_card::EmoteMenu {
+                                    target: std::rc::Rc::new(target),
+                                    position: event.position,
+                                }));
+                            }),
+                        )
                         .app_tooltip(EmoteTooltip::from_catalog(emote).into_tooltip())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(EmotePickerEvent::Pick(code.clone()))

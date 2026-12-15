@@ -215,6 +215,7 @@ pub(super) struct Search {
     query: Rc<Query>,
     oldest_first: bool,
     timeout: Option<result::Timeout>,
+    emote_menu: Option<crate::chat::emote_card::EmoteMenu>,
     env_key: Option<GlobalEnvKey>,
     environments: HashMap<String, CachedEnv>,
     bodies: HashMap<SharedString, CachedBody>,
@@ -330,6 +331,7 @@ impl Search {
             query: Rc::default(),
             oldest_first: false,
             timeout: None,
+            emote_menu: None,
             env_key: None,
             environments: HashMap::new(),
             bodies: HashMap::new(),
@@ -403,6 +405,7 @@ impl Search {
         let reset = changed || prefs_changed || self.scope != scope;
         if reset {
             self.timeout = None;
+            self.emote_menu = None;
             self.bodies.clear();
             self.scope = scope;
             if prefs_changed {
@@ -1046,6 +1049,6 @@ impl Render for Search {
                         el.child(self.suggestion_menu(window, cx))
                     }),
             )
-            .children(self.timeout_menu(cx))
+            .children(self.result_menu(cx))
     }
 }

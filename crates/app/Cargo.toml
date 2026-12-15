@@ -23,6 +23,7 @@ anyhow.workspace = true
 async-channel.workspace = true
 base64.workspace = true
 chrono.workspace = true
+clipboard-rs = { version = "0.3.6", default-features = false, features = ["wayland"] }
 dirs.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true

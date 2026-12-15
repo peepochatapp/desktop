@@ -32,7 +32,8 @@ use peepochat_twitch::moderation::permissions::{
 };
 use peepochat_twitch::rcw::ResolvedMemberBadge;
 
-use super::emote_tooltip::EmoteTooltip;
+use super::emote_card::{EmoteHandler, EmoteMenu, Target};
+use super::emote_tooltip::{EmoteTooltip, catalog_entry};
 use super::hover_overlay::{HoverOverlay, hover_overlay};
 use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextSpan, inline_flow};
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
@@ -44,6 +45,7 @@ use crate::ui::button::surface;
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
+use gpui_kit::MouseButton;
 
 pub fn lucide(name: &str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -74,6 +76,7 @@ const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 
 pub struct RowCallbacks {
     pub open_user: UserHandler,
+    pub emote: EmoteHandler,
     pub reply: MessageHandler,
     pub delete: MessageHandler,
     pub ban: BanHandler,
@@ -468,6 +471,7 @@ impl RowEnv {
                 "emote-{}-{}",
                 emote.id, emote.range.start
             )))
+            .test_support()
             .relative()
             .w(width)
             .h(height)
@@ -494,8 +498,36 @@ impl RowEnv {
                     .child(remote_image(overlay_image).w(overlay_width).h(height)),
             );
         }
-        let container =
-            container.app_tooltip(EmoteTooltip::from_emote(emote, &self.catalog).into_tooltip());
+        let target = Rc::new(Target::new(emote, catalog_entry(&self.catalog, emote)));
+        let menu_target = target.clone();
+        let click = self.callbacks.clone();
+        let menu = click.clone();
+        let container = container
+            .cursor_pointer()
+            .on_click(move |event, window, cx| {
+                (click.emote)(
+                    EmoteMenu {
+                        target: target.clone(),
+                        position: event.position(),
+                    },
+                    MouseButton::Left,
+                    window,
+                    cx,
+                );
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                (menu.emote)(
+                    EmoteMenu {
+                        target: menu_target.clone(),
+                        position: event.position,
+                    },
+                    MouseButton::Right,
+                    window,
+                    cx,
+                );
+            })
+            .app_tooltip(EmoteTooltip::from_emote(emote, &self.catalog).into_tooltip());
         let mut copy = emote.code.clone();
         for overlay in &emote.overlays {
             copy.push(' ');

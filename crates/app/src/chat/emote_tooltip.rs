@@ -39,7 +39,7 @@ pub struct EmoteTooltip {
     cheer_bits: Option<u64>,
 }
 
-fn owner_name(owner: Option<&EmoteOwner>) -> Option<String> {
+pub(super) fn owner_name(owner: Option<&EmoteOwner>) -> Option<String> {
     let owner = owner?;
     [owner.display_name.as_deref(), owner.login.as_deref()]
         .into_iter()
@@ -49,7 +49,10 @@ fn owner_name(owner: Option<&EmoteOwner>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn catalog_entry<'a>(catalog: &'a EmoteCatalog, emote: &Emote) -> Option<&'a CatalogEmote> {
+pub(super) fn catalog_entry<'a>(
+    catalog: &'a EmoteCatalog,
+    emote: &Emote,
+) -> Option<&'a CatalogEmote> {
     match emote.provider {
         EmoteProvider::Twitch => catalog.get_twitch_by_id(&emote.id),
         provider => catalog.get_third_party_by_id(provider, &emote.id),

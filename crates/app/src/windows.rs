@@ -840,6 +840,72 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn emote_menu_and_card_work_from_chat(cx: &mut TestAppContext) {
+        use gpui_kit::MouseButton;
+        let (_dir, main, _, session) = workspace(cx);
+        let room = session.read_with(cx, |s, _| s.room("channel").unwrap());
+        let mut message = peepochat_irc::recent::parse_recent_chat_messages(
+            &["@id=example;emotes=25:0-4 :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :Kappa".into()],
+            chrono::Utc::now(),
+        ).pop().unwrap();
+        let url = "https://example.invalid/emote.webp";
+        message.emotes[0].provider = peepochat_model::EmoteProvider::Bttv;
+        message.emotes[0].image = peepochat_model::EmoteImage::single(url);
+        cx.update(|cx| {
+            crate::images::ImageStore::install_failed_for_tests(
+                &[url],
+                std::time::Instant::now(),
+                cx,
+            )
+        });
+        room.update(cx, |room, cx| room.push_message(message.into(), None, cx));
+        cx.run_until_parked();
+        let mut view = VisualTestContext::from_window(main, cx);
+        let position = view.update(|window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"emote-25-0".into())
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        view.simulate_mouse_move(position, None, Modifiers::default());
+        view.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.debug_state()["windows"][0]["cursor_style"].clone()),
+            "PointingHand"
+        );
+        view.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        view.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        view.run_until_parked();
+        click(&mut view, "emote-menu-5");
+        view.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some(url)
+        );
+        click(&mut view, "emote-25-0");
+        cx.run_until_parked();
+        let handle = secondary(cx, main);
+        let mut card = VisualTestContext::from_window(handle, cx);
+        card.update(|window, _| window.activate_window());
+        card.run_until_parked();
+        click(&mut card, "emote-copy");
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some("Kappa")
+        );
+        click(&mut card, "card-pin");
+        card.deactivate_window();
+        assert_eq!(secondary(cx, main), handle);
+        card.update(|window, _| window.activate_window());
+        card.run_until_parked();
+        click(&mut card, "card-pin");
+        card.deactivate_window();
+        assert_eq!(cx.windows(), vec![main]);
+    }
+
+    #[gpui_kit::test]
     fn user_card_pin_controls_blur_across_channel_changes(cx: &mut TestAppContext) {
         let (_dir, main, workspace, _) = workspace(cx);
         let pane = workspace.read_with(cx, |view, _| view.pane_for("channel").unwrap());

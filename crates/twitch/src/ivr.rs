@@ -284,6 +284,27 @@ fn read_string(record: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IvrEmote {
+    pub emote_code: Option<String>,
+    pub channel_login: Option<String>,
+    pub artist: Option<IvrIdentity>,
+}
+
+pub async fn fetch_emote(http: &reqwest::Client, id: &str) -> Result<Option<IvrEmote>, IvrError> {
+    let url = format!("{IVR_BASE_URL}/emotes/{}?id=true", encode_uri_component(id));
+    let response = http
+        .get(url)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .send()
+        .await?;
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    Ok(Some(response.error_for_status()?.json().await?))
+}
+
 pub async fn fetch_subage(
     http: &reqwest::Client,
     user_login: &str,

@@ -216,6 +216,20 @@ pub struct SevenTvOwner {
     pub connections: Vec<SevenTvOwnerConnection>,
 }
 
+impl SevenTvOwner {
+    pub fn twitch_login(&self) -> Option<String> {
+        self.connections
+            .iter()
+            .filter(|connection| {
+                connection
+                    .platform
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("TWITCH"))
+            })
+            .find_map(|connection| non_empty_trimmed(connection.username.as_deref()))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SevenTvEmoteData {
     #[serde(default)]
@@ -395,6 +409,40 @@ pub fn ffz_global_url() -> String {
 
 pub fn ffz_room_url(room_id: &str) -> String {
     build_url_with_segment("https://api.frankerfacez.com/v1/room/id", room_id)
+}
+
+pub fn emote_page_url(provider: EmoteProvider, id: &str) -> Option<String> {
+    let base = match provider {
+        EmoteProvider::SevenTv => "https://7tv.app/emotes",
+        EmoteProvider::Bttv => "https://betterttv.com/emotes",
+        EmoteProvider::Ffz => "https://www.frankerfacez.com/emoticon",
+        EmoteProvider::Twitch => return None,
+    };
+    (!id.trim().is_empty() && !matches!(id, "." | "..")).then(|| build_url_with_segment(base, id))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SevenTvDetails {
+    pub name: Option<String>,
+    pub owner: Option<SevenTvOwner>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SevenTvDetailsResponse {
+    Active { data: SevenTvDetails },
+    Direct(SevenTvDetails),
+}
+
+pub async fn fetch_seventv_details(
+    http: &reqwest::Client,
+    id: &str,
+) -> Result<SevenTvDetails, reqwest::Error> {
+    let url = build_url_with_segment("https://7tv.io/v3/emotes", id);
+    let response = http.get(url).send().await?.error_for_status()?;
+    let (SevenTvDetailsResponse::Active { data } | SevenTvDetailsResponse::Direct(data)) =
+        response.json().await?;
+    Ok(data)
 }
 
 pub fn seventv_global_url() -> String {
@@ -791,17 +839,10 @@ pub fn map_seventv_active_emote(emote: &SevenTvActiveEmote) -> Option<CatalogEmo
     let image = build_seventv_image(host)?;
 
     let owner = data.owner.as_ref().and_then(|owner| {
-        let twitch_connection = owner.connections.iter().find(|conn| {
-            conn.platform
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("TWITCH"))
-        });
         let owner_id = non_empty_trimmed(owner.id.as_deref());
         let display_name = non_empty_trimmed(owner.display_name.as_deref())
             .or_else(|| non_empty_trimmed(owner.username.as_deref()));
-        let login = twitch_connection
-            .and_then(|c| non_empty_trimmed(c.username.as_deref()))
-            .or_else(|| non_empty_trimmed(owner.username.as_deref()));
+        let login = owner.twitch_login();
         if owner_id.is_none() && login.is_none() && display_name.is_none() {
             None
         } else {
@@ -1644,6 +1685,24 @@ mod tests {
     }
 
     #[test]
+    fn emote_pages_use_provider_paths_and_escape_ids() {
+        assert_eq!(
+            emote_page_url(EmoteProvider::SevenTv, "a/b").as_deref(),
+            Some("https://7tv.app/emotes/a%2Fb")
+        );
+        assert_eq!(
+            emote_page_url(EmoteProvider::Ffz, "123").as_deref(),
+            Some("https://www.frankerfacez.com/emoticon/123")
+        );
+        assert_eq!(
+            emote_page_url(EmoteProvider::Bttv, "123").as_deref(),
+            Some("https://betterttv.com/emotes/123")
+        );
+        assert!(emote_page_url(EmoteProvider::Twitch, "25").is_none());
+        assert!(emote_page_url(EmoteProvider::Bttv, "").is_none());
+    }
+
+    #[test]
     fn parses_bttv_urls_metadata_and_channel_owner_fallback() {
         let body = r#"{
             "id": "bttv-u1",
@@ -1788,6 +1847,15 @@ mod tests {
                 display_name: Some("FFZUser".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn unrelated_seventv_usernames_are_not_twitch_logins() {
+        let owner: SevenTvOwner = serde_json::from_str(
+            r#"{"username":"creator","connections":[{"platform":"YOUTUBE","username":"video"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(owner.twitch_login(), None);
     }
 
     #[test]

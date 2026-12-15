@@ -465,26 +465,42 @@ pub async fn notification_icon(url: &str) -> anyhow::Result<PathBuf> {
     if tokio::fs::try_exists(&output).await? {
         return Ok(output);
     }
-    let bytes = match tokio::fs::read(dir.join(key)).await {
-        Ok(bytes) => bytes,
-        Err(_) => download(url).await?,
-    };
+    let bytes = image_bytes(url).await?;
     let png = tokio::task::spawn_blocking(move || icon_png(&bytes)).await??;
     write_atomic(&dir, &output, &png).await?;
     Ok(output)
 }
 
+pub(super) async fn image_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    let path = runtime::cache_dir().join("images").join(cache_key(url));
+    match tokio::fs::read(path).await {
+        Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+        _ => download(url).await,
+    }
+}
+
 fn icon_png(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let (_, image) = decode_image(bytes)?;
+    encode_png(&image.thumbnail(128, 128))
+}
+
+pub(super) fn decode_image(
+    bytes: &[u8],
+) -> anyhow::Result<(image::ImageFormat, image::DynamicImage)> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     reader.limits(limits);
+    let format = reader
+        .format()
+        .ok_or_else(|| anyhow::anyhow!("Unknown image format"))?;
+    Ok((format, reader.decode()?))
+}
+
+pub(super) fn encode_png(image: &image::DynamicImage) -> anyhow::Result<Vec<u8>> {
     let mut png = std::io::Cursor::new(Vec::new());
-    reader
-        .decode()?
-        .thumbnail(128, 128)
-        .write_to(&mut png, image::ImageFormat::Png)?;
+    image.write_to(&mut png, image::ImageFormat::Png)?;
     Ok(png.into_inner())
 }
 

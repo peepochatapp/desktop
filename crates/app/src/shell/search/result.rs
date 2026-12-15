@@ -37,7 +37,20 @@ pub(super) struct Timeout {
 }
 
 impl Search {
-    pub(super) fn timeout_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn result_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if let Some(menu) = &self.emote_menu {
+            let weak = cx.weak_entity();
+            return Some(menu.render(
+                &self.session,
+                move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.emote_menu = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            ));
+        }
         let timeout = self.timeout.as_ref()?;
         let weak = cx.weak_entity();
         Some(ChatPane::timeout_menu(
@@ -142,6 +155,7 @@ impl Search {
         let timeout = Box::new(
             move |message: Arc<ChatMessage>, position, trigger, _: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |view, cx| {
+                    view.emote_menu = None;
                     let open = view
                         .timeout
                         .as_ref()
@@ -156,8 +170,22 @@ impl Search {
                 });
             },
         );
+        let weak = cx.weak_entity();
+        let emote: crate::chat::emote_card::EmoteHandler =
+            Box::new(move |menu, button, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.timeout = None;
+                    if button == gpui_kit::MouseButton::Right {
+                        view.emote_menu = Some(menu);
+                    } else {
+                        view.emote_menu = None;
+                        menu.open(&view.session, window, cx);
+                    }
+                    cx.notify();
+                });
+            });
         let callbacks =
-            ChatPane::row_callbacks(channel, &self.session, open_user, reply, timeout, cx);
+            ChatPane::row_callbacks(channel, &self.session, open_user, emote, reply, timeout, cx);
         let mut env = ChatPane::build_env(
             config,
             &self.session,

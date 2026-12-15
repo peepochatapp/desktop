@@ -1,5 +1,5 @@
 mod actions;
-pub(super) use actions::{user_links, user_safety};
+pub(super) use actions::{action_button, action_footer, action_group, user_links, user_safety};
 mod info;
 
 use std::sync::Arc;
@@ -54,6 +54,73 @@ pub struct UserCard {
     menu_trigger: TriggerBounds,
     moderation_pending: Option<ModerationAction>,
     block_pending: bool,
+}
+
+pub(super) fn card_pin(
+    pinned: bool,
+    kind: &str,
+    cx: &App,
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
+    let palette = *cx.palette();
+
+    div()
+        .id("card-pin")
+        .test_support()
+        .size(px(28.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .tw_rounded_md()
+        .cursor_pointer()
+        .text_color(if pinned {
+            gpui_kit::white()
+        } else {
+            palette.muted_foreground
+        })
+        .when(pinned && !palette.is_dark, |button| {
+            button.bg(palette.primary)
+        })
+        .hover(move |style| {
+            if pinned && !palette.is_dark {
+                style.bg(palette.primary.opacity(0.85))
+            } else {
+                style.bg(palette.accent)
+            }
+        })
+        .app_tooltip(Tooltip::text(if pinned {
+            format!("Unpin {kind} card")
+        } else {
+            format!("Pin {kind} card")
+        }))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .child(lucide(if pinned { "pin-filled" } else { "pin-off" }).size(px(17.)))
+}
+
+fn card_control(
+    cx: &App,
+    id: &'static str,
+    icon: &'static str,
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
+    let palette = *cx.palette();
+    div()
+        .id(id)
+        .test_support()
+        .relative()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tw_rounded_md()
+        .bg(palette.popover.opacity(0.88))
+        .text_color(palette.popover_foreground)
+        .border_1()
+        .border_color(palette.border)
+        .shadow_sm()
+        .child(lucide(icon).size(px(16.)))
 }
 
 impl UserCard {
@@ -295,48 +362,6 @@ impl UserCard {
             .and_then(|profile| twitch_image(&profile.banner_image_url))
     }
 
-    fn render_pin(&self, cx: &Context<Self>) -> AnyElement {
-        let palette = *cx.palette();
-        let pinned = self.pinned;
-        div()
-            .id("card-pin")
-            .test_support()
-            .size(px(28.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .tw_rounded_md()
-            .cursor_pointer()
-            .text_color(if pinned {
-                gpui_kit::white()
-            } else {
-                palette.muted_foreground
-            })
-            .when(pinned && !palette.is_dark, |button| {
-                button.bg(palette.primary)
-            })
-            .hover(move |style| {
-                if pinned && !palette.is_dark {
-                    style.bg(palette.primary.opacity(0.85))
-                } else {
-                    style.bg(palette.accent)
-                }
-            })
-            .app_tooltip(Tooltip::text(if pinned {
-                "Unpin user card"
-            } else {
-                "Pin user card"
-            }))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|card, _, _, cx| card.toggle_pin(cx)))
-            .child(lucide(if pinned { "pin-filled" } else { "pin-off" }).size(px(17.)))
-            .into_any_element()
-    }
-
     fn role(&self) -> Option<&'static str> {
         let roles = [
             self.user
@@ -407,23 +432,6 @@ impl UserCard {
         let login = &self.target.login;
         let display_name = self.display_name(cx);
         let channel_url = twitch_channel_url(login);
-        let control = |id: &'static str, icon: &'static str| {
-            div()
-                .id(id)
-                .test_support()
-                .relative()
-                .size(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .tw_rounded_md()
-                .bg(palette.popover.opacity(0.88))
-                .text_color(palette.popover_foreground)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_sm()
-                .child(lucide(icon).size(px(16.)))
-        };
         let controls = div()
             .absolute()
             .top_3()
@@ -431,7 +439,7 @@ impl UserCard {
             .flex()
             .gap_1p5()
             .child(
-                control("card-search", "search")
+                card_control(cx, "card-search", "search")
                     .cursor_pointer()
                     .hover(move |style| style.bg(palette.accent))
                     .app_tooltip(Tooltip::text("Search messages from this user"))
@@ -445,7 +453,7 @@ impl UserCard {
                     })),
             )
             .child(
-                control("card-more", "ellipsis")
+                card_control(cx, "card-more", "ellipsis")
                     .cursor_pointer()
                     .hover(move |style| style.bg(palette.accent))
                     .when(self.menu_open, |button| button.bg(palette.accent))
@@ -645,7 +653,14 @@ impl Render for UserCard {
         }
 
         self.frame
-            .render(Some(self.render_pin(cx)), cx)
+            .render(
+                Some(
+                    card_pin(self.pinned, "user", cx)
+                        .on_click(cx.listener(|card, _, _, cx| card.toggle_pin(cx)))
+                        .into_any_element(),
+                ),
+                cx,
+            )
             .id("user-card")
             .bg(palette.background)
             .text_color(palette.foreground)
