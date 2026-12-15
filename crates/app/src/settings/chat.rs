@@ -24,6 +24,7 @@ use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::slider::Slider;
 use crate::ui::switch::Switch;
 use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui_state::UiPrefs;
 
 const DELETED_OPTIONS: [(DeletedMessagesBehavior, &str); 3] = [
     (DeletedMessagesBehavior::Remove, "Remove from list"),
@@ -594,6 +595,20 @@ impl Settings {
                     toggle(session, |config, checked| {
                         config.chat.stream_info.uptime_enabled = checked
                     }),
+                    cx,
+                ),
+                SwitchRow::new(
+                    "settings-header-preview",
+                    "Live stream preview",
+                    UiPrefs::state(cx).stream_tooltip_preview,
+                )
+                .description("Show a thumbnail when hovering over the stream title or category.")
+                .icon("image")
+                .render(
+                    |checked, window, cx| {
+                        UiPrefs::update(cx, |state| state.stream_tooltip_preview = checked);
+                        window.refresh();
+                    },
                     cx,
                 ),
             ],

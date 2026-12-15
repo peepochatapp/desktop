@@ -30,6 +30,7 @@ pub struct UiState {
     pub color_scheme: ColorScheme,
     pub sidebar_visible: bool,
     pub window: Option<WindowGeometry>,
+    pub stream_tooltip_preview: bool,
     pub emote_tooltip_preview: bool,
     pub emote_tooltip_details: bool,
 }
@@ -43,6 +44,7 @@ impl Default for UiState {
             color_scheme: ColorScheme::Gray,
             sidebar_visible: true,
             window: None,
+            stream_tooltip_preview: false,
             emote_tooltip_preview: false,
             emote_tooltip_details: false,
         }
@@ -155,6 +157,7 @@ mod tests {
                 height: 800.0,
                 maximized: false,
             }),
+            stream_tooltip_preview: true,
             emote_tooltip_preview: true,
             emote_tooltip_details: true,
         };
@@ -169,6 +172,7 @@ mod tests {
         assert_eq!(partial.theme_mode, ThemeMode::Light);
         assert!(partial.sidebar_visible);
         assert!(partial.automatic_update_checks);
+        assert!(!partial.stream_tooltip_preview);
         assert!(!partial.emote_tooltip_preview);
         assert!(!partial.emote_tooltip_details);
     }

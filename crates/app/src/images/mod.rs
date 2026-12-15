@@ -3,4 +3,4 @@ mod element;
 mod store;
 
 pub use element::remote_image;
-pub use store::{ImageStore, notification_icon};
+pub use store::{ImageStatus, ImageStore, notification_icon};

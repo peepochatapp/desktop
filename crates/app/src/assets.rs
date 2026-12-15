@@ -56,6 +56,7 @@ gpui_kit::assets::icon_assets!(
         Hash,
         Highlighter,
         IdCard,
+        Image,
         Images,
         Layers,
         Layers2,

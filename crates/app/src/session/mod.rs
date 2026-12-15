@@ -53,7 +53,7 @@ use peepochat_twitch::commands::{
     ChatCommandContext, ChatCommandResult, CommandFeedbackLevel, execute_chat_command,
 };
 use peepochat_twitch::eventsub::{DesiredSubscription, EventSubHandle};
-use peepochat_twitch::helix::{ChatSettingsUpdate, HelixClient, TwitchEmote};
+use peepochat_twitch::helix::{ChannelInformation, ChatSettingsUpdate, HelixClient, TwitchEmote};
 use peepochat_twitch::moderation::permissions::{
     AccountContext, actor_can_moderate, has_moderation_scope,
 };
@@ -1863,7 +1863,7 @@ impl Session {
         ));
     }
 
-    fn apply_poll(&mut self, poll: ChannelPoll, cx: &mut Context<Self>) {
+    fn apply_poll(&mut self, mut poll: ChannelPoll, cx: &mut Context<Self>) {
         if let Some(streams) = poll.streams {
             for (login, room) in &self.rooms {
                 let stream = streams
@@ -1883,7 +1883,16 @@ impl Session {
                     let previous = room.last_stream_start.flatten();
                     room.last_stream_start =
                         Some(previous.max(stream.as_ref().map(|s| s.started_at)));
-                    if room.stream != stream {
+                    let info = poll.offline_info.remove(login);
+                    let info_changed = if stream.is_some() {
+                        room.offline_info.take().is_some()
+                    } else if info.is_some() && room.offline_info != info {
+                        room.offline_info = info;
+                        true
+                    } else {
+                        false
+                    };
+                    if info_changed || room.stream != stream {
                         room.stream = stream;
                         cx.notify();
                     }
@@ -2490,6 +2499,7 @@ impl Session {
 }
 
 pub struct ChannelPoll {
+    offline_info: HashMap<String, ChannelInformation>,
     logins: HashSet<String>,
     streams: Option<Vec<peepochat_model::LiveStream>>,
     users: Option<Vec<peepochat_model::TwitchUser>>,
@@ -2523,7 +2533,28 @@ async fn poll_channels(helix: &HelixClient, logins: &[String]) -> ChannelPoll {
             }
         }
     }
+    let mut offline_info = HashMap::new();
+    if let (Some(streams), Some(users)) = (&streams, &users) {
+        let live_ids: HashSet<_> = streams
+            .iter()
+            .map(|stream| stream.user_id.as_str())
+            .collect();
+        let ids: Vec<_> = users
+            .iter()
+            .map(|user| user.id.as_str())
+            .filter(|id| !live_ids.contains(id))
+            .collect();
+        match helix.get_channels_by_broadcaster_id(&ids).await {
+            Ok(channels) => {
+                for channel in channels {
+                    offline_info.insert(normalize_login(&channel.broadcaster_login), channel);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "failed to refresh offline channel information"),
+        }
+    }
     ChannelPoll {
+        offline_info,
         logins: logins.iter().cloned().collect(),
         streams,
         users,
@@ -2581,6 +2612,50 @@ mod tests {
                 created_at: None,
             }),
         )
+    }
+
+    #[gpui_kit::test]
+    fn offline_channel_info_survives_missing_results_and_refreshes(cx: &mut TestAppContext) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = ops::set_active_channel(&create_default_config(), "one");
+        let session = cx.update(|cx| Session::offline(dir.path().into(), config, cx));
+        session.update(cx, |session, cx| {
+            let room = session.room("one").unwrap();
+            for (title, expected) in [
+                (Some("First"), "First"),
+                (None, "First"),
+                (Some("Next"), "Next"),
+            ] {
+                let offline_info = title
+                    .map(|title| {
+                        (
+                            "one".into(),
+                            super::ChannelInformation {
+                                broadcaster_id: "1".into(),
+                                broadcaster_login: "one".into(),
+                                title: title.into(),
+                                game_name: "Chess".into(),
+                                game_id: "2".into(),
+                            },
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                session.apply_poll(
+                    super::ChannelPoll {
+                        logins: ["one".to_owned()].into(),
+                        streams: Some(vec![]),
+                        users: None,
+                        offline_info,
+                    },
+                    cx,
+                );
+                let room = room.read(cx);
+                assert!(room.stream.is_none());
+                assert_eq!(room.offline_info.as_ref().unwrap().title, expected);
+            }
+        });
     }
 
     #[test]

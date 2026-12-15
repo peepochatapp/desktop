@@ -677,6 +677,7 @@ mod tests {
             thumbnail_url: String::new(),
         };
         let poll = |streams| super::super::ChannelPoll {
+            offline_info: Default::default(),
             logins: ["one".to_owned()].into(),
             streams,
             users: None,

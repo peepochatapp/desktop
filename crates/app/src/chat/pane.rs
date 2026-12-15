@@ -35,6 +35,7 @@ use crate::ui::menu::{Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, 
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
+use crate::ui_state::UiPrefs;
 use crate::windows;
 
 pub const TIMEOUT_PRESETS: [(&str, u64); 7] = [
@@ -1315,13 +1316,19 @@ impl ChatPane {
         }
         let palette = *cx.palette();
         let config = &self.session.read(cx).config().chat.stream_info;
-        let stream = self.room.read(cx).stream.clone();
+        let room = self.room.read(cx);
+        let stream = room.stream.as_ref();
         let live = stream.is_some();
+        let (title, category) = if let Some(stream) = stream {
+            (stream.title.as_str(), stream.game_name.as_str())
+        } else if let Some(info) = &room.offline_info {
+            (info.title.as_str(), info.game_name.as_str())
+        } else {
+            ("", "")
+        };
         let headline = format_stream_headline(
-            stream.as_ref().map_or("", |stream| stream.title.as_str()),
-            stream
-                .as_ref()
-                .map_or("", |stream| stream.game_name.as_str()),
+            title,
+            category,
             config.title_enabled,
             config.category_enabled,
             live,
@@ -1332,7 +1339,7 @@ impl ChatPane {
         if !show_viewers && !show_uptime && !show_headline {
             return None;
         }
-        let uptime = stream.as_ref().map(|stream| {
+        let uptime = stream.map(|stream| {
             format_stream_uptime((Utc::now() - stream.started_at).num_milliseconds())
         });
         Some(
@@ -1348,7 +1355,7 @@ impl ChatPane {
                 .py_1p5()
                 .tw_text_xs()
                 .text_color(palette.muted_foreground)
-                .when_some(stream.as_ref().filter(|_| show_viewers), |this, stream| {
+                .when_some(stream.filter(|_| show_viewers), |this, stream| {
                     this.child(
                         div()
                             .flex()
@@ -1368,7 +1375,12 @@ impl ChatPane {
                             .truncate()
                             .text_center()
                             .text_color(palette.foreground.opacity(0.8))
-                            .child(headline),
+                            .id("stream-headline")
+                            .child(headline.clone())
+                            .app_tooltip(stream_tooltip(
+                                headline,
+                                stream.map(|s| s.thumbnail_url.clone()),
+                            )),
                     )
                 })
                 .when(show_uptime, |this| {
@@ -1697,6 +1709,45 @@ pub fn channel_avatar(login: &str, url: Option<&str>, size: Pixels, cx: &App) ->
     }
 }
 
+fn stream_preview_url(template: &str, minute: i64) -> String {
+    let url = template
+        .replace("{width}", "320")
+        .replace("{height}", "180");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}t={minute}")
+}
+
+fn stream_tooltip(headline: String, thumbnail: Option<String>) -> Tooltip {
+    let headline = SharedString::from(headline);
+    Tooltip::element(move |_, cx| {
+        let preview = thumbnail
+            .as_deref()
+            .filter(|url| !url.is_empty() && UiPrefs::state(cx).stream_tooltip_preview)
+            .map(|url| SharedString::from(stream_preview_url(url, Utc::now().timestamp() / 60)))
+            .filter(|url| {
+                matches!(
+                    ImageStore::get(url, cx),
+                    crate::images::ImageStatus::Ready(_)
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(preview, |this, url| {
+                this.child(
+                    remote_image(url)
+                        .w(px(320.))
+                        .h(px(180.))
+                        .corner_radius(px(4.)),
+                )
+            })
+            .child(headline.clone())
+    })
+    .placement(gpui_kit::base::Placement::Bottom)
+    .max_width(px(344.))
+}
+
 pub fn format_stream_headline(
     title: &str,
     game: &str,
@@ -1803,7 +1854,27 @@ mod tests {
     }
 
     #[test]
+    fn stream_preview_resolves_dimensions_and_refreshes_each_minute() {
+        assert_eq!(
+            stream_preview_url("https://example.org/{width}x{height}.jpg", 42),
+            "https://example.org/320x180.jpg?t=42"
+        );
+        assert_eq!(
+            stream_preview_url("https://example.org/live.jpg?a=b", 43),
+            "https://example.org/live.jpg?a=b&t=43"
+        );
+    }
+
+    #[test]
     fn headline_matches_web_rules() {
+        assert_eq!(
+            format_stream_headline("Hi", "Chess", true, true, false),
+            "Chess — Hi"
+        );
+        assert_eq!(
+            format_stream_headline("Hi", "Chess", false, true, false),
+            "Chess"
+        );
         assert_eq!(format_stream_headline("", "", true, true, false), "Offline");
         assert_eq!(
             format_stream_headline("", "", true, true, true),
