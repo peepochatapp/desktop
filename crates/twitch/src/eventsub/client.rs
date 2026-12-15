@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use futures::{SinkExt, Stream, StreamExt};
 use peepochat_irc::backoff::{ReconnectBackoffParams, compute_reconnect_delay_ms};
 use peepochat_model::Timestamp;
-use rand::Rng;
+use rand::RngExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;

@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::Utc;
 use futures::{SinkExt, Stream, StreamExt};
 use peepochat_model::{ChatEvent, ConnectionRole, normalize_login};
-use rand::Rng;
+use rand::RngExt;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
