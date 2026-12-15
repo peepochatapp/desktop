@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ async fn install_to(update: Update, destination: PathBuf) -> Result<PathBuf> {
         file.write_all(&chunk).await?;
     }
     ensure!(
-        received == update.size && format!("sha256:{:x}", hash.finalize()) == update.digest,
+        received == update.size && format_digest(&hash.finalize()) == update.digest,
         "Package verification failed"
     );
     file.flush().await?;
@@ -46,6 +47,13 @@ async fn install_to(update: Update, destination: PathBuf) -> Result<PathBuf> {
         Ok(destination)
     })
     .await?
+}
+
+fn format_digest(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::from("sha256:"), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -123,6 +131,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
+    #[test]
+    fn formats_digest_as_lowercase_hex() {
+        assert_eq!(
+            format_digest(&Sha256::digest(b"abc")),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     #[tokio::test]
     async fn replaces_only_after_size_and_hash_match() {
         let dir = tempfile::tempdir().unwrap();
@@ -151,7 +167,7 @@ mod tests {
                 version: semver::Version::new(1, 0, 0),
                 url,
                 size,
-                digest: format!("sha256:{:x}", Sha256::digest(expected)),
+                digest: format_digest(&Sha256::digest(expected)),
             };
             assert_eq!(install_to(update, path.clone()).await.is_ok(), valid);
             server.await.unwrap();
