@@ -21,7 +21,7 @@ peepochat-emotes = { path = "crates/emotes" }
 
 anyhow = "1.0.105"
 async-channel = "2.5.0"
-base64 = "0.22.1"
+base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 dirs = "7"
 futures = "0.3.34"
