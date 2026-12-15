@@ -14,7 +14,14 @@ fn read_env_file(path: &Path, keys: &[&str]) -> Option<String> {
 }
 
 fn embed_windows_resources(manifest_dir: &Path) {
-    let icon = manifest_dir.join("packaging/icons/icon.ico");
+    let nightly = env!("CARGO_PKG_VERSION_PRE").starts_with("nightly.");
+    println!("cargo:rustc-check-cfg=cfg(nightly_build)");
+    let icon = if nightly {
+        println!("cargo:rustc-cfg=nightly_build");
+        manifest_dir.join("packaging/icons/nightly/icon.ico")
+    } else {
+        manifest_dir.join("packaging/icons/icon.ico")
+    };
     println!("cargo:rerun-if-changed={}", icon.display());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

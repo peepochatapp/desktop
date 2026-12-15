@@ -183,6 +183,10 @@ jobs:
       - name: Set version
         run: .github/scripts/set-version.sh "$VERSION"
 
+      - name: Select nightly bundle icons
+        if: needs.plan.outputs.channel == 'nightly'
+        run: cp crates/app/packaging/icons/nightly/{icon.ico,icon.icns,512x512.png} crates/app/packaging/icons/
+
       - name: Package
         run: |
           case "$PLATFORM" in
@@ -206,6 +210,9 @@ jobs:
           fi
           mkdir -p release
           cp "${files[0]}" "release/Peepochat-$VERSION-$PLATFORM$suffix"
+          if [[ $PLATFORM == macos-* ]]; then
+            ditto -c -k --keepParent dist/Peepochat.app "release/Peepochat-$VERSION-$PLATFORM.zip"
+          fi
           ls -la release
 
       - name: Upload release files

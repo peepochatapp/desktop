@@ -1,18 +1,19 @@
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
     prelude::FluentBuilder, px, svg,
 };
 use peepochat_config::AppConfig;
 
-use super::{Workspace, WorkspaceMenu, sidebar::channel_label};
+use super::{AboutWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
+use crate::ui::menu::{Menu, MenuItem, capture_bounds, popup_at};
 use crate::ui::text::ShadcnRadius;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
+use crate::updates::Status;
 
 const TITLE_BAR_HEIGHT: Pixels = px(36.);
 const LOGO_BUTTON: Pixels = px(30.);
@@ -115,6 +116,20 @@ impl Workspace {
                     workspace.set_menu(Some(WorkspaceMenu::App), cx);
                 }
             }))
+            .when(
+                matches!(cx.try_global::<Status>(), Some(Status::Available(_))),
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(palette.primary),
+                    )
+                },
+            )
             .child(capture_bounds(bounds))
             .child(
                 svg()
@@ -259,6 +274,44 @@ impl Workspace {
             .into_any_element()
     }
 
+    pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        if matches!(self.about, Some(AboutWindow::Opening)) {
+            return;
+        }
+        if let Some(AboutWindow::Open(handle)) = self.about
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let options = crate::windows::secondary_options(
+            window,
+            None,
+            gpui_kit::size(px(540.), px(790.)),
+            gpui_kit::size(px(400.), px(360.)),
+            cx,
+        );
+        self.about = Some(AboutWindow::Opening);
+        let owner = cx.entity();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| crate::about::About::new(&owner, window, cx))
+        });
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok((handle, _)) => {
+                let _ = this.update(cx, |workspace, _| {
+                    workspace.about = Some(AboutWindow::Open(handle))
+                });
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to open About");
+                let _ = this.update(cx, |workspace, _| workspace.about = None);
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn render_app_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let anchor = self.logo_bounds.get()?;
         let weak = cx.weak_entity();
@@ -268,17 +321,16 @@ impl Workspace {
                 let _ = weak.update(cx, |workspace, cx| workspace.close_menu(cx));
             }
         };
-        let dnd = self.config(cx).highlights.do_not_disturb_enabled;
         let settings = {
             let weak = weak.clone();
             move |window: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |workspace, cx| workspace.open_settings(window, cx));
             }
         };
-        let toggle_dnd = {
+        let about = {
             let weak = weak.clone();
-            move |_: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |workspace, cx| workspace.toggle_do_not_disturb(cx));
+            move |window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |workspace, cx| workspace.open_about(window, cx));
             }
         };
         let toggle_sidebar = {
@@ -287,10 +339,21 @@ impl Workspace {
                 let _ = weak.update(cx, |workspace, cx| workspace.toggle_sidebar(cx));
             }
         };
+        let mut about = MenuItem::new("About", about).icon("info");
+        if matches!(cx.try_global::<Status>(), Some(Status::Available(_))) {
+            about = about.trailing(
+                div()
+                    .text_size(px(11.))
+                    .text_color(cx.palette().primary)
+                    .child("Update available"),
+            );
+        }
         let menu = Menu::new("app-menu", dismiss)
             .width(px(208.))
             .trigger(anchor)
+            .entry(about)
             .entry(MenuItem::new("Settings", settings).icon("settings"))
+            .separator()
             .entry(
                 MenuItem::new(
                     if self.sidebar_visible {
@@ -302,10 +365,6 @@ impl Workspace {
                 )
                 .icon("panel-left"),
             )
-            .entry(MenuEntry::Checkbox(
-                MenuItem::new("Do not disturb", toggle_dnd),
-                dnd,
-            ))
             .separator()
             .entry(
                 MenuItem::new("Exit Peepochat", |_, cx| cx.quit())

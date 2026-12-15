@@ -14,6 +14,8 @@ from pathlib import Path
 
 PACKAGING = Path(__file__).resolve().parent
 ICONS = PACKAGING / "icons"
+if "--nightly" in sys.argv:
+    ICONS = ICONS / "nightly"
 MASTER = ICONS / "appicon-1024.png"
 
 PNG_SIZES = [512]
@@ -112,6 +114,8 @@ def main() -> int:
         scratch = Path(tmp)
         for size in PNG_SIZES:
             resize(MASTER, size, ICONS / f"{size}x{size}.png")
+        if "--nightly" in sys.argv:
+            resize(MASTER, 256, ICONS / "256x256.png")
         write_ico(ICONS / "icon.ico", scratch)
         macos_master = scratch / "macos-1024.png"
         pad_for_macos(macos_master)

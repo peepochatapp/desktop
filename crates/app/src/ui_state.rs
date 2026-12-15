@@ -24,6 +24,8 @@ pub struct WindowGeometry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
+    pub automatic_update_checks: bool,
+    pub update_channel: crate::updates::Channel,
     pub theme_mode: ThemeMode,
     pub color_scheme: ColorScheme,
     pub sidebar_visible: bool,
@@ -35,6 +37,8 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            automatic_update_checks: true,
+            update_channel: crate::updates::Channel::installed(),
             theme_mode: ThemeMode::System,
             color_scheme: ColorScheme::Gray,
             sidebar_visible: true,
@@ -139,6 +143,8 @@ mod tests {
         let store = UiStateStore::new(dir.path().to_path_buf());
         assert_eq!(store.load(), UiState::default());
         let state = UiState {
+            automatic_update_checks: false,
+            update_channel: crate::updates::Channel::Nightly,
             theme_mode: ThemeMode::Dark,
             color_scheme: ColorScheme::Purple,
             sidebar_visible: false,
@@ -162,6 +168,7 @@ mod tests {
         let partial = store.load();
         assert_eq!(partial.theme_mode, ThemeMode::Light);
         assert!(partial.sidebar_visible);
+        assert!(partial.automatic_update_checks);
         assert!(!partial.emote_tooltip_preview);
         assert!(!partial.emote_tooltip_details);
     }

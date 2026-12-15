@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod alerts;
 mod assets;
 mod backup_extras;
@@ -15,6 +16,7 @@ mod shell;
 mod theme;
 mod ui;
 mod ui_state;
+mod updates;
 mod windows;
 
 use gpui_kit::*;
@@ -40,6 +42,7 @@ fn main() -> anyhow::Result<()> {
             tracing::error!(%error, "failed to load bundled fonts");
         }
         let ui_state = UiPrefs::init(UiStateStore::new(runtime::config_dir()), cx);
+        updates::init(cx);
         theme::apply_theme(
             ui_state.theme_mode,
             ui_state.color_scheme,

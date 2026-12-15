@@ -55,6 +55,11 @@ enum Dialog {
     Login(Entity<LoginDialog>),
 }
 
+enum AboutWindow {
+    Opening,
+    Open(AnyWindowHandle),
+}
+
 enum SettingsWindow {
     Opening(SettingsPage),
     Open(AnyWindowHandle, WeakEntity<Settings>),
@@ -95,6 +100,7 @@ pub struct Workspace {
     dialog: Option<Dialog>,
     search: Option<search::SearchWindow>,
     settings: Option<SettingsWindow>,
+    about: Option<AboutWindow>,
     closing_dialog: Option<Dialog>,
     focus: FocusHandle,
     focus_return: Option<FocusHandle>,
@@ -126,6 +132,7 @@ impl Workspace {
     ) -> Self {
         Self::register_desktop_notifications(window, cx);
         let subscriptions = vec![
+            cx.observe_global::<crate::updates::Status>(|_, cx| cx.notify()),
             cx.observe(&session, |workspace, session, cx| {
                 let center = &session.read(cx).pings;
                 if center.entries(workspace.live_tab).rows.is_empty() {
@@ -168,6 +175,7 @@ impl Workspace {
             dialog: None,
             search: None,
             settings: None,
+            about: None,
             closing_dialog: None,
             focus: cx.focus_handle(),
             focus_return: None,
@@ -179,7 +187,7 @@ impl Workspace {
             sidebar_generation: 0,
             watched_rooms: HashMap::new(),
             geometry: Rc::default(),
-            toasts: cx.new(|_| ToastLayer::default()),
+            toasts: cx.new(ToastLayer::workspace),
             bounds_task: None,
             live_tab: false,
             selection: None,

@@ -733,6 +733,28 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn about_reuses_its_window_and_reopens_after_close(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, _) = workspace(cx);
+        cx.update(|cx| cx.set_global(crate::updates::Status::Current(chrono::Local::now())));
+        let open = |cx: &mut TestAppContext| {
+            main.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_about(window, cx);
+                    workspace.open_about(window, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            secondary(cx, main)
+        };
+        let about = open(cx);
+        assert_eq!(open(cx), about);
+        cx.simulate_keystrokes(about, "escape");
+        assert_eq!(cx.windows(), vec![main]);
+        assert_ne!(open(cx), about);
+    }
+
+    #[gpui_kit::test]
     fn settings_reuses_its_window_and_reopens_after_close(cx: &mut TestAppContext) {
         let (_dir, main, workspace, _) = workspace(cx);
         main.update(cx, |_, window, cx| {

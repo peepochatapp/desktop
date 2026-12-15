@@ -30,6 +30,14 @@ Supported targets are Windows x64, macOS arm64 and Linux x64. Bundles are built 
 - **macOS arm64** (`.app` and `.dmg`): `cargo packager --release --formats app,dmg`
 - **Linux x64** (AppImage): `crates/app/packaging/linux/build-appimage.sh`
 
+## Updating Peepochat
+
+Open **About** from the Peepochat logo menu to check for updates, choose Stable or Nightly, and install a newer version. By default, release builds check GitHub at startup and every six hours. You can turn off automatic checks in About. When a new version is available, choose **Update and restart** in the notification or install it later from About. A dot on the logo indicates an available update. The channel preference stays on this device and defaults to the installed build’s channel.
+
+Switching channels never downgrades the app. A nightly can update to the stable version it previews or a later stable version. Until then, selecting Stable pauses nightly updates. The icon follows the installed build.
+
+The updater checks the package size and SHA-256 digest from GitHub Releases before running the Windows installer or replacing the Linux AppImage or macOS app bundle. On Linux and macOS, keep the app in a writable folder. On macOS, move Peepochat out of the disk image before updating. The Releases link in About also provides manual downloads.
+
 ## How are releases made?
 
 Releases are built by the [Release workflow](.github/workflows/release.yml) for all three targets:

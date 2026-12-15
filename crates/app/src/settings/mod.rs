@@ -4,7 +4,7 @@ mod chat;
 mod data;
 mod notifications;
 mod users;
-mod widgets;
+pub(crate) mod widgets;
 
 use std::collections::HashMap;
 
@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    div, img, prelude::FluentBuilder, px,
+    div, prelude::FluentBuilder, px,
 };
 use peepochat_config::{
     AppConfig, CHAT_EMOTE_SCALE_MAX, CHAT_EMOTE_SCALE_MIN, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN,
@@ -23,10 +23,9 @@ use peepochat_config::{
 
 use crate::chat::row::lucide;
 use crate::dialogs::login::LoginDialog;
-use crate::runtime;
 use crate::session::{NoticeLevel, Session};
 use crate::shell::{Workspace, hotkeys::ToggleSettings};
-use crate::theme::{ActivePalette, mono_font};
+use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
 use crate::ui::motion;
@@ -558,45 +557,6 @@ impl Settings {
                             .child("Preferences"),
                     )
                     .child(rows),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_2p5()
-                    .border_t_1()
-                    .border_color(palette.border.opacity(0.6))
-                    .px_2p5()
-                    .py_2()
-                    .child(
-                        img("brand/appicon.png")
-                            .size(px(28.))
-                            .flex_shrink_0()
-                            .tw_rounded_md()
-                            .border_1()
-                            .border_color(palette.border.opacity(0.4)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .tw_text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.foreground)
-                                    .child("Peepochat"),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .font_family(mono_font(cx))
-                                    .text_size(px(10.))
-                                    .text_color(palette.muted_foreground.opacity(0.8))
-                                    .child(format!("v{}", runtime::APP_VERSION)),
-                            ),
-                    ),
             )
             .into_any_element()
     }

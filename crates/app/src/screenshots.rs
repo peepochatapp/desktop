@@ -255,6 +255,28 @@ fn render_screenshots() {
     });
     capture(&mut cx, window, &output, "workspace-dark");
     cx.update_window(window, |_, window, cx| {
+        cx.set_global(crate::updates::Status::Current(chrono::Local::now()));
+        workspace.update(cx, |workspace, cx| workspace.open_about(window, cx));
+    })
+    .expect("open About");
+    cx.run_until_parked();
+    let about = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("About window");
+    capture(&mut cx, about, &output, "about-dark");
+    dispatch(
+        &mut cx,
+        about,
+        PlatformInput::Scroll(gpui_kit::ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+            ..Default::default()
+        }),
+    );
+    capture(&mut cx, about, &output, "about-credits-dark");
+    cx.update_window(about, |_, window, _| window.remove_window())
+        .expect("close About");
+    cx.update_window(window, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.open_search(Some("in:* ".into()), window, cx)
         });
@@ -369,10 +391,12 @@ fn render_screenshots() {
 
     cx.update(|cx| {
         workspace.update(cx, |workspace, cx| {
+            cx.set_global(crate::updates::available_fixture());
             workspace.set_menu(Some(crate::shell::WorkspaceMenu::App), cx)
         });
     });
     capture(&mut cx, window, &output, "app-menu-dark");
+    cx.update(|cx| cx.set_global(crate::updates::Status::Idle));
 
     cx.update(|cx| {
         session.update(cx, |session, cx| {

@@ -17,6 +17,8 @@ const EMBEDDED: &[(&str, &[u8])] = embedded![
     "brand/twitch.svg",
     "brand/icon.svg",
     "brand/appicon.png",
+    "brand/owo-logo.png",
+    "brand/owo-supporter.png",
     "fonts/Outfit-Regular.ttf",
     "fonts/Outfit-Medium.ttf",
     "fonts/Outfit-SemiBold.ttf",
@@ -98,6 +100,10 @@ pub struct AppAssets;
 
 impl AppAssets {
     pub fn get(path: &str) -> Option<&'static [u8]> {
+        #[cfg(nightly_build)]
+        if path == "brand/appicon.png" {
+            return Some(include_bytes!("../packaging/icons/nightly/256x256.png"));
+        }
         EMBEDDED
             .iter()
             .find(|(candidate, _)| *candidate == path)
