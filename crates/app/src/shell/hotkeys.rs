@@ -455,6 +455,9 @@ impl Workspace {
     }
 
     fn target_pane(&self, window: &Window, cx: &App) -> Option<Entity<ChatPane>> {
+        if self.notifications_fill_window(window) {
+            return None;
+        }
         let panes = self.visible_panes(cx);
         if let Some((_, pane)) = panes
             .iter()
@@ -582,6 +585,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let composer_was_focused = self.composer_focused(window, cx);
+        if self.notifications_fill_window(window) {
+            self.close_menu(cx);
+        }
         self.select_sidebar_entry(key, cx);
         if composer_was_focused && let Some(login) = entry_login(entry) {
             self.pending_composer_focus = Some(login);

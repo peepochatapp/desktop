@@ -766,13 +766,43 @@ impl Render for Workspace {
         let palette = *cx.palette();
         self.geometry.borrow_mut().panes.clear();
         self.geometry.borrow_mut().containers.clear();
-        let main = self.render_main(window, cx);
+        let full_notifications = self.notifications_fill_window(window);
+        let main = if full_notifications {
+            self.sync_visible_rooms(&[], cx);
+            if !self.focus.is_focused(window) {
+                self.focus_return = window.focused(cx);
+                window.focus(&self.focus, cx);
+            }
+            None
+        } else {
+            Some(self.render_main(window, cx))
+        };
         self.sync_watched_rooms(cx);
-        self.apply_pending_focus(window, cx);
-        self.track_focused_pane(window, cx);
-        let sidebar = self
-            .sidebar_visible
-            .then(|| self.render_sidebar(window, cx));
+        let chat = main.map(|main| {
+            self.apply_pending_focus(window, cx);
+            self.track_focused_pane(window, cx);
+            let sidebar = self
+                .sidebar_visible
+                .then(|| self.render_sidebar(window, cx));
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .children(sidebar)
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .bg(palette.chat_background)
+                        .child(main),
+                )
+        });
         let title_bar = self.render_title_bar(window, cx);
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(window, cx);
@@ -801,30 +831,21 @@ impl Render for Workspace {
             .text_color(palette.foreground)
             .font_family(UI_FONT_FAMILY)
             .line_height(gpui_kit::relative(1.5))
+            .when(full_notifications, |root| {
+                root.on_key_down(
+                    cx.listener(|workspace, event: &gpui_kit::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            workspace.close_menu(cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+            })
             .when_some(cursor, |this, cursor| this.cursor(cursor))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(title_bar)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .children(sidebar)
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .bg(palette.chat_background)
-                            .child(main),
-                    ),
-            )
+            .children(chat)
             .children(dialog.map(|dialog| deferred(dialog).with_priority(layers::DIALOG)))
             .children(menu)
             .child(self.toasts.clone())

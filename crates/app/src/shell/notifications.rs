@@ -159,13 +159,16 @@ impl Workspace {
         self.session.read(cx).pings.edit(action);
     }
 
+    pub(super) fn notifications_fill_window(&self, window: &Window) -> bool {
+        matches!(self.menu, Some(WorkspaceMenu::Notifications))
+            && window.viewport_size().width < px(640.)
+    }
+
     pub(super) fn render_notifications(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let mut anchor = self.bell_bounds.get()?;
-        anchor.origin.x += window.viewport_size().width;
         let palette = *cx.palette();
         let dnd = self.config(cx).highlights.do_not_disturb_enabled;
         let bell_offset = motion::value(
@@ -283,25 +286,13 @@ impl Workspace {
             );
         let mut panel = div()
             .id("notification-center")
+            .test_support()
             .occlude()
             .overflow_hidden()
-            .w(px(448.).min(size.width - px(16.)))
-            .h(px(596.).min(size.height - anchor.bottom() - px(12.)))
             .flex()
             .flex_col()
-            .tw_rounded_lg()
-            .border_1()
-            .border_color(palette.foreground.opacity(0.1))
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
-            .shadow_md()
-            .on_mouse_down_out(
-                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    if !anchor.contains(&event.position) {
-                        this.close_menu(cx);
-                    }
-                }),
-            )
             .child(header);
         if show_tabs {
             let mut tabs = div()
@@ -462,6 +453,25 @@ impl Workspace {
                     .children(controls),
             );
         }
+        if self.notifications_fill_window(window) {
+            return Some(panel.flex_1().min_h_0().w_full().into_any_element());
+        }
+        let mut anchor = self.bell_bounds.get()?;
+        anchor.origin.x += size.width;
+        let panel = panel
+            .w(px(448.).min(size.width - px(16.)))
+            .h(px(596.).min(size.height - anchor.bottom() - px(12.)))
+            .tw_rounded_lg()
+            .border_1()
+            .border_color(palette.foreground.opacity(0.1))
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(
+                move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    if !anchor.contains(&event.position) {
+                        this.close_menu(cx);
+                    }
+                },
+            ));
         Some(named_popup_at(
             "notification-popup",
             point(anchor.right(), anchor.bottom() + px(2.)),

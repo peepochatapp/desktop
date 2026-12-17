@@ -676,6 +676,49 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn notifications_fill_narrow_windows_and_keep_selection_on_resize(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (_dir, main, _, session) = workspace(cx);
+        seed_pings(&session, 1, cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        click(&mut view, "notifications");
+        view.run_until_parked();
+        click(&mut view, "select-delete");
+        view.run_until_parked();
+        click(&mut view, "select-pings");
+        view.run_until_parked();
+        for width in [480., 640., 639., 980., 480.] {
+            cx.simulate_window_resize(main, size(px(width), px(360.)));
+            view.run_until_parked();
+            view.update(|window, _| {
+                let find = |id: &'static str| {
+                    gpui_kit::base::test_support::find(window, &[], &id.into())
+                        .map(|el| el.bounds())
+                };
+                let panel = find("notification-center").unwrap();
+                assert!(find("delete-selected").is_some());
+                if width < 640. {
+                    assert_eq!(panel.left(), px(0.));
+                    assert_eq!(panel.top(), px(36.));
+                    assert_eq!(panel.right(), px(width));
+                    assert_eq!(panel.bottom(), px(360.));
+                    assert!(find("add-channel").is_none());
+                } else {
+                    assert_eq!(panel.size.width, px(448.));
+                    assert!(find("add-channel").is_some());
+                }
+            });
+        }
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        view.update(|window, _| {
+            assert!(
+                gpui_kit::base::test_support::find(window, &[], &"add-channel".into()).is_some()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn notification_menu_marks_read_and_navigates_without_opening_a_window(
         cx: &mut TestAppContext,
     ) {
@@ -686,7 +729,7 @@ pub(crate) mod tests {
         click(&mut view, "notifications");
         view.run_until_parked();
         assert!(session.read_with(&view.cx, |s, _| s.pings.history.rows[0].unread));
-        for width in [820., 720., 980.] {
+        for width in [820., 720., 980., 480.] {
             cx.simulate_window_resize(
                 main,
                 gpui_kit::size(gpui_kit::px(width), gpui_kit::px(600.)),
