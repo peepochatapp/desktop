@@ -719,5 +719,9 @@ fn render_screenshots() {
     let _ = cx.update_window(window, |_, window, cx| {
         workspace.update(cx, |workspace, cx| workspace.open_add_channel(window, cx));
     });
-    capture(&mut cx, window, &output, "add-channel-light");
+    cx.run_until_parked();
+    let add_channel = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("add channel window");
+    capture(&mut cx, add_channel, &output, "add-channel-light");
 }

@@ -8,8 +8,8 @@ use peepochat_config::{
     AppConfig, active_channel_login, active_split, ops, split_layout::SplitLayoutEdge,
 };
 
+use super::Workspace;
 use super::sidebar::{SidebarEntry, sidebar_entries};
-use super::{Dialog, Workspace};
 use crate::chat::pane::{ChatPane, ClearSelection, CopySelection, SELECTION_KEY_CONTEXT};
 use crate::session::NoticeLevel;
 use crate::ui_state::UiPrefs;
@@ -281,12 +281,6 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Surface {
-    AddChannel,
-    Login,
-}
-
 pub fn visible_logins(config: &AppConfig) -> Vec<String> {
     if config.twitch.channels.is_empty() {
         return Vec::new();
@@ -330,7 +324,7 @@ impl Workspace {
         macro_rules! pane_actions {
             ($element:expr, $($action:ident => $handler:expr),* $(,)?) => {
                 $element$(.on_action(cx.listener(|workspace, _: &$action, window, cx| {
-                    if workspace.surface().is_none() && let Some(pane) = workspace.target_pane(window, cx) {
+                    if workspace.dialog.is_none() && let Some(pane) = workspace.target_pane(window, cx) {
                         pane.update(cx, |pane, cx| ($handler)(pane, window, cx));
                     }
                 })))*
@@ -370,7 +364,7 @@ impl Workspace {
                     workspace.focus_neighbor(SplitLayoutEdge::Bottom, window, cx)
                 }))
                 .on_action(cx.listener(|workspace, _: &CloseChannel, window, cx| {
-                    if workspace.surface().is_none()
+                    if workspace.dialog.is_none()
                         && let Some(pane) = workspace.target_pane(window, cx)
                     {
                         let login = pane.read(cx).login().to_owned();
@@ -383,15 +377,17 @@ impl Workspace {
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &AddChannel, window, cx| {
-                    workspace.toggle_add_channel(window, cx)
+                    if workspace.dialog.is_none() {
+                        workspace.open_add_channel(window, cx);
+                    }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleSettings, window, cx| {
-                    if workspace.surface().is_none() {
+                    if workspace.dialog.is_none() {
                         workspace.open_settings(window, cx);
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleSidebar, _, cx| {
-                    if workspace.surface().is_none() {
+                    if workspace.dialog.is_none() {
                         workspace.toggle_sidebar(cx);
                     }
                 }))
@@ -402,24 +398,24 @@ impl Workspace {
                     workspace.reload_visible_emotes(cx)
                 }))
                 .on_action(cx.listener(|workspace, _: &FocusComposer, window, cx| {
-                    if workspace.surface().is_none()
+                    if workspace.dialog.is_none()
                         && let Some(pane) = workspace.target_pane(window, cx)
                     {
                         pane.update(cx, |pane, cx| pane.focus_composer(window, cx));
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &SearchMessages, window, cx| {
-                    if workspace.surface().is_none() {
+                    if workspace.dialog.is_none() {
                         workspace.open_search(None, window, cx);
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleNotifications, _, cx| {
-                    if workspace.surface().is_none() {
+                    if workspace.dialog.is_none() {
                         workspace.toggle_notifications(cx);
                     }
                 }))
                 .on_action(cx.listener(|workspace, _: &ToggleDoNotDisturb, _, cx| {
-                    if workspace.surface().is_none() {
+                    if workspace.dialog.is_none() {
                         workspace.toggle_do_not_disturb(cx);
                     }
                 }));
@@ -436,13 +432,6 @@ impl Workspace {
             SelectSidebarEntry9 => 8,
             SelectSidebarEntry10 => 9,
         )
-    }
-
-    fn surface(&self) -> Option<Surface> {
-        self.dialog.as_ref().map(|dialog| match dialog {
-            Dialog::AddChannel(_) => Surface::AddChannel,
-            Dialog::Login(_) => Surface::Login,
-        })
     }
 
     fn visible_panes(&self, cx: &App) -> Vec<(String, Entity<ChatPane>)> {
@@ -487,16 +476,8 @@ impl Workspace {
             .any(|(_, pane)| pane.read(cx).composer_focused(window, cx))
     }
 
-    fn toggle_add_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.surface() {
-            None => self.open_add_channel(window, cx),
-            Some(Surface::AddChannel) => self.close_dialog(cx),
-            Some(_) => {}
-        }
-    }
-
     fn toggle_target_emote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.surface().is_some() {
+        if self.dialog.is_some() {
             return;
         }
         let Some(pane) = self.target_pane(window, cx) else {
@@ -510,7 +491,7 @@ impl Workspace {
     }
 
     fn reload_visible_emotes(&mut self, cx: &mut Context<Self>) {
-        if self.surface().is_some() {
+        if self.dialog.is_some() {
             return;
         }
         let logins = visible_logins(self.config(cx));
@@ -542,7 +523,7 @@ impl Workspace {
     fn cycle_sidebar(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let config = self.config(cx);
         let entries = sidebar_entries(config);
-        if entries.len() < 2 || self.surface().is_some() {
+        if entries.len() < 2 || self.dialog.is_some() {
             return;
         }
         let active = active_split(config);
@@ -567,7 +548,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.surface().is_some() {
+        if self.dialog.is_some() {
             return;
         }
         let Some(current) = self.target_pane(window, cx) else {
@@ -584,7 +565,7 @@ impl Workspace {
     }
 
     fn select_sidebar_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.surface().is_some() {
+        if self.dialog.is_some() {
             return;
         }
         let Some((key, entry)) = sidebar_entries(self.config(cx)).into_iter().nth(index) else {

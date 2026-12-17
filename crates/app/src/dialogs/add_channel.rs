@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render, SharedString,
+    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ListAlignment, ListState, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, list,
     prelude::FluentBuilder, px,
 };
@@ -13,17 +13,13 @@ use peepochat_twitch::channel::{
     followed_channel_list_row_key, is_selectable_followed_channel_list_row,
 };
 
-use super::{dialog_frame, dialog_title};
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
 use crate::session::Session;
 use crate::theme::ActivePalette;
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
 use crate::ui::text::{ShadcnRadius, TailwindText};
-
-pub enum AddChannelEvent {
-    Dismiss,
-}
+use crate::windows::WindowFrame;
 
 enum FollowsState {
     Loading,
@@ -32,6 +28,7 @@ enum FollowsState {
 }
 
 pub struct AddChannelDialog {
+    frame: WindowFrame,
     session: Entity<Session>,
     input: Entity<InputState>,
     follows: FollowsState,
@@ -44,8 +41,6 @@ pub struct AddChannelDialog {
     _load: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
-
-impl EventEmitter<AddChannelEvent> for AddChannelDialog {}
 
 pub fn format_compact_count(count: u64) -> String {
     let (value, suffix) = match count {
@@ -60,19 +55,27 @@ pub fn format_compact_count(count: u64) -> String {
 }
 
 impl AddChannelDialog {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        owner: &Entity<crate::shell::Workspace>,
+        session: Entity<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search follows or add a channel"));
         input.update(cx, |input, cx| input.focus(window, cx));
-        let subscriptions = vec![cx.subscribe_in(
-            &input,
-            window,
-            |dialog, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => dialog.on_query_changed(cx),
-                InputEvent::PressEnter { .. } => dialog.submit_active(cx),
-                _ => {}
-            },
-        )];
+        let subscriptions = vec![
+            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &input,
+                window,
+                |dialog, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => dialog.on_query_changed(cx),
+                    InputEvent::PressEnter { .. } => dialog.submit_active(window, cx),
+                    _ => {}
+                },
+            ),
+        ];
         let load = session.update(cx, |session, cx| session.load_follows(cx));
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -89,6 +92,7 @@ impl AddChannelDialog {
             });
         });
         let mut dialog = Self {
+            frame: WindowFrame::new(owner, "Add channel", window, cx),
             session,
             input,
             follows: FollowsState::Loading,
@@ -146,7 +150,7 @@ impl AddChannelDialog {
         }
     }
 
-    fn submit_active(&mut self, cx: &mut Context<Self>) {
+    fn submit_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let login = self
             .active
             .as_ref()
@@ -158,11 +162,11 @@ impl AddChannelDialog {
             .and_then(Self::row_login)
             .map(str::to_owned);
         if let Some(login) = login {
-            self.add(login, cx);
+            self.add(login, window, cx);
         }
     }
 
-    fn add(&mut self, login: String, cx: &mut Context<Self>) {
+    fn add(&mut self, login: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.submitting {
             return;
         }
@@ -178,7 +182,7 @@ impl AddChannelDialog {
             self.session.update(cx, |session, cx| {
                 session.update_config(cx, |config| ops::set_active_channel(config, &login))
             });
-            cx.emit(AddChannelEvent::Dismiss);
+            window.remove_window();
             return;
         }
         self.submitting = true;
@@ -186,9 +190,9 @@ impl AddChannelDialog {
         let task = self
             .session
             .update(cx, |session, cx| session.add_channel(&login, cx));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             task.await;
-            let _ = this.update(cx, |_, cx| cx.emit(AddChannelEvent::Dismiss));
+            let _ = this.update_in(cx, |_, window, _| window.remove_window());
         })
         .detach();
     }
@@ -220,7 +224,7 @@ impl AddChannelDialog {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "down" => {
                 cx.stop_propagation();
@@ -232,7 +236,7 @@ impl AddChannelDialog {
             }
             "escape" => {
                 cx.stop_propagation();
-                cx.emit(AddChannelEvent::Dismiss);
+                window.remove_window();
             }
             _ => {}
         }
@@ -254,14 +258,12 @@ impl AddChannelDialog {
                 .iter()
                 .any(|channel| channel.login == login)
         };
-        let is_last = index + 1 == self.rows.len();
         let row_shell = |id: String| {
             let hover_key = key.clone();
             div()
                 .id(SharedString::from(id))
                 .flex()
                 .w_full()
-                .when(is_last, |this| this.rounded_b(px(14.)))
                 .items_center()
                 .gap_3()
                 .px_4()
@@ -340,9 +342,9 @@ impl AddChannelDialog {
             FollowedChannelListRow::Add { login } => {
                 let click_login = login.clone();
                 row_shell(format!("add-row-{login}"))
-                    .on_click(
-                        cx.listener(move |dialog, _, _, cx| dialog.add(click_login.clone(), cx)),
-                    )
+                    .on_click(cx.listener(move |dialog, _, window, cx| {
+                        dialog.add(click_login.clone(), window, cx)
+                    }))
                     .child(
                         div()
                             .size(px(32.))
@@ -400,9 +402,9 @@ impl AddChannelDialog {
                         })
                 });
                 row_shell(format!("channel-row-{}", channel.login))
-                    .on_click(
-                        cx.listener(move |dialog, _, _, cx| dialog.add(click_login.clone(), cx)),
-                    )
+                    .on_click(cx.listener(move |dialog, _, window, cx| {
+                        dialog.add(click_login.clone(), window, cx)
+                    }))
                     .child(channel_avatar(
                         &channel.login,
                         avatar.as_deref(),
@@ -465,29 +467,6 @@ impl Render for AddChannelDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         let has_query = !self.query.is_empty();
-        let header = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .border_b_1()
-            .border_color(palette.border)
-            .p_3()
-            .pl_4()
-            .pr_2p5()
-            .child(dialog_title("Add channel", cx))
-            .child(
-                button(
-                    "add-channel-close",
-                    ButtonVariant::Ghost,
-                    ButtonSize::IconSm,
-                    cx,
-                )
-                .child(lucide("x").size(px(16.)))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(AddChannelEvent::Dismiss))),
-            );
-
         let search = div().flex_shrink_0().px_4().pt(px(14.)).pb_3().child(
             div()
                 .relative()
@@ -627,11 +606,9 @@ impl Render for AddChannelDialog {
                 .into_any_element()
         };
 
-        dialog_frame("add-channel-dialog", px(512.), cx)
-            .h(px(560.))
-            .max_h(gpui_kit::relative(0.86))
+        self.frame
+            .render(None, cx)
             .capture_key_down(cx.listener(Self::on_key_down))
-            .child(header)
             .child(search)
             .children(notice)
             .child(div().relative().flex_1().min_h_0().child(body))

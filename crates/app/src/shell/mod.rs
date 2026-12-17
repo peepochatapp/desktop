@@ -22,7 +22,7 @@ use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
 
 use crate::chat::pane::{ChatPane, PaneEvent};
-use crate::dialogs::add_channel::{AddChannelDialog, AddChannelEvent};
+use crate::dialogs::add_channel::AddChannelDialog;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
 use crate::settings::{Settings, SettingsPage};
@@ -49,15 +49,21 @@ pub enum WorkspaceMenu {
     App,
 }
 
-#[derive(Clone)]
-enum Dialog {
-    AddChannel(Entity<AddChannelDialog>),
-    Login(Entity<LoginDialog>),
-}
-
-enum AboutWindow {
+enum SecondaryWindow {
     Opening,
     Open(AnyWindowHandle),
+}
+
+impl SecondaryWindow {
+    fn activate(state: &Option<Self>, cx: &mut App) -> bool {
+        match state {
+            Some(Self::Opening) => true,
+            Some(Self::Open(handle)) => handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok(),
+            None => false,
+        }
+    }
 }
 
 enum SettingsWindow {
@@ -97,11 +103,12 @@ pub struct Workspace {
     visible_panes: Vec<String>,
     sidebar_visible: bool,
     menu: Option<WorkspaceMenu>,
-    dialog: Option<Dialog>,
+    dialog: Option<Entity<LoginDialog>>,
     search: Option<search::SearchWindow>,
     settings: Option<SettingsWindow>,
-    about: Option<AboutWindow>,
-    closing_dialog: Option<Dialog>,
+    about: Option<SecondaryWindow>,
+    add_channel: Option<SecondaryWindow>,
+    closing_dialog: Option<Entity<LoginDialog>>,
     focus: FocusHandle,
     focus_return: Option<FocusHandle>,
     last_focused_pane: Option<String>,
@@ -176,6 +183,7 @@ impl Workspace {
             search: None,
             settings: None,
             about: None,
+            add_channel: None,
             closing_dialog: None,
             focus: cx.focus_handle(),
             focus_return: None,
@@ -427,17 +435,40 @@ impl Workspace {
 
     pub fn open_add_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(cx);
-        let session = self.session.clone();
-        let dialog = cx.new(|cx| AddChannelDialog::new(session, window, cx));
-        cx.subscribe_in(
-            &dialog,
+        if SecondaryWindow::activate(&self.add_channel, cx) {
+            return;
+        }
+        let options = windows::secondary_options(
             window,
-            |workspace, _, event: &AddChannelEvent, _, cx| match event {
-                AddChannelEvent::Dismiss => workspace.close_dialog(cx),
-            },
-        )
+            None,
+            gpui_kit::size(px(512.), px(560.)),
+            gpui_kit::size(px(360.), px(320.)),
+            cx,
+        );
+        self.add_channel = Some(SecondaryWindow::Opening);
+        let owner = cx.entity();
+        let session = self.session.clone();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| AddChannelDialog::new(&owner, session, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.add_channel = match result {
+                    Ok((handle, _)) => Some(SecondaryWindow::Open(handle)),
+                    Err(error) => {
+                        tracing::error!(%error, "failed to open Add channel");
+                        workspace.push_toast(
+                            NoticeLevel::Error,
+                            "Could not open Add channel.".into(),
+                            cx,
+                        );
+                        None
+                    }
+                };
+            });
+        })
         .detach();
-        self.show_dialog(Dialog::AddChannel(dialog), window, cx);
     }
 
     pub fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,7 +483,7 @@ impl Workspace {
             },
         )
         .detach();
-        self.show_dialog(Dialog::Login(dialog), window, cx);
+        self.show_dialog(dialog, window, cx);
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,7 +578,12 @@ impl Workspace {
         self.panes.get(login).cloned()
     }
 
-    fn show_dialog(&mut self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) {
+    fn show_dialog(
+        &mut self,
+        dialog: Entity<LoginDialog>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog.is_none() {
             self.focus_return = window.focused(cx);
         }
@@ -654,10 +690,7 @@ impl Workspace {
         let closing = self.dialog.is_none();
         let dialog = self.dialog.as_ref().or(self.closing_dialog.as_ref())?;
         let progress = motion::presence_progress(sample);
-        let content: AnyElement = match dialog {
-            Dialog::AddChannel(dialog) => dialog.clone().into_any_element(),
-            Dialog::Login(dialog) => dialog.clone().into_any_element(),
-        };
+        let content = dialog.clone();
         Some(
             div()
                 .id("dialog-overlay")

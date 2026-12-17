@@ -733,6 +733,31 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn add_channel_reuses_its_window_and_switches_channels(cx: &mut TestAppContext) {
+        let (_dir, main, _, session) = workspace(cx);
+        let mut view = VisualTestContext::from_window(main, cx);
+        let mut open = |cx: &mut TestAppContext| {
+            click(&mut view, "add-channel");
+            cx.run_until_parked();
+            secondary(cx, main)
+        };
+        let first = open(cx);
+        assert_eq!(open(cx), first);
+        cx.simulate_keystrokes(first, "escape");
+        assert_eq!(cx.windows(), vec![main]);
+        let reopened = open(cx);
+        assert_ne!(reopened, first);
+        let mut picker = VisualTestContext::from_window(reopened, cx);
+        picker.simulate_input("other");
+        picker.simulate_keystrokes("enter");
+        picker.run_until_parked();
+        assert_eq!(cx.windows(), vec![main]);
+        session.read_with(cx, |s, _| {
+            assert_eq!(s.config().twitch.active_channel_login, "other")
+        });
+    }
+
+    #[gpui_kit::test]
     fn about_reuses_its_window_and_reopens_after_close(cx: &mut TestAppContext) {
         let (_dir, main, workspace, _) = workspace(cx);
         cx.update(|cx| cx.set_global(crate::updates::Status::Current(chrono::Local::now())));

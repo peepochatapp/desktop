@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 use peepochat_config::AppConfig;
 
-use super::{AboutWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
+use super::{SecondaryWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
@@ -276,14 +276,7 @@ impl Workspace {
 
     pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(cx);
-        if matches!(self.about, Some(AboutWindow::Opening)) {
-            return;
-        }
-        if let Some(AboutWindow::Open(handle)) = self.about
-            && handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        {
+        if SecondaryWindow::activate(&self.about, cx) {
             return;
         }
         let options = crate::windows::secondary_options(
@@ -293,7 +286,7 @@ impl Workspace {
             gpui_kit::size(px(400.), px(360.)),
             cx,
         );
-        self.about = Some(AboutWindow::Opening);
+        self.about = Some(SecondaryWindow::Opening);
         let owner = cx.entity();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| crate::about::About::new(&owner, window, cx))
@@ -301,7 +294,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| match opening.await {
             Ok((handle, _)) => {
                 let _ = this.update(cx, |workspace, _| {
-                    workspace.about = Some(AboutWindow::Open(handle))
+                    workspace.about = Some(SecondaryWindow::Open(handle))
                 });
             }
             Err(error) => {
