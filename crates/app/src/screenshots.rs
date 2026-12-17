@@ -301,9 +301,7 @@ fn render_screenshots() {
         .expect("close search");
     cx.update_window(window, |_, window, cx| {
         let pane = workspace.read(cx).pane_for("lirik").expect("chat pane");
-        pane.update(cx, |pane, cx| {
-            pane.open_chatters("lirik".into(), window, cx)
-        });
+        pane.update(cx, |pane, cx| pane.open_chatters(window, cx));
     })
     .expect("open chatters");
     cx.run_until_parked();
@@ -670,6 +668,7 @@ fn render_screenshots() {
         "chat",
         "users",
         "notifications",
+        "keybindings",
         "data",
     ]
     .iter()

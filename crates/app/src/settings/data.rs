@@ -339,6 +339,7 @@ impl Settings {
             state.theme_mode = defaults.theme_mode;
             state.color_scheme = defaults.color_scheme;
         });
+        crate::shell::hotkeys::save(Default::default(), cx);
         apply_theme(
             defaults.theme_mode,
             defaults.color_scheme,

@@ -1,17 +1,36 @@
+use std::collections::BTreeMap;
+
 use gpui_kit::{
-    App, Context, Div, Entity, Focusable, InteractiveElement, KeyBinding, Stateful, Window, actions,
+    Action, App, Context, Div, Entity, Focusable, InteractiveElement, KeyBinding,
+    KeyBindingContextPredicate, Keystroke, Stateful, Window, actions,
 };
-use peepochat_config::{AppConfig, active_channel_login, active_split};
+use peepochat_config::{
+    AppConfig, active_channel_login, active_split, ops, split_layout::SplitLayoutEdge,
+};
 
 use super::sidebar::{SidebarEntry, sidebar_entries};
 use super::{Dialog, Workspace};
-use crate::chat::pane::ChatPane;
+use crate::chat::pane::{ChatPane, ClearSelection, CopySelection, SELECTION_KEY_CONTEXT};
 use crate::session::NoticeLevel;
+use crate::ui_state::UiPrefs;
 
 actions!(
     peepochat,
     [
         AddChannel,
+        NextSidebarEntry,
+        PreviousSidebarEntry,
+        OpenChatters,
+        CloseChannel,
+        ToggleChatModes,
+        OpenTwitch,
+        OpenChatlogs,
+        JumpToLatest,
+        ToggleScrolling,
+        FocusPaneLeft,
+        FocusPaneRight,
+        FocusPaneUp,
+        FocusPaneDown,
         ToggleSettings,
         ToggleSidebar,
         ToggleEmotePicker,
@@ -49,42 +68,217 @@ macro_rules! secondary {
     };
 }
 
+pub type Overrides = BTreeMap<String, Option<String>>;
+
+pub struct Shortcut {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub default: Option<&'static str>,
+    action: fn() -> Box<dyn Action>,
+}
+
+macro_rules! shortcut {
+    (@default) => { None };
+    (@default $key:expr) => { Some($key) };
+    ($group:literal, $action:ident, $label:expr $(, $key:expr)?) => {
+        Shortcut {
+            id: stringify!($action),
+            label: $label,
+            group: $group,
+            default: shortcut!(@default $($key)?),
+            action: || Box::new($action),
+        }
+    };
+}
+
+macro_rules! sidebar_shortcut {
+    ($action:ident, $entry:literal, $key:literal) => {
+        shortcut!(
+            "Sidebar",
+            $action,
+            concat!("Select sidebar entry ", $entry),
+            secondary!($key)
+        )
+    };
+}
+
+pub const SHORTCUTS: &[Shortcut] = &[
+    shortcut!("Workspace", AddChannel, "Add channel", secondary!("t")),
+    shortcut!(
+        "Workspace",
+        ToggleSettings,
+        "Toggle settings",
+        secondary!(".")
+    ),
+    shortcut!(
+        "Workspace",
+        ToggleSidebar,
+        "Toggle sidebar",
+        secondary!("s")
+    ),
+    shortcut!(
+        "Workspace",
+        ToggleNotifications,
+        "Toggle notifications",
+        secondary!("n")
+    ),
+    shortcut!(
+        "Workspace",
+        ToggleDoNotDisturb,
+        "Toggle do not disturb",
+        secondary!("shift-n")
+    ),
+    shortcut!(
+        "Workspace",
+        NextSidebarEntry,
+        "Next sidebar entry",
+        "ctrl-tab"
+    ),
+    shortcut!(
+        "Workspace",
+        PreviousSidebarEntry,
+        "Previous sidebar entry",
+        "ctrl-shift-tab"
+    ),
+    shortcut!("Channel", OpenChatters, "Open chatter list", "ctrl-u"),
+    shortcut!("Channel", CloseChannel, "Close current channel", "ctrl-w"),
+    shortcut!(
+        "Channel",
+        ToggleChatModes,
+        "Toggle chat modes panel",
+        "ctrl-m"
+    ),
+    shortcut!("Channel", OpenTwitch, "Open channel on Twitch"),
+    shortcut!("Channel", OpenChatlogs, "Open channel in Chatlogs"),
+    shortcut!(
+        "Chat",
+        FocusComposer,
+        "Focus message input",
+        secondary!("l")
+    ),
+    shortcut!("Chat", SearchMessages, "Search messages", secondary!("f")),
+    shortcut!(
+        "Chat",
+        ToggleEmotePicker,
+        "Toggle emote picker",
+        secondary!("e")
+    ),
+    shortcut!("Chat", ReloadEmotes, "Reload emotes", secondary!("r")),
+    shortcut!(
+        "Chat",
+        CopySelection,
+        "Copy chat selection",
+        secondary!("c")
+    ),
+    shortcut!("Chat", ClearSelection, "Clear chat selection", "escape"),
+    shortcut!("Chat", JumpToLatest, "Jump to latest message"),
+    shortcut!("Chat", ToggleScrolling, "Toggle chat scrolling"),
+    shortcut!("Split panes", FocusPaneLeft, "Focus pane left", "alt-left"),
+    shortcut!(
+        "Split panes",
+        FocusPaneRight,
+        "Focus pane right",
+        "alt-right"
+    ),
+    shortcut!("Split panes", FocusPaneUp, "Focus pane up", "alt-up"),
+    shortcut!("Split panes", FocusPaneDown, "Focus pane down", "alt-down"),
+    sidebar_shortcut!(SelectSidebarEntry1, 1, "1"),
+    sidebar_shortcut!(SelectSidebarEntry2, 2, "2"),
+    sidebar_shortcut!(SelectSidebarEntry3, 3, "3"),
+    sidebar_shortcut!(SelectSidebarEntry4, 4, "4"),
+    sidebar_shortcut!(SelectSidebarEntry5, 5, "5"),
+    sidebar_shortcut!(SelectSidebarEntry6, 6, "6"),
+    sidebar_shortcut!(SelectSidebarEntry7, 7, "7"),
+    sidebar_shortcut!(SelectSidebarEntry8, 8, "8"),
+    sidebar_shortcut!(SelectSidebarEntry9, 9, "9"),
+    sidebar_shortcut!(SelectSidebarEntry10, 10, "0"),
+];
+
+impl Shortcut {
+    pub fn key<'a>(&self, overrides: &'a Overrides) -> Option<&'a str> {
+        if let Some(key) = overrides.get(self.id) {
+            return key.as_deref();
+        }
+        self.default
+            .filter(|key| !overrides.values().flatten().any(|k| k == key))
+    }
+
+    pub fn conflict(&self, key: &str, overrides: &Overrides) -> Option<&'static str> {
+        SHORTCUTS
+            .iter()
+            .find(|other| other.id != self.id && other.key(overrides) == Some(key))
+            .map(|other| other.label)
+    }
+
+    pub fn accepts(&self, stroke: &Keystroke) -> bool {
+        let m = stroke.modifiers;
+        let key = stroke.key.as_str();
+        if matches!(
+            key,
+            "" | "control" | "shift" | "alt" | "platform" | "function"
+        ) {
+            return false;
+        }
+        m.control
+            || m.platform
+            || m.alt
+            || key
+                .strip_prefix('f')
+                .is_some_and(|n| matches!(n.parse::<u8>(), Ok(1..=24)))
+            || (self.id == "ClearSelection" && key == "escape" && !m.modified())
+    }
+}
+
+pub fn save(overrides: Overrides, cx: &mut App) {
+    UiPrefs::update(cx, |state| state.keybindings = overrides);
+    bind_keys(cx);
+}
+
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new(secondary!("t"), AddChannel, None),
-        KeyBinding::new(
-            secondary!("c"),
-            crate::chat::pane::CopySelection,
-            Some(crate::chat::pane::SELECTION_KEY_CONTEXT),
-        ),
-        KeyBinding::new(
-            "escape",
-            crate::chat::pane::ClearSelection,
-            Some(crate::chat::pane::SELECTION_KEY_CONTEXT),
-        ),
-        KeyBinding::new(secondary!("."), ToggleSettings, None),
-        KeyBinding::new(secondary!("."), ToggleSettings, Some("Input")),
-        KeyBinding::new(secondary!(","), ToggleSettings, None),
-        KeyBinding::new(secondary!("s"), ToggleSidebar, None),
-        KeyBinding::new(secondary!("e"), ToggleEmotePicker, None),
-        KeyBinding::new(secondary!("r"), ReloadEmotes, None),
-        KeyBinding::new(secondary!("l"), FocusComposer, None),
-        KeyBinding::new(secondary!("f"), SearchMessages, None),
-        KeyBinding::new(secondary!("f"), SearchMessages, Some("Input")),
-        KeyBinding::new("alt-f", SearchMessages, None),
-        KeyBinding::new(secondary!("n"), ToggleNotifications, None),
-        KeyBinding::new(secondary!("shift-n"), ToggleDoNotDisturb, None),
-        KeyBinding::new(secondary!("1"), SelectSidebarEntry1, None),
-        KeyBinding::new(secondary!("2"), SelectSidebarEntry2, None),
-        KeyBinding::new(secondary!("3"), SelectSidebarEntry3, None),
-        KeyBinding::new(secondary!("4"), SelectSidebarEntry4, None),
-        KeyBinding::new(secondary!("5"), SelectSidebarEntry5, None),
-        KeyBinding::new(secondary!("6"), SelectSidebarEntry6, None),
-        KeyBinding::new(secondary!("7"), SelectSidebarEntry7, None),
-        KeyBinding::new(secondary!("8"), SelectSidebarEntry8, None),
-        KeyBinding::new(secondary!("9"), SelectSidebarEntry9, None),
-        KeyBinding::new(secondary!("0"), SelectSidebarEntry10, None),
-    ]);
+    let overrides = &UiPrefs::state(cx).keybindings;
+    let names = SHORTCUTS
+        .iter()
+        .map(|shortcut| (shortcut.action)().name())
+        .collect::<Vec<_>>();
+    let mut bindings = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| !names.contains(&binding.action().name()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut assigned = std::collections::HashSet::new();
+    for shortcut in SHORTCUTS {
+        let contexts: &[Option<&str>] = match shortcut.id {
+            "CopySelection" | "ClearSelection" => &[Some(SELECTION_KEY_CONTEXT)],
+            _ => &[None, Some("Input")],
+        };
+        if let Some(key) = shortcut.key(overrides) {
+            let os = cx.platform_info().os;
+            let Ok(stroke) = Keystroke::parse_with_os(key, os) else {
+                continue;
+            };
+            if !shortcut.accepts(&stroke)
+                || stroke.unparse(os) != key
+                || key.contains(char::is_whitespace)
+                || !assigned.insert(key)
+            {
+                continue;
+            }
+            for context in contexts {
+                let predicate =
+                    context.map(|name| KeyBindingContextPredicate::parse(name).unwrap().into());
+                if let Ok(binding) =
+                    KeyBinding::load(key, (shortcut.action)(), predicate, false, None, cx)
+                {
+                    bindings.push(binding);
+                }
+            }
+        }
+    }
+    cx.clear_key_bindings();
+    cx.bind_keys(bindings);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,10 +327,61 @@ impl Workspace {
                 })))*
             };
         }
+        macro_rules! pane_actions {
+            ($element:expr, $($action:ident => $handler:expr),* $(,)?) => {
+                $element$(.on_action(cx.listener(|workspace, _: &$action, window, cx| {
+                    if workspace.surface().is_none() && let Some(pane) = workspace.target_pane(window, cx) {
+                        pane.update(cx, |pane, cx| ($handler)(pane, window, cx));
+                    }
+                })))*
+            };
+        }
+        let element = pane_actions!(
+            element,
+            OpenChatters => ChatPane::open_chatters,
+            ToggleChatModes => ChatPane::toggle_chat_modes,
+            OpenTwitch => |pane: &mut ChatPane, _, cx: &mut Context<ChatPane>| cx.open_url(&pane.channel_url()),
+            OpenChatlogs => |pane: &mut ChatPane, _, cx: &mut Context<ChatPane>| cx.open_url(&pane.logs_url()),
+            JumpToLatest => |pane: &mut ChatPane, _, cx| pane.jump_to_latest(cx),
+            ToggleScrolling => |pane: &mut ChatPane, _, cx| pane.toggle_scrolling(cx),
+        );
         let element =
             element
                 .key_context(KEY_CONTEXT)
                 .track_focus(&self.focus)
+                .on_action(cx.listener(|workspace, _: &NextSidebarEntry, window, cx| {
+                    workspace.cycle_sidebar(true, window, cx)
+                }))
+                .on_action(
+                    cx.listener(|workspace, _: &PreviousSidebarEntry, window, cx| {
+                        workspace.cycle_sidebar(false, window, cx)
+                    }),
+                )
+                .on_action(cx.listener(|workspace, _: &FocusPaneLeft, window, cx| {
+                    workspace.focus_neighbor(SplitLayoutEdge::Left, window, cx)
+                }))
+                .on_action(cx.listener(|workspace, _: &FocusPaneRight, window, cx| {
+                    workspace.focus_neighbor(SplitLayoutEdge::Right, window, cx)
+                }))
+                .on_action(cx.listener(|workspace, _: &FocusPaneUp, window, cx| {
+                    workspace.focus_neighbor(SplitLayoutEdge::Top, window, cx)
+                }))
+                .on_action(cx.listener(|workspace, _: &FocusPaneDown, window, cx| {
+                    workspace.focus_neighbor(SplitLayoutEdge::Bottom, window, cx)
+                }))
+                .on_action(cx.listener(|workspace, _: &CloseChannel, window, cx| {
+                    if workspace.surface().is_none()
+                        && let Some(pane) = workspace.target_pane(window, cx)
+                    {
+                        let login = pane.read(cx).login().to_owned();
+                        let focused = pane.read(cx).composer_focused(window, cx);
+                        workspace.update_config(cx, |config| ops::remove_channel(config, &login));
+                        if focused {
+                            workspace.pending_composer_focus =
+                                visible_logins(workspace.config(cx)).into_iter().next();
+                        }
+                    }
+                }))
                 .on_action(cx.listener(|workspace, _: &AddChannel, window, cx| {
                     workspace.toggle_add_channel(window, cx)
                 }))
@@ -294,16 +539,70 @@ impl Workspace {
         );
     }
 
+    fn cycle_sidebar(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.config(cx);
+        let entries = sidebar_entries(config);
+        if entries.len() < 2 || self.surface().is_some() {
+            return;
+        }
+        let active = active_split(config);
+        let login = active_channel_login(config);
+        let current = entries.iter().position(|(_, entry)| match entry {
+            SidebarEntry::Split(split, _) => active.is_some_and(|s| s.id == split.id),
+            SidebarEntry::Channel(channel) => active.is_none() && channel.login == login,
+        });
+        let index = match (current, forward) {
+            (Some(i), true) => (i + 1) % entries.len(),
+            (Some(i), false) => (i + entries.len() - 1) % entries.len(),
+            (None, true) => 0,
+            (None, false) => entries.len() - 1,
+        };
+        let (key, entry) = &entries[index];
+        self.activate_entry(key, entry, window, cx);
+    }
+
+    fn focus_neighbor(
+        &mut self,
+        edge: SplitLayoutEdge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface().is_some() {
+            return;
+        }
+        let Some(current) = self.target_pane(window, cx) else {
+            return;
+        };
+        let geometry = self.geometry.borrow();
+        let Some(login) = geometry.neighbor(current.read(cx).login(), edge) else {
+            return;
+        };
+        if let Some(pane) = self.panes.get(login) {
+            pane.update(cx, |pane, cx| pane.focus_composer(window, cx));
+            self.last_focused_pane = Some(login.to_owned());
+        }
+    }
+
     fn select_sidebar_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.surface().is_some() {
             return;
         }
-        let composer_was_focused = self.composer_focused(window, cx);
         let Some((key, entry)) = sidebar_entries(self.config(cx)).into_iter().nth(index) else {
             return;
         };
-        self.select_sidebar_entry(&key, cx);
-        if composer_was_focused && let Some(login) = entry_login(&entry) {
+        self.activate_entry(&key, &entry, window, cx);
+    }
+
+    fn activate_entry(
+        &mut self,
+        key: &str,
+        entry: &SidebarEntry,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composer_was_focused = self.composer_focused(window, cx);
+        self.select_sidebar_entry(key, cx);
+        if composer_was_focused && let Some(login) = entry_login(entry) {
             self.pending_composer_focus = Some(login);
             cx.notify();
         }
@@ -370,8 +669,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn shortcuts_reach_the_workspace_from_text_inputs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
+            super::UiPrefs::init(crate::ui_state::UiStateStore::new(dir.path().into()), cx);
             bind_keys(cx);
         });
         let (host, cx) = cx.add_window_view(|window, cx| Host {
@@ -394,8 +695,28 @@ mod tests {
         cx.simulate_keystrokes(secondary!("0"));
 
         host.read_with(cx, |host, _| {
-            assert_eq!(host.settings, 2);
+            assert_eq!(host.settings, 1);
             assert_eq!(host.searches, 1);
+            assert_eq!(host.selected, vec![2, 9]);
+        });
+
+        cx.update(|_, cx| {
+            super::save(
+                [
+                    ("SearchMessages".into(), Some("f7".into())),
+                    ("SelectSidebarEntry3".into(), None),
+                ]
+                .into(),
+                cx,
+            );
+        });
+        cx.simulate_keystrokes(secondary!("f"));
+        cx.simulate_keystrokes("alt-f");
+        cx.simulate_keystrokes(secondary!("3"));
+        cx.simulate_keystrokes("ctrl-shift-k");
+        cx.simulate_keystrokes("f7");
+        host.read_with(cx, |host, _| {
+            assert_eq!(host.searches, 2);
             assert_eq!(host.selected, vec![2, 9]);
         });
 
@@ -404,6 +725,6 @@ mod tests {
             window.focus(&focus, cx);
         });
         cx.simulate_keystrokes(secondary!("."));
-        host.read_with(cx, |host, _| assert_eq!(host.settings, 3));
+        host.read_with(cx, |host, _| assert_eq!(host.settings, 2));
     }
 }

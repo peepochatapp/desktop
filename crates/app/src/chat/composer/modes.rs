@@ -190,12 +190,17 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(crate) fn modes_open(&self) -> bool {
+        self.modes.open
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_modes_menu(&mut self, cx: &mut Context<Self>) {
         self.modes.open = true;
         cx.notify();
     }
 
-    fn toggle_modes_menu(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_modes_menu(&mut self, cx: &mut Context<Self>) {
         if self.modes.open {
             self.modes.close();
         } else {

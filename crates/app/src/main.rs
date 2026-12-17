@@ -37,11 +37,11 @@ fn main() -> anyhow::Result<()> {
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
         cx.set_app_identity("lol.rcw.peepochat", "Peepochat");
-        shell::hotkeys::bind_keys(cx);
         if let Err(error) = cx.text_system().add_fonts(AppAssets::fonts()) {
             tracing::error!(%error, "failed to load bundled fonts");
         }
         let ui_state = UiPrefs::init(UiStateStore::new(runtime::config_dir()), cx);
+        shell::hotkeys::bind_keys(cx);
         updates::init(cx);
         theme::apply_theme(
             ui_state.theme_mode,

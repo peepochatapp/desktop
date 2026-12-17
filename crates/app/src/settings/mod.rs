@@ -2,6 +2,7 @@ mod accounts;
 mod appearance;
 mod chat;
 mod data;
+mod keybindings;
 mod notifications;
 mod users;
 pub(crate) mod widgets;
@@ -41,16 +42,18 @@ pub enum SettingsPage {
     Chat,
     Users,
     Notifications,
+    Keybindings,
     Data,
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 6] = [
+    const ALL: [SettingsPage; 7] = [
         SettingsPage::Accounts,
         SettingsPage::Appearance,
         SettingsPage::Chat,
         SettingsPage::Users,
         SettingsPage::Notifications,
+        SettingsPage::Keybindings,
         SettingsPage::Data,
     ];
 
@@ -61,6 +64,7 @@ impl SettingsPage {
             SettingsPage::Chat => "Chat",
             SettingsPage::Users => "Users",
             SettingsPage::Notifications => "Notifications",
+            SettingsPage::Keybindings => "Keybindings",
             SettingsPage::Data => "Data Management",
         }
     }
@@ -72,6 +76,7 @@ impl SettingsPage {
             SettingsPage::Chat => "message-square",
             SettingsPage::Users => "users",
             SettingsPage::Notifications => "bell",
+            SettingsPage::Keybindings => "keyboard",
             SettingsPage::Data => "database",
         }
     }
@@ -87,6 +92,7 @@ impl SettingsPage {
                 "Nicknames for specific chatters. Nicknames only change what you see; mentions appear normally for everyone else."
             }
             SettingsPage::Notifications => "How indicators, pings, and notifications behave.",
+            SettingsPage::Keybindings => "Customize keyboard shortcuts on this device.",
             SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
         }
     }
@@ -127,6 +133,7 @@ pub struct Settings {
     session: Entity<Session>,
     focus: FocusHandle,
     category: SettingsPage,
+    recording: Option<keybindings::Recording>,
     scroll: ScrollHandle,
     select: Option<OpenSelect>,
     select_triggers: HashMap<SelectKind, TriggerBounds>,
@@ -332,6 +339,7 @@ impl Settings {
             session,
             focus,
             category: page,
+            recording: None,
             scroll: ScrollHandle::new(),
             select: None,
             select_triggers: HashMap::new(),
@@ -435,6 +443,7 @@ impl Settings {
             return;
         }
         self.category = category;
+        self.recording = None;
         self.select = None;
         self.nickname_edit = None;
         self.confirming_delete = false;
@@ -495,6 +504,19 @@ impl Settings {
         let palette = *cx.palette();
         let mut rows = div().flex().flex_col().gap(px(2.));
         for category in SettingsPage::ALL {
+            if matches!(category, SettingsPage::Accounts | SettingsPage::Keybindings) {
+                let system = category == SettingsPage::Keybindings;
+                rows = rows.child(
+                    div()
+                        .px_2p5()
+                        .pb_1()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.muted_foreground.opacity(0.6))
+                        .when(system, |this| this.mt_4())
+                        .child(if system { "System" } else { "Preferences" }),
+                );
+            }
             let selected = self.category == category;
             let selected_bg = palette
                 .primary
@@ -540,24 +562,7 @@ impl Settings {
             .border_r_1()
             .border_color(palette.border)
             .bg(palette.sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px_2()
-                    .pt_3()
-                    .pb_1()
-                    .child(
-                        div()
-                            .px_2p5()
-                            .pb_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.muted_foreground.opacity(0.6))
-                            .child("Preferences"),
-                    )
-                    .child(rows),
-            )
+            .child(div().flex_1().min_h_0().px_2().pt_3().pb_1().child(rows))
             .into_any_element()
     }
 
@@ -568,6 +573,7 @@ impl Settings {
             SettingsPage::Chat => self.render_chat(cx),
             SettingsPage::Users => self.render_users(cx),
             SettingsPage::Notifications => self.render_notifications(window, cx),
+            SettingsPage::Keybindings => self.render_keybindings(cx),
             SettingsPage::Data => self.render_data(cx),
         }
     }
@@ -636,7 +642,8 @@ impl Render for Settings {
                                             .line_height(px(17.9))
                                             .text_color(palette.muted_foreground)
                                             .child(category.description()),
-                                    ),
+                                    )
+                                    .children(self.reset_keybindings_button(cx)),
                             )
                             .child(
                                 div()

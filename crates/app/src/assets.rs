@@ -58,6 +58,7 @@ gpui_kit::assets::icon_assets!(
         IdCard,
         Image,
         Images,
+        Keyboard,
         Layers,
         Layers2,
         Link2,

@@ -882,6 +882,12 @@ impl ChatPane {
                 }
             }
             TimelineSync::Splices(splices) => {
+                if !self.following
+                    && self.list.logical_scroll_top().item_ix == self.list.item_count()
+                {
+                    self.list
+                        .scroll_by(-self.list.viewport_bounds().size.height);
+                }
                 for (range, count) in splices {
                     self.list.splice(range, count);
                 }
@@ -889,12 +895,35 @@ impl ChatPane {
         }
     }
 
-    pub(crate) fn open_chatters(
-        &mut self,
-        label: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn channel_url(&self) -> String {
+        format!("https://www.twitch.tv/{}", self.login)
+    }
+
+    pub(crate) fn logs_url(&self) -> String {
+        format!("{CHATLOGS_URL}/?channel={}", self.login)
+    }
+
+    pub(crate) fn toggle_chat_modes(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.toggle_modes_menu(cx));
+    }
+
+    fn channel<'a>(&self, cx: &'a App) -> Option<&'a peepochat_config::TwitchChannel> {
+        self.session
+            .read(cx)
+            .config()
+            .twitch
+            .channels
+            .iter()
+            .find(|channel| channel.login == self.login)
+    }
+
+    pub(crate) fn open_chatters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self
+            .channel(cx)
+            .and_then(|channel| channel.display_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.login.clone());
         match self.chatters_window {
             Some(ChattersWindow::Opening) => return,
             Some(ChattersWindow::Open(handle))
@@ -1122,6 +1151,25 @@ impl ChatPane {
         cx.notify();
     }
 
+    pub(crate) fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.resume = None;
+        self.jump = None;
+        self.following = true;
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_scrolling(&mut self, cx: &mut Context<Self>) {
+        if self.following {
+            self.resume = None;
+            self.following = false;
+            self.list.set_follow_mode(FollowMode::Normal);
+            cx.notify();
+        } else {
+            self.resume_scroll(cx);
+        }
+    }
+
     fn resume_scroll(&mut self, cx: &mut Context<Self>) {
         self.following = true;
         self.resume = Some(ResumeScroll {
@@ -1178,13 +1226,7 @@ impl ChatPane {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
-        let session = self.session.read(cx);
-        let config = session.config();
-        let channel = config
-            .twitch
-            .channels
-            .iter()
-            .find(|channel| channel.login == self.login);
+        let channel = self.channel(cx);
         let label = channel
             .and_then(|channel| channel.display_name.clone())
             .filter(|name| !name.is_empty())
@@ -1279,7 +1321,7 @@ impl ChatPane {
                             .tw_text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
-                            .child(label.clone()),
+                            .child(label),
                     )
                     .children(live_badge),
             )
@@ -1305,7 +1347,7 @@ impl ChatPane {
                         icon_button("pane-chatters", "users")
                             .app_tooltip(Tooltip::text("Chatters"))
                             .on_click(cx.listener(move |pane, _, window, cx| {
-                                pane.open_chatters(label.clone(), window, cx)
+                                pane.open_chatters(window, cx)
                             })),
                     )
                     .child(
@@ -1443,8 +1485,8 @@ impl ChatPane {
                             .update(cx, |session, cx| session.reload_room_emotes(&login, cx));
                     }
                 };
-                let channel_url = format!("https://www.twitch.tv/{login}");
-                let logs_url = format!("{CHATLOGS_URL}/?channel={login}");
+                let channel_url = self.channel_url();
+                let logs_url = self.logs_url();
                 let menu = Menu::new("pane-options-menu", dismiss)
                     .trigger(self.options_trigger.get())
                     .entry(MenuItem::new("Reload emotes", reload).icon("refresh-ccw"))
@@ -1584,6 +1626,9 @@ impl Render for ChatPane {
         self.refresh_env(window, cx);
         self.sync_entries(cx);
         self.selection.begin_frame(&self.list, window, cx);
+        if self.following && self.resume.is_none() && !self.list.is_following_tail() {
+            self.list.set_follow_mode(FollowMode::Tail);
+        }
         self.step_resume_scroll(window);
         self.refresh_bodies(cx);
         let live = self.room.read(cx).stream.is_some();
@@ -2011,6 +2056,35 @@ mod scroll_tests {
             })
             .size_full()
         }
+    }
+
+    #[gpui_kit::test]
+    fn scroll_shortcuts_hold_position_on_append_and_return_to_live_chat(cx: &mut TestAppContext) {
+        use crate::shell::hotkeys;
+        use crate::windows::tests::{counted_workspace, push_chat};
+        let config = peepochat_config::ops::set_active_channel(&Default::default(), "channel");
+        let app = counted_workspace(config, cx);
+        let main = cx.windows()[0];
+        let pane = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.pane_for("channel").unwrap());
+        push_chat(&app.session, "channel", 0..50, cx);
+        let top = pane.read_with(cx, |pane, _| pane.scroll_top());
+        assert!(top > px(0.));
+        cx.dispatch_action(main, hotkeys::ToggleScrolling);
+        push_chat(&app.session, "channel", 50..53, cx);
+        pane.read_with(cx, |pane, _| {
+            assert!(!pane.following);
+            assert!((pane.scroll_top() - top).abs() < px(1.));
+        });
+        cx.dispatch_action(main, hotkeys::JumpToLatest);
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.following && pane.list.is_following_tail());
+            assert!(pane.scroll_top() > top);
+        });
+        cx.dispatch_action(main, hotkeys::ToggleScrolling);
+        cx.dispatch_action(main, hotkeys::ToggleScrolling);
+        assert!(pane.read_with(cx, |pane, _| pane.following));
     }
 
     #[gpui_kit::test]

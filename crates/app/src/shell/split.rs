@@ -60,6 +60,39 @@ fn distance_to_bounds(point: Point<Pixels>, bounds: Bounds<Pixels>) -> f32 {
     f32::from(dx).hypot(f32::from(dy))
 }
 
+impl super::Geometry {
+    pub(super) fn neighbor(&self, login: &str, edge: SplitLayoutEdge) -> Option<&str> {
+        let origin = self.panes.get(login)?;
+        let horizontal = matches!(edge, SplitLayoutEdge::Left | SplitLayoutEdge::Right);
+        let span = |bounds: &Bounds<Pixels>| {
+            if horizontal {
+                (bounds.top(), bounds.bottom())
+            } else {
+                (bounds.left(), bounds.right())
+            }
+        };
+        let (start, end) = span(origin);
+        self.panes
+            .iter()
+            .filter_map(|(name, bounds)| {
+                let gap = match edge {
+                    SplitLayoutEdge::Left => origin.left() - bounds.right(),
+                    SplitLayoutEdge::Right => bounds.left() - origin.right(),
+                    SplitLayoutEdge::Top => origin.top() - bounds.bottom(),
+                    SplitLayoutEdge::Bottom => bounds.top() - origin.bottom(),
+                };
+                let (a, b) = span(bounds);
+                if gap < px(0.) || a >= end || b <= start || name == login {
+                    return None;
+                }
+                let offset = ((a + b) - (start + end)).abs();
+                Some((gap, offset, a, name.as_str()))
+            })
+            .min()
+            .map(|(_, _, _, name)| name)
+    }
+}
+
 impl Workspace {
     pub(super) fn render_split(
         &mut self,
@@ -360,6 +393,29 @@ impl Workspace {
 mod tests {
     use super::*;
     use gpui_kit::{point, size};
+
+    #[test]
+    fn pane_neighbors_follow_resized_rows_and_columns() {
+        let mut geometry = super::super::Geometry::default();
+        for (name, x, y, width, height) in [
+            ("left", 0., 0., 200., 600.),
+            ("top", 201., 0., 400., 180.),
+            ("bottom", 201., 181., 400., 419.),
+            ("right", 602., 0., 100., 600.),
+        ] {
+            geometry.panes.insert(
+                name.into(),
+                Bounds::new(point(px(x), px(y)), size(px(width), px(height))),
+            );
+        }
+        use SplitLayoutEdge::*;
+        assert_eq!(geometry.neighbor("left", Right), Some("bottom"));
+        assert_eq!(geometry.neighbor("top", Bottom), Some("bottom"));
+        assert_eq!(geometry.neighbor("bottom", Top), Some("top"));
+        assert_eq!(geometry.neighbor("bottom", Left), Some("left"));
+        assert_eq!(geometry.neighbor("right", Right), None);
+        assert_eq!(geometry.neighbor("right", Top), None);
+    }
 
     #[test]
     fn drop_edge_picks_nearest_side() {

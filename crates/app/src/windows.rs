@@ -159,8 +159,8 @@ pub(crate) mod tests {
         let session = cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("lol.rcw.peepochat", "Peepochat");
-            hotkeys::bind_keys(cx);
             UiPrefs::init(UiStateStore::new(dir.path().into()), cx);
+            hotkeys::bind_keys(cx);
             apply_theme(
                 ThemeMode::Dark,
                 ColorScheme::Gray,
@@ -755,6 +755,119 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn channel_shortcuts_follow_the_focused_split_pane(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.update_config(cx, |config| {
+                let mut config = ops::open_split_view(config, &["channel", "other"]);
+                config.chat.chat_modes_visibility = peepochat_config::ChatModesVisibility::Always;
+                config
+            });
+        });
+        cx.run_until_parked();
+        let right = workspace.read_with(cx, |workspace, _| workspace.pane_for("other").unwrap());
+        cx.dispatch_action(main, hotkeys::FocusComposer);
+        cx.simulate_keystrokes(main, "alt-right");
+        main.update(cx, |_, window, cx| {
+            assert!(right.read(cx).composer_focused(window, cx))
+        })
+        .unwrap();
+        for open in [true, false] {
+            cx.simulate_keystrokes(main, "ctrl-m");
+            right.read_with(cx, |pane, cx| {
+                assert_eq!(pane.composer().read(cx).modes_open(), open)
+            });
+        }
+        cx.update(|cx| {
+            hotkeys::save(
+                [
+                    ("OpenTwitch".into(), Some("f6".into())),
+                    ("OpenChatlogs".into(), Some("f7".into())),
+                ]
+                .into(),
+                cx,
+            )
+        });
+        cx.simulate_keystrokes(main, "f6");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://www.twitch.tv/other")
+        );
+        cx.simulate_keystrokes(main, "f7");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://logs.rcw.lol/?channel=other")
+        );
+        cx.simulate_keystrokes(main, "ctrl-w");
+        session.read_with(cx, |session, _| {
+            let config = session.config();
+            assert_eq!(config.twitch.channels.len(), 1);
+            assert_eq!(config.twitch.channels[0].login, "channel");
+            assert!(config.layout.active_split_id.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_shortcuts_wrap_and_keep_composer_focus(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        cx.dispatch_action(main, hotkeys::FocusComposer);
+        for (key, login) in [("ctrl-tab", "other"), ("ctrl-shift-tab", "channel")] {
+            cx.simulate_keystrokes(main, key);
+            session.read_with(cx, |session, _| {
+                assert_eq!(session.config().twitch.active_channel_login, login)
+            });
+            main.update(cx, |_, window, cx| {
+                let pane = workspace.read(cx).pane_for(login).unwrap();
+                assert!(pane.read(cx).composer_focused(window, cx));
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn settings_records_cancels_and_resets_live_shortcuts(cx: &mut TestAppContext) {
+        let (_dir, main, _, _) = workspace(cx);
+        cx.dispatch_action(main, hotkeys::ToggleSettings);
+        let settings = secondary(cx, main);
+        let mut view = VisualTestContext::from_window(settings, cx);
+        click(&mut view, "settings-nav-Keybindings");
+        click(&mut view, "key-ToggleSettings");
+        view.simulate_keystrokes("escape");
+        assert_eq!(secondary(cx, main), settings);
+        click(&mut view, "key-ToggleSettings");
+        view.simulate_keystrokes("alt-left");
+        cx.update(|cx| assert!(UiPrefs::state(cx).keybindings.is_empty()));
+        view.simulate_keystrokes("f8");
+        cx.update(|cx| {
+            assert_eq!(
+                UiPrefs::state(cx).keybindings["ToggleSettings"].as_deref(),
+                Some("f8")
+            )
+        });
+        view.simulate_keystrokes("f8");
+        assert_eq!(cx.windows(), vec![main]);
+        cx.simulate_keystrokes(main, "f8");
+        let mut view = VisualTestContext::from_window(secondary(cx, main), cx);
+        click(&mut view, "settings-nav-Keybindings");
+        click(&mut view, "remove-AddChannel");
+        cx.update(|cx| assert!(UiPrefs::state(cx).keybindings["AddChannel"].is_none()));
+        click(&mut view, "key-AddChannel");
+        view.simulate_keystrokes("ctrl-shift-k");
+        cx.update(|cx| {
+            assert_eq!(
+                UiPrefs::state(cx).keybindings["AddChannel"].as_deref(),
+                Some("ctrl-shift-k")
+            )
+        });
+        click(&mut view, "reset-key-AddChannel");
+        cx.update(|cx| assert!(!UiPrefs::state(cx).keybindings.contains_key("AddChannel")));
+        click(&mut view, "reset-keybindings");
+        cx.update(|cx| assert!(UiPrefs::state(cx).keybindings.is_empty()));
+        view.simulate_keystrokes("f8");
+        assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[gpui_kit::test]
     fn settings_reuses_its_window_and_reopens_after_close(cx: &mut TestAppContext) {
         let (_dir, main, workspace, _) = workspace(cx);
         main.update(cx, |_, window, cx| {
@@ -799,7 +912,7 @@ pub(crate) mod tests {
         main_view.update(|window, cx| {
             composer.update(cx, |composer, cx| composer.set_draft("hi", window, cx))
         });
-        click(&mut main_view, "pane-chatters");
+        main_view.simulate_keystrokes("ctrl-u");
         cx.run_until_parked();
         let handle = secondary(cx, main);
         click(&mut main_view, "pane-chatters");

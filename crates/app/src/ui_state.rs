@@ -24,6 +24,8 @@ pub struct WindowGeometry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
+    #[serde(deserialize_with = "deserialize_keybindings")]
+    pub keybindings: crate::shell::hotkeys::Overrides,
     pub automatic_update_checks: bool,
     pub update_channel: crate::updates::Channel,
     pub theme_mode: ThemeMode,
@@ -35,9 +37,33 @@ pub struct UiState {
     pub emote_tooltip_details: bool,
 }
 
+fn deserialize_keybindings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<crate::shell::hotkeys::Overrides, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Binding {
+        Single(Option<String>),
+        Legacy(Vec<String>),
+    }
+    let bindings = std::collections::BTreeMap::<String, Binding>::deserialize(deserializer)?;
+    Ok(bindings
+        .into_iter()
+        .filter(|(id, _)| id != "MarkChannelRead")
+        .map(|(id, binding)| {
+            let key = match binding {
+                Binding::Single(key) => key,
+                Binding::Legacy(keys) => keys.into_iter().next(),
+            };
+            (id, key)
+        })
+        .collect())
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            keybindings: Default::default(),
             automatic_update_checks: true,
             update_channel: crate::updates::Channel::installed(),
             theme_mode: ThemeMode::System,
@@ -140,11 +166,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_bindings_keep_only_the_first_shortcut_and_explicit_unbinds() {
+        let state: UiState = serde_json::from_str(
+            r#"{"keybindings":{"SearchMessages":["f8","f9"],"ToggleSidebar":[],"MarkChannelRead":"f10"}}"#,
+        )
+        .unwrap();
+        assert_eq!(state.keybindings["SearchMessages"].as_deref(), Some("f8"));
+        assert_eq!(state.keybindings["ToggleSidebar"], None);
+        assert_eq!(state.keybindings.len(), 2);
+    }
+
+    #[test]
     fn round_trips_and_tolerates_missing_fields() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = UiStateStore::new(dir.path().to_path_buf());
         assert_eq!(store.load(), UiState::default());
         let state = UiState {
+            keybindings: [
+                ("ToggleSidebar".into(), Some("f8".into())),
+                ("AddChannel".into(), None),
+            ]
+            .into(),
             automatic_update_checks: false,
             update_channel: crate::updates::Channel::Nightly,
             theme_mode: ThemeMode::Dark,
