@@ -286,6 +286,10 @@ impl Composer {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_modes_menu(cx)))
             .child(capture_bounds(trigger))
             .child(lucide("sword").size(px(16.)))
+            .children(
+                self.hint_keys
+                    .badge(&crate::shell::hotkeys::ToggleChatModes, cx),
+            )
             .into_any_element()
     }
 

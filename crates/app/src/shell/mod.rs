@@ -1,4 +1,5 @@
 mod account_menu;
+pub(crate) mod hints;
 pub mod hotkeys;
 mod notifications;
 mod search;
@@ -120,6 +121,7 @@ pub struct Workspace {
     watched_rooms: HashMap<String, sidebar::WatchedRoom>,
     geometry: Rc<RefCell<Geometry>>,
     toasts: Entity<ToastLayer>,
+    hints: hints::ShortcutHints,
     bounds_task: Option<Task<()>>,
     live_tab: bool,
     selection: Option<crate::session::pings::Selection>,
@@ -139,6 +141,11 @@ impl Workspace {
     ) -> Self {
         Self::register_desktop_notifications(window, cx);
         let subscriptions = vec![
+            cx.observe_window_activation(window, |workspace, window, cx| {
+                if !window.is_window_active() {
+                    workspace.update_hints(Default::default(), cx);
+                }
+            }),
             cx.observe_global::<crate::updates::Status>(|_, cx| cx.notify()),
             cx.observe(&session, |workspace, session, cx| {
                 let center = &session.read(cx).pings;
@@ -196,6 +203,7 @@ impl Workspace {
             watched_rooms: HashMap::new(),
             geometry: Rc::default(),
             toasts: cx.new(ToastLayer::workspace),
+            hints: Default::default(),
             bounds_task: None,
             live_tab: false,
             selection: None,
@@ -803,6 +811,7 @@ impl Render for Workspace {
                         .child(main),
                 )
         });
+        self.sync_pane_hints(window, cx);
         let title_bar = self.render_title_bar(window, cx);
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(window, cx);
@@ -824,6 +833,13 @@ impl Render for Workspace {
 
         let root = self.register_actions(div().id("workspace"), cx);
         root.relative()
+            .on_modifiers_changed(cx.listener(
+                |workspace, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
+                    if window.is_window_active() {
+                        workspace.update_hints(event.modifiers, cx);
+                    }
+                },
+            ))
             .size_full()
             .flex()
             .flex_col()

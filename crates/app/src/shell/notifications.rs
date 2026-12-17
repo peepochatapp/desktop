@@ -224,6 +224,8 @@ impl Workspace {
             )
             .child(
                 surface("notification-dnd")
+                    .relative()
+                    .children(self.shortcut_hint(&super::hotkeys::ToggleDoNotDisturb, cx))
                     .flex()
                     .items_center()
                     .gap_2()

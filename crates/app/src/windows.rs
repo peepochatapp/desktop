@@ -187,7 +187,7 @@ pub(crate) mod tests {
         (dir, session)
     }
 
-    fn workspace(
+    pub(crate) fn workspace(
         cx: &mut TestAppContext,
     ) -> (
         tempfile::TempDir,

@@ -365,6 +365,7 @@ pub struct ChatPane {
     session: Entity<Session>,
     room: Entity<Room>,
     composer: Entity<Composer>,
+    pub(crate) hint_keys: crate::shell::hints::HintKeys,
     list: ListState,
     jump: Option<(String, Task<()>)>,
     entries: Vec<Entry>,
@@ -471,6 +472,7 @@ impl ChatPane {
             stream_info_expanded: false,
             removable,
             menu: None,
+            hint_keys: Default::default(),
             chatters_window: None,
             emote_picker: None,
             reply_tray: None,
@@ -490,6 +492,19 @@ impl ChatPane {
 
     pub(crate) fn composer(&self) -> &Entity<Composer> {
         &self.composer
+    }
+
+    pub(crate) fn set_hint_keys(
+        &mut self,
+        keys: crate::shell::hints::HintKeys,
+        cx: &mut Context<Self>,
+    ) {
+        self.hint_keys = keys;
+        self.composer.update(cx, |composer, cx| {
+            composer.hint_keys = keys;
+            cx.notify();
+        });
+        cx.notify();
     }
 
     pub fn set_removable(&mut self, removable: bool, cx: &mut Context<Self>) {
@@ -1345,6 +1360,11 @@ impl ChatPane {
                     })
                     .child(
                         icon_button("pane-chatters", "users")
+                            .relative()
+                            .children(
+                                self.hint_keys
+                                    .badge(&crate::shell::hotkeys::OpenChatters, cx),
+                            )
                             .app_tooltip(Tooltip::text("Chatters"))
                             .on_click(cx.listener(move |pane, _, window, cx| {
                                 pane.open_chatters(window, cx)
@@ -1487,18 +1507,27 @@ impl ChatPane {
                 };
                 let channel_url = self.channel_url();
                 let logs_url = self.logs_url();
+                use crate::shell::hotkeys;
+                let with_hint = |item, action: &dyn gpui_kit::Action| {
+                    self.hint_keys.menu_item(item, action, cx)
+                };
                 let menu = Menu::new("pane-options-menu", dismiss)
                     .trigger(self.options_trigger.get())
-                    .entry(MenuItem::new("Reload emotes", reload).icon("refresh-ccw"))
+                    .entry(with_hint(
+                        MenuItem::new("Reload emotes", reload).icon("refresh-ccw"),
+                        &hotkeys::ReloadEmotes,
+                    ))
                     .separator()
-                    .entry(
+                    .entry(with_hint(
                         MenuItem::new("Open channel page", move |_, cx| cx.open_url(&channel_url))
                             .icon("external-link"),
-                    )
-                    .entry(
+                        &hotkeys::OpenTwitch,
+                    ))
+                    .entry(with_hint(
                         MenuItem::new("Open in Chatlogs", move |_, cx| cx.open_url(&logs_url))
                             .icon("external-link"),
-                    )
+                        &hotkeys::OpenChatlogs,
+                    ))
                     .render(cx);
                 Some(popup_at(*position, Anchor::TopRight, menu))
             }
@@ -1697,7 +1726,12 @@ impl Render for ChatPane {
                                     )
                                     .shadow_md()
                                     .on_click(cx.listener(|pane, _, _, cx| pane.resume_scroll(cx)))
-                                    .child("Scrolling Paused"),
+                                    .relative()
+                                    .child("Scrolling Paused")
+                                    .children(
+                                        self.hint_keys
+                                            .badge(&crate::shell::hotkeys::ToggleScrolling, cx),
+                                    ),
                                 ),
                         )
                     }),

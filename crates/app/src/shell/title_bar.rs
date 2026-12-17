@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 use peepochat_config::AppConfig;
 
+use super::hotkeys;
 use super::{SecondaryWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
@@ -217,6 +218,10 @@ impl Workspace {
                     }),
             )
         })
+        .children(
+            self.shortcut_hint(&hotkeys::ToggleNotifications, cx)
+                .or_else(|| self.shortcut_hint(&hotkeys::ToggleDoNotDisturb, cx)),
+        )
         .app_tooltip(Tooltip::text(if dnd {
             "Notifications · Do not disturb is on"
         } else {
@@ -262,6 +267,8 @@ impl Workspace {
                             })
                             .child(
                                 icon_button("search-messages", "search", false, cx)
+                                    .relative()
+                                    .children(self.shortcut_hint(&hotkeys::SearchMessages, cx))
                                     .app_tooltip(Tooltip::text("Search messages"))
                                     .on_click(cx.listener(|workspace, _, window, cx| {
                                         workspace.open_search(None, window, cx)
@@ -341,13 +348,18 @@ impl Workspace {
                     .child("Update available"),
             );
         }
+        let with_hint =
+            |item, action: &dyn gpui_kit::Action| self.hint_keys().menu_item(item, action, cx);
         let menu = Menu::new("app-menu", dismiss)
             .width(px(208.))
             .trigger(anchor)
             .entry(about)
-            .entry(MenuItem::new("Settings", settings).icon("settings"))
+            .entry(with_hint(
+                MenuItem::new("Settings", settings).icon("settings"),
+                &hotkeys::ToggleSettings,
+            ))
             .separator()
-            .entry(
+            .entry(with_hint(
                 MenuItem::new(
                     if self.sidebar_visible {
                         "Hide sidebar"
@@ -357,7 +369,8 @@ impl Workspace {
                     toggle_sidebar,
                 )
                 .icon("panel-left"),
-            )
+                &hotkeys::ToggleSidebar,
+            ))
             .separator()
             .entry(
                 MenuItem::new("Exit Peepochat", |_, cx| cx.quit())

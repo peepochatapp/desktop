@@ -236,22 +236,7 @@ fn key_labels(stroke: &Keystroke) -> Vec<String> {
             labels.push(name.to_owned());
         }
     }
-    labels.push(match stroke.key.as_str() {
-        "escape" => "Esc".into(),
-        "left" => "←".into(),
-        "right" => "→".into(),
-        "up" => "↑".into(),
-        "down" => "↓".into(),
-        key => {
-            let mut chars = key.chars();
-            chars
-                .next()
-                .into_iter()
-                .flat_map(char::to_uppercase)
-                .chain(chars)
-                .collect()
-        }
-    });
+    labels.push(crate::shell::hotkeys::key_label(&stroke.key));
     labels
 }
 

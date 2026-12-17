@@ -81,6 +81,7 @@ pub struct Composer {
     banner_timer: Option<BannerTimer>,
     banner_hovered: bool,
     modes: modes::ModesMenu,
+    pub(super) hint_keys: crate::shell::hints::HintKeys,
     emote_trigger: TriggerBounds,
     colon: ColonState,
     command: CommandCompleterState,
@@ -162,6 +163,7 @@ impl Composer {
             banner_timer: None,
             banner_hovered: false,
             modes: modes::ModesMenu::default(),
+            hint_keys: Default::default(),
             emote_trigger: TriggerBounds::default(),
             colon: ColonState::default(),
             command: CommandCompleterState::default(),
@@ -1087,6 +1089,11 @@ impl Composer {
                     .tw_text_sm()
                     .pr(px(if show_modes { 58. } else { 30. })),
             )
+            .children(
+                self.hint_keys
+                    .badge(&crate::shell::hotkeys::FocusComposer, cx)
+                    .map(|hint| div().absolute().left(px(10.)).bottom_0().child(hint)),
+            )
             .child(
                 div()
                     .absolute()
@@ -1110,7 +1117,11 @@ impl Composer {
                                 cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenEmotePicker)),
                             )
                             .child(capture_bounds(self.emote_trigger.clone()))
-                            .child(lucide("face-slightly-smiling").size(px(16.))),
+                            .child(lucide("face-slightly-smiling").size(px(16.)))
+                            .children(
+                                self.hint_keys
+                                    .badge(&crate::shell::hotkeys::ToggleEmotePicker, cx),
+                            ),
                     ),
             )
             .into_any_element()

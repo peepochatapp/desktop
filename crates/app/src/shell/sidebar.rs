@@ -714,7 +714,9 @@ impl Workspace {
                                 workspace.open_sidebar_menu(&menu_key, event.position, cx);
                             }),
                         )
-                        .child(tile),
+                        .relative()
+                        .child(tile)
+                        .children(self.sidebar_hint(index, cx)),
                 );
             match &drag_view {
                 Some((_, origin, _, offset)) if dragging => {
@@ -747,6 +749,8 @@ impl Workspace {
         }
 
         let add_button = surface("add-channel")
+            .relative()
+            .children(self.shortcut_hint(&super::hotkeys::AddChannel, cx))
             .map(|this| {
                 if palette.is_dark {
                     this.colors(palette.input.opacity(0.3), palette.input.opacity(0.5))
@@ -1029,6 +1033,20 @@ impl Workspace {
                         )
                         .separator();
                 }
+                let mut remove = MenuItem::new(format!("Remove {label}"), remove)
+                    .icon("trash")
+                    .destructive();
+                if self
+                    .hints
+                    .target
+                    .as_ref()
+                    .and_then(|pane| pane.upgrade())
+                    .is_some_and(|pane| pane.read(cx).login() == login)
+                {
+                    remove = self
+                        .hint_keys()
+                        .menu_item(remove, &super::hotkeys::CloseChannel, cx);
+                }
                 let menu = menu
                     .entry(MenuEntry::Checkbox(
                         MenuItem::new("Unread indicator", toggle_unread),
@@ -1040,11 +1058,7 @@ impl Workspace {
                         live_enabled && config.highlights.live_indicators_enabled,
                     ))
                     .separator()
-                    .entry(
-                        MenuItem::new(format!("Remove {label}"), remove)
-                            .icon("trash")
-                            .destructive(),
-                    )
+                    .entry(remove)
                     .render(cx);
                 Some(popup_at(*position, Anchor::TopLeft, menu))
             }

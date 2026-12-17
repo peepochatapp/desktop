@@ -230,6 +230,25 @@ impl Shortcut {
     }
 }
 
+pub(crate) fn key_label(key: &str) -> String {
+    match key {
+        "escape" => "Esc".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        key => {
+            let mut chars = key.chars();
+            chars
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(chars)
+                .collect()
+        }
+    }
+}
+
 pub fn save(overrides: Overrides, cx: &mut App) {
     UiPrefs::update(cx, |state| state.keybindings = overrides);
     bind_keys(cx);
@@ -281,6 +300,38 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+macro_rules! sidebar_actions {
+    ($($action:ident => $index:literal),* $(,)?) => {
+        pub(super) fn sidebar_action(index: usize) -> Option<&'static dyn Action> {
+            match index {
+                $($index => Some(&$action),)*
+                _ => None,
+            }
+        }
+
+        impl Workspace {
+            fn register_sidebar_actions(&self, element: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+                element$(.on_action(cx.listener(|workspace, _: &$action, window, cx| {
+                    workspace.select_sidebar_index($index, window, cx)
+                })))*
+            }
+        }
+    };
+}
+
+sidebar_actions!(
+    SelectSidebarEntry1 => 0,
+    SelectSidebarEntry2 => 1,
+    SelectSidebarEntry3 => 2,
+    SelectSidebarEntry4 => 3,
+    SelectSidebarEntry5 => 4,
+    SelectSidebarEntry6 => 5,
+    SelectSidebarEntry7 => 6,
+    SelectSidebarEntry8 => 7,
+    SelectSidebarEntry9 => 8,
+    SelectSidebarEntry10 => 9,
+);
+
 pub fn visible_logins(config: &AppConfig) -> Vec<String> {
     if config.twitch.channels.is_empty() {
         return Vec::new();
@@ -314,13 +365,6 @@ impl Workspace {
         element: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        macro_rules! select_entries {
-            ($element:expr, $($action:ident => $index:expr),* $(,)?) => {
-                $element$(.on_action(cx.listener(|workspace, _: &$action, window, cx| {
-                    workspace.select_sidebar_index($index, window, cx)
-                })))*
-            };
-        }
         macro_rules! pane_actions {
             ($element:expr, $($action:ident => $handler:expr),* $(,)?) => {
                 $element$(.on_action(cx.listener(|workspace, _: &$action, window, cx| {
@@ -419,19 +463,7 @@ impl Workspace {
                         workspace.toggle_do_not_disturb(cx);
                     }
                 }));
-        select_entries!(
-            element,
-            SelectSidebarEntry1 => 0,
-            SelectSidebarEntry2 => 1,
-            SelectSidebarEntry3 => 2,
-            SelectSidebarEntry4 => 3,
-            SelectSidebarEntry5 => 4,
-            SelectSidebarEntry6 => 5,
-            SelectSidebarEntry7 => 6,
-            SelectSidebarEntry8 => 7,
-            SelectSidebarEntry9 => 8,
-            SelectSidebarEntry10 => 9,
-        )
+        self.register_sidebar_actions(element, cx)
     }
 
     fn visible_panes(&self, cx: &App) -> Vec<(String, Entity<ChatPane>)> {
@@ -454,7 +486,7 @@ impl Workspace {
         }
     }
 
-    fn target_pane(&self, window: &Window, cx: &App) -> Option<Entity<ChatPane>> {
+    pub(super) fn target_pane(&self, window: &Window, cx: &App) -> Option<Entity<ChatPane>> {
         if self.notifications_fill_window(window) {
             return None;
         }
