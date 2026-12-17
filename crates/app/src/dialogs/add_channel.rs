@@ -321,7 +321,7 @@ impl AddChannelDialog {
             FollowedChannelListRow::Header { id, label, count } => div()
                 .flex()
                 .w_full()
-                .items_baseline()
+                .items_center()
                 .gap_1p5()
                 .px_4()
                 .pt_3()
