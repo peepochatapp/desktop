@@ -438,7 +438,7 @@ impl Workspace {
         if SecondaryWindow::activate(&self.add_channel, cx) {
             return;
         }
-        let options = windows::secondary_options(
+        let options = windows::floating_options(
             window,
             None,
             gpui_kit::size(px(512.), px(560.)),

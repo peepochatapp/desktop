@@ -21,6 +21,20 @@ pub fn options(bounds: WindowBounds, minimum: Size<Pixels>) -> WindowOptions {
     }
 }
 
+pub fn floating_options(
+    parent: &Window,
+    position: Option<Point<Pixels>>,
+    size: Size<Pixels>,
+    minimum: Size<Pixels>,
+    cx: &App,
+) -> WindowOptions {
+    let mut options = secondary_options(parent, position, size, minimum, cx);
+    if cfg!(target_os = "linux") {
+        options.kind = gpui_kit::WindowKind::Floating;
+    }
+    options
+}
+
 pub fn secondary_options(
     parent: &Window,
     position: Option<Point<Pixels>>,

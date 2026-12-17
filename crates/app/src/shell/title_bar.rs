@@ -279,7 +279,7 @@ impl Workspace {
         if SecondaryWindow::activate(&self.about, cx) {
             return;
         }
-        let options = crate::windows::secondary_options(
+        let options = crate::windows::floating_options(
             window,
             None,
             gpui_kit::size(px(540.), px(790.)),

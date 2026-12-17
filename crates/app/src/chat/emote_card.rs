@@ -194,7 +194,7 @@ impl EmoteMenu {
         window: &Window,
         cx: &mut Context<T>,
     ) {
-        let options = windows::secondary_options(
+        let options = windows::floating_options(
             window,
             Some(self.position),
             size(px(360.), self.target.initial_height()),

@@ -976,7 +976,7 @@ impl ChatPane {
     ) {
         self.menu = None;
         cx.notify();
-        let options = windows::secondary_options(
+        let options = windows::floating_options(
             window,
             position,
             size(px(400.), px(560.)),

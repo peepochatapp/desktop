@@ -64,7 +64,7 @@ impl Workspace {
             }
             _ => {}
         }
-        let options = windows::secondary_options(
+        let options = windows::floating_options(
             window,
             None,
             size(px(620.), px(660.)),
