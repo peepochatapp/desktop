@@ -29,6 +29,8 @@ const DEFAULT_RECONNECT_MIN_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_MAX_MS: u64 = 120_000;
 const DEFAULT_MIN_IMMEDIATE_RECONNECT_GAP_MS: u64 = 1_000;
 const CLOSE_CODE_ALREADY_SUBSCRIBED: u16 = 4009;
+const ROOM_REFRESH_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
+const ROOM_REFRESH_CONCURRENCY: usize = 4;
 
 pub mod opcode {
     pub const DISPATCH: u64 = 0;
@@ -102,6 +104,7 @@ pub struct SevenTvUserEmoteSetChangeEvent {
 pub enum SevenTvEvent {
     EmoteSetUpdate(SevenTvEmoteSetUpdateEvent),
     UserEmoteSetChange(SevenTvUserEmoteSetChangeEvent),
+    UpdatesMissed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -363,10 +366,7 @@ fn parse_user_update(body: &serde_json::Map<String, Value>) -> Vec<SevenTvEvent>
                 .map(|o| str_field(o, "id"))
                 .unwrap_or("");
 
-            if old_emote_set_id.is_empty()
-                || emote_set_id.is_empty()
-                || old_emote_set_id == emote_set_id
-            {
+            if old_emote_set_id == emote_set_id {
                 continue;
             }
 
@@ -737,7 +737,7 @@ impl EventApiState {
             ServerMessage::Error => {
                 if self.awaiting_resume_ack {
                     self.awaiting_resume_ack = false;
-                    self.resubscribe_all()
+                    self.resubscribe_after_gap()
                 } else {
                     Vec::new()
                 }
@@ -872,10 +872,9 @@ impl EventApiState {
             return Vec::new();
         }
 
-        let removed = self.desired.remove(&key);
+        self.desired.remove(&key);
         let mut actions = Vec::new();
-        if self.can_send() && (removed.as_ref().is_some_and(|s| s.confirmed) || self.session_ready)
-        {
+        if self.can_send() && !self.awaiting_resume_ack {
             actions.push(EventApiAction::Send(encode_unsubscribe(&key)));
         }
 
@@ -939,6 +938,7 @@ impl EventApiState {
         now_ms: u64,
     ) -> Vec<EventApiAction> {
         let previous_session_id = self.session_id.clone();
+        let is_reconnect = self.reconnect_attempt > 0;
         if let Some(interval) = heartbeat_interval_ms {
             self.heartbeat_interval_ms = interval;
         }
@@ -970,7 +970,11 @@ impl EventApiState {
             self.awaiting_resume_ack = true;
             actions.push(EventApiAction::Send(encode_resume(&previous_session_id)));
         } else if previous_session_id.is_empty() {
-            actions.extend(self.resubscribe_all());
+            actions.extend(if is_reconnect {
+                self.resubscribe_after_gap()
+            } else {
+                self.resubscribe_all()
+            });
         } else {
             actions.extend(self.sync_unconfirmed_subscriptions());
         }
@@ -994,7 +998,7 @@ impl EventApiState {
                 }
                 return self.sync_unconfirmed_subscriptions();
             }
-            return self.resubscribe_all();
+            return self.resubscribe_after_gap();
         }
 
         if command == "SUBSCRIBE"
@@ -1005,6 +1009,12 @@ impl EventApiState {
         }
 
         Vec::new()
+    }
+
+    fn resubscribe_after_gap(&mut self) -> Vec<EventApiAction> {
+        let mut actions = self.resubscribe_all();
+        actions.push(EventApiAction::Emit(SevenTvEvent::UpdatesMissed));
+        actions
     }
 
     fn resubscribe_all(&mut self) -> Vec<EventApiAction> {
@@ -1411,30 +1421,26 @@ pub struct SevenTvRoomSubscriptionDiff {
     pub unsubscribe_emote_sets: Vec<String>,
     pub subscribe_users: Vec<String>,
     pub unsubscribe_users: Vec<String>,
-    pub subscribe_twitch_channels: Vec<String>,
-    pub unsubscribe_twitch_channels: Vec<String>,
     pub should_disconnect: bool,
 }
 
 impl SevenTvRoomSubscriptionDiff {
+    pub fn has_subscriptions(&self) -> bool {
+        !self.subscribe_emote_sets.is_empty() || !self.subscribe_users.is_empty()
+    }
+
     pub fn apply_to(&self, client: &EventClient) {
-        for id in &self.unsubscribe_emote_sets {
-            client.unsubscribe_emote_set(id);
-        }
-        for id in &self.unsubscribe_users {
-            client.unsubscribe_user(id);
-        }
-        for id in &self.unsubscribe_twitch_channels {
-            client.unsubscribe_twitch_channel(id);
-        }
         for id in &self.subscribe_emote_sets {
             client.subscribe_emote_set(id);
         }
         for id in &self.subscribe_users {
             client.subscribe_user(id);
         }
-        for id in &self.subscribe_twitch_channels {
-            client.subscribe_twitch_channel(id);
+        for id in &self.unsubscribe_emote_sets {
+            client.unsubscribe_emote_set(id);
+        }
+        for id in &self.unsubscribe_users {
+            client.unsubscribe_user(id);
         }
         if self.should_disconnect {
             client.disconnect();
@@ -1446,7 +1452,6 @@ impl SevenTvRoomSubscriptionDiff {
 struct RoomSubRecord {
     emote_set_id: String,
     seventv_user_id: String,
-    room_id: String,
 }
 
 #[derive(Debug, Default)]
@@ -1506,7 +1511,6 @@ impl SevenTvRoomSubscriptionManager {
         let next = RoomSubRecord {
             emote_set_id: binding.emote_set_id.trim().to_string(),
             seventv_user_id: binding.seventv_user_id.trim().to_string(),
-            room_id: room_id.to_string(),
         };
 
         if self.subscribed_rooms.get(room_id) == Some(&next) {
@@ -1521,7 +1525,6 @@ impl SevenTvRoomSubscriptionManager {
         if !next.seventv_user_id.is_empty() {
             diff.subscribe_users.push(next.seventv_user_id.clone());
         }
-        diff.subscribe_twitch_channels.push(room_id.to_string());
         self.subscribed_rooms.insert(room_id.to_string(), next);
 
         diff
@@ -1572,9 +1575,6 @@ impl SevenTvRoomSubscriptionManager {
             if !prev.seventv_user_id.is_empty() {
                 diff.unsubscribe_users.push(prev.seventv_user_id);
             }
-            if !prev.room_id.is_empty() {
-                diff.unsubscribe_twitch_channels.push(prev.room_id);
-            }
         }
     }
 }
@@ -1588,12 +1588,6 @@ fn merge_diff(target: &mut SevenTvRoomSubscriptionDiff, other: SevenTvRoomSubscr
         .extend(other.unsubscribe_emote_sets);
     target.subscribe_users.extend(other.subscribe_users);
     target.unsubscribe_users.extend(other.unsubscribe_users);
-    target
-        .subscribe_twitch_channels
-        .extend(other.subscribe_twitch_channels);
-    target
-        .unsubscribe_twitch_channels
-        .extend(other.unsubscribe_twitch_channels);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1633,7 +1627,10 @@ pub fn apply_emote_set_update(
         }
 
         for emote in &event.removed {
-            if let Some(removed) = service.apply_seventv_channel_emote_remove(&room_id, &emote.id) {
+            if let Some(removed) = service
+                .apply_seventv_channel_emote_remove(&room_id, &emote.id)
+                .filter(|removed| show_unlisted_emotes || removed.listed)
+            {
                 changed = true;
                 result.notices.push(SevenTvLiveUpdateNotice {
                     room_id: room_id.clone(),
@@ -1643,8 +1640,9 @@ pub fn apply_emote_set_update(
         }
 
         for rename in &event.renamed {
-            if let Some((previous, next)) =
-                service.apply_seventv_channel_emote_rename(&room_id, &rename.id, &rename.new_name)
+            if let Some((previous, next)) = service
+                .apply_seventv_channel_emote_rename(&room_id, &rename.id, &rename.new_name)
+                .filter(|(_, next)| show_unlisted_emotes || next.listed)
             {
                 changed = true;
                 result.notices.push(SevenTvLiveUpdateNotice {
@@ -1682,23 +1680,69 @@ pub async fn apply_user_emote_set_change(
             continue;
         }
 
-        if let Ok(Some(replaced)) = service
-            .replace_seventv_channel_emotes_from_set(
-                &room_id,
-                &event.emote_set_id,
-                show_unlisted_emotes,
-            )
-            .await
-        {
-            result.updated_rooms.push(room_id.clone());
-            result.notices.push(SevenTvLiveUpdateNotice {
-                room_id,
-                text: format!("{actor} switched 7TV emote set to {}", replaced.set_name),
-            });
-        }
+        let text = if event.emote_set_id.is_empty() {
+            if !service.clear_seventv_channel_set(&room_id) {
+                continue;
+            }
+            format!("{actor} disabled the 7TV emote set")
+        } else {
+            match service
+                .replace_seventv_channel_emotes_from_set(
+                    &room_id,
+                    &event.emote_set_id,
+                    show_unlisted_emotes,
+                )
+                .await
+            {
+                Ok(Some(replaced)) => {
+                    format!("{actor} switched 7TV emote set to {}", replaced.set_name)
+                }
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, %room_id, "failed to load the new 7TV emote set");
+                    if !refresh_room_with_retries(service, &room_id).await {
+                        continue;
+                    }
+                    format!("{actor} switched the 7TV emote set")
+                }
+            }
+        };
+        result.updated_rooms.push(room_id.clone());
+        result
+            .notices
+            .push(SevenTvLiveUpdateNotice { room_id, text });
     }
 
     result
+}
+
+async fn refresh_room_with_retries(service: &ThirdPartyEmoteService, room_id: &str) -> bool {
+    let mut delays = ROOM_REFRESH_RETRY_DELAYS.iter();
+    loop {
+        match service.refresh_seventv_room(room_id).await {
+            Ok(changed) => return changed,
+            Err(error) => {
+                let Some(delay) = delays.next() else {
+                    tracing::warn!(%error, %room_id, "failed to refresh 7TV channel emotes");
+                    return false;
+                };
+                tokio::time::sleep(*delay).await;
+            }
+        }
+    }
+}
+
+pub async fn refresh_rooms(service: &ThirdPartyEmoteService, room_ids: Vec<String>) -> Vec<String> {
+    futures::stream::iter(room_ids)
+        .map(|room_id| async move {
+            refresh_room_with_retries(service, &room_id)
+                .await
+                .then_some(room_id)
+        })
+        .buffer_unordered(ROOM_REFRESH_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
 #[cfg(test)]
@@ -1890,6 +1934,169 @@ mod tests {
         );
     }
 
+    fn user_set_change(old: &str, new: &str) -> Vec<SevenTvEvent> {
+        let raw = format!(
+            r#"{{"op":0,"d":{{"type":"user.update","body":{{"id":"u7","kind":1,"actor":{{"display_name":"Mod"}},"updated":[{{"key":"connections","index":0,"nested":true,"type":"","value":[{{"key":"emote_set","index":null,"type":"object"{old},"value":{new}}},{{"key":"emote_set_id","index":null,"type":"string","value":null}}]}}]}}}}}}"#
+        );
+        match parse_server_message(&raw) {
+            Some(ServerMessage::Dispatch(events)) => events,
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parses_activating_a_first_set_and_disabling_the_active_set() {
+        let change = |old: &str, new: &str| {
+            vec![SevenTvEvent::UserEmoteSetChange(
+                SevenTvUserEmoteSetChangeEvent {
+                    user_id: "u7".to_string(),
+                    actor_name: "Mod".to_string(),
+                    old_emote_set_id: old.to_string(),
+                    emote_set_id: new.to_string(),
+                    connection_index: Some(0),
+                },
+            )]
+        };
+        assert_eq!(
+            user_set_change("", r#"{"id":"set-new"}"#),
+            change("", "set-new")
+        );
+        assert_eq!(
+            user_set_change(r#","old_value":{"id":"set-old"}"#, "null"),
+            change("set-old", "")
+        );
+        assert!(user_set_change(r#","old_value":{"id":"same"}"#, r#"{"id":"same"}"#).is_empty());
+    }
+
+    #[test]
+    fn releasing_during_a_pending_resume_does_not_send_an_unsubscribe() {
+        let hello = |id: &str| {
+            format!(r#"{{"op":1,"d":{{"heartbeat_interval":20000,"session_id":"{id}"}}}}"#)
+        };
+        let mut state = EventApiState::new(EventClientOptions::default());
+        state.subscribe_emote_set("set-1", 0);
+        state.subscribe_user("u1", 0);
+        state.on_socket_opened(1, 0);
+        let first = state.on_text_message(1, &hello("s1"), 0);
+        assert!(!first.contains(&EventApiAction::Emit(SevenTvEvent::UpdatesMissed)));
+        state.on_socket_closed(1, None, 0.0);
+        state.on_reconnect_timer(10);
+        state.on_socket_opened(2, 10);
+        state.on_text_message(2, &hello("s2"), 10);
+
+        assert!(state.unsubscribe_emote_set("set-1").is_empty());
+
+        let resumed = state.on_text_message(
+            2,
+            r#"{"op":5,"d":{"command":"RESUME","data":{"success":false}}}"#,
+            20,
+        );
+        assert!(resumed.contains(&EventApiAction::Emit(SevenTvEvent::UpdatesMissed)));
+        assert_eq!(
+            resumed
+                .iter()
+                .filter(|action| matches!(action, EventApiAction::Send(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_late_first_connection_reports_missed_updates() {
+        let mut state = EventApiState::new(EventClientOptions::default());
+        state.subscribe_emote_set("set-1", 0);
+        state.on_socket_closed(1, None, 0.0);
+        state.on_reconnect_timer(10);
+        state.on_socket_opened(2, 10);
+        let hello = state.on_text_message(
+            2,
+            r#"{"op":1,"d":{"heartbeat_interval":20000,"session_id":"s1"}}"#,
+            10,
+        );
+        assert!(hello.contains(&EventApiAction::Emit(SevenTvEvent::UpdatesMissed)));
+    }
+
+    #[tokio::test]
+    async fn client_receives_updates_and_recovers_after_the_server_drops_it() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::WebSocketStream;
+
+        async fn accept(listener: &TcpListener, session: &str) -> WebSocketStream<TcpStream> {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            send(
+                &mut ws,
+                json!({"op": 1, "d": {"heartbeat_interval": 25000, "session_id": session}}),
+            )
+            .await;
+            ws
+        }
+
+        async fn send(ws: &mut WebSocketStream<TcpStream>, value: Value) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        async fn receive(ws: &mut WebSocketStream<TcpStream>) -> Value {
+            loop {
+                if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                    return serde_json::from_str(&text).unwrap();
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "s1").await;
+            let subscribe = receive(&mut ws).await;
+            assert_eq!(subscribe["op"], 35);
+            assert_eq!(subscribe["d"]["condition"]["object_id"], "set-1");
+            send(
+                &mut ws,
+                json!({"op": 0, "d": {"type": "emote_set.update", "body": {
+                    "id": "set-1",
+                    "actor": {"display_name": "Mod"},
+                    "pulled": [{"key": "emotes", "index": 0, "old_value": {"id": "e1", "name": "Gone"}}],
+                }}}),
+            )
+            .await;
+            send(&mut ws, json!({"op": 4, "d": {"reason": "restart"}})).await;
+
+            let mut ws = accept(&listener, "s2").await;
+            assert_eq!(receive(&mut ws).await["op"], 34);
+            send(
+                &mut ws,
+                json!({"op": 5, "d": {"command": "RESUME", "data": {"success": false}}}),
+            )
+            .await;
+            assert_eq!(receive(&mut ws).await["op"], 35);
+            ws
+        });
+
+        let (client, events) = EventClient::spawn(EventClientOptions {
+            url,
+            reconnect_min: Duration::from_millis(1),
+            ..Default::default()
+        });
+        client.subscribe_emote_set("set-1");
+
+        let next = || async {
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let SevenTvEvent::EmoteSetUpdate(update) = next().await else {
+            panic!("expected EmoteSetUpdate");
+        };
+        assert_eq!(update.removed[0].name, "Gone");
+        assert_eq!(next().await, SevenTvEvent::UpdatesMissed);
+        server.await.unwrap();
+        client.shutdown();
+    }
+
     #[test]
     fn state_machine_connects_subscribes_acks_and_refcounts() {
         let mut state = EventApiState::new(EventClientOptions::default());
@@ -2024,7 +2231,6 @@ mod tests {
         let d1 = mgr.sync_room("100", Some(&binding1));
         assert_eq!(d1.subscribe_emote_sets, vec!["set-1"]);
         assert_eq!(d1.subscribe_users, vec!["u1"]);
-        assert_eq!(d1.subscribe_twitch_channels, vec!["100"]);
         assert!(!d1.should_disconnect);
 
         let d_same = mgr.sync_room("100", Some(&binding1));
@@ -2220,6 +2426,27 @@ mod tests {
                 text: "Broadcaster switched 7TV emote set to Holiday Set".to_string(),
             }]
         );
+        assert_eq!(service.room_seventv_emotes("100", true).unwrap().len(), 1);
+
+        let disable = SevenTvUserEmoteSetChangeEvent {
+            old_emote_set_id: "set-2".to_string(),
+            emote_set_id: String::new(),
+            ..right_conn_switch.clone()
+        };
+        let disabled = apply_user_emote_set_change(&service, &disable, true).await;
+        assert_eq!(
+            disabled.notices[0].text,
+            "Broadcaster disabled the 7TV emote set"
+        );
+        assert!(service.room_seventv_emotes("100", true).unwrap().is_empty());
+
+        let enable = SevenTvUserEmoteSetChangeEvent {
+            old_emote_set_id: String::new(),
+            ..right_conn_switch
+        };
+        let enabled = apply_user_emote_set_change(&service, &enable, true).await;
+        assert_eq!(enabled.updated_rooms, vec!["100"]);
+        assert_eq!(service.room_ids_for_seventv_emote_set("set-2"), vec!["100"]);
     }
 
     trait ActiveEmoteExt {

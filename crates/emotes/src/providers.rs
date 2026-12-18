@@ -15,6 +15,7 @@ use url::Url;
 
 pub const THIRD_PARTY_NEGATIVE_TTL_MS: u64 = 30_000;
 pub const THIRD_PARTY_NEGATIVE_TTL: Duration = Duration::from_millis(THIRD_PARTY_NEGATIVE_TTL_MS);
+const SEVENTV_REFRESH_ATTEMPTS: usize = 3;
 pub const THIRD_PARTY_EMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SEVENTV_EMOTE_FLAG_ZERO_WIDTH: u32 = 1 << 8;
 
@@ -1020,11 +1021,30 @@ struct ServiceState {
     inflight: HashMap<CacheKey, InflightRequest>,
     room_seventv_bindings: HashMap<String, SevenTvRoomBinding>,
     room_seventv_set_request_seq: HashMap<String, u64>,
+    room_seventv_revisions: HashMap<String, u64>,
     seventv_emote_set_rooms: HashMap<String, HashSet<String>>,
     seventv_user_rooms: HashMap<String, HashSet<String>>,
 }
 
 impl ServiceState {
+    fn next_id(&mut self) -> u64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+
+    fn bump_seventv_room_revision(&mut self, room_id: &str) {
+        let revision = self.next_id();
+        self.room_seventv_revisions
+            .insert(room_id.to_string(), revision);
+    }
+
+    fn apply_seventv_room_binding(&mut self, room_id: &str, binding: Option<SevenTvRoomBinding>) {
+        match binding {
+            Some(binding) => self.set_seventv_room_binding(room_id, binding),
+            None => self.clear_seventv_room_binding(room_id),
+        }
+    }
+
     fn set_seventv_room_binding(&mut self, room_id: &str, binding: SevenTvRoomBinding) {
         if let Some(previous) = self.room_seventv_bindings.get(room_id).cloned() {
             remove_room_from_index(
@@ -1095,6 +1115,7 @@ impl ServiceState {
             CacheKey::Room(room_id.to_string(), ThirdPartyProvider::SevenTv),
             CacheEntry::Ok(emotes),
         );
+        self.bump_seventv_room_revision(room_id);
     }
 }
 
@@ -1367,14 +1388,8 @@ impl ThirdPartyEmoteService {
                                 if let CacheKey::Room(ref room_id, ThirdPartyProvider::SevenTv) =
                                     key
                                 {
-                                    match seventv_binding {
-                                        Some(binding) => {
-                                            state.set_seventv_room_binding(room_id, binding);
-                                        }
-                                        None => {
-                                            state.clear_seventv_room_binding(room_id);
-                                        }
-                                    }
+                                    state.apply_seventv_room_binding(room_id, seventv_binding);
+                                    state.bump_seventv_room_revision(room_id);
                                 }
                             }
                             ProviderOutcome { ok: true, emotes }
@@ -1488,6 +1503,7 @@ impl ThirdPartyEmoteService {
             state.inflight.remove(&key);
         }
         state.room_seventv_set_request_seq.remove(room_id);
+        state.room_seventv_revisions.remove(room_id);
         state.clear_seventv_room_binding(room_id);
     }
 
@@ -1496,6 +1512,7 @@ impl ThirdPartyEmoteService {
         state.cache.clear();
         state.inflight.clear();
         state.room_seventv_set_request_seq.clear();
+        state.room_seventv_revisions.clear();
         state.room_seventv_bindings.clear();
         state.seventv_emote_set_rooms.clear();
         state.seventv_user_rooms.clear();
@@ -1504,6 +1521,17 @@ impl ThirdPartyEmoteService {
     pub fn get_seventv_room_binding(&self, room_id: &str) -> Option<SevenTvRoomBinding> {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.room_seventv_bindings.get(room_id).cloned()
+    }
+
+    pub fn room_seventv_emotes(
+        &self,
+        room_id: &str,
+        show_unlisted_emotes: bool,
+    ) -> Option<Vec<Arc<CatalogEmote>>> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut emotes = state.get_room_seventv_emotes(room_id)?.clone();
+        filter_seventv_unlisted(&mut emotes, show_unlisted_emotes);
+        Some(emotes)
     }
 
     pub fn room_ids_for_seventv_emote_set(&self, emote_set_id: &str) -> Vec<String> {
@@ -1540,6 +1568,7 @@ impl ThirdPartyEmoteService {
         let entry = Arc::new(map_seventv_active_emote(raw)?);
         current.retain(|emote| emote.id != entry.id);
         current.push(entry.clone());
+        state.bump_seventv_room_revision(room_id);
 
         if !show_unlisted_emotes && !entry.listed {
             return None;
@@ -1558,6 +1587,7 @@ impl ThirdPartyEmoteService {
         let index = current.iter().position(|emote| emote.id == emote_id)?;
         let existing = current.remove(index);
         current.retain(|emote| emote.id != emote_id);
+        state.bump_seventv_room_revision(room_id);
         Some(existing)
     }
 
@@ -1580,7 +1610,56 @@ impl ThirdPartyEmoteService {
         updated.code = new_name.to_string();
         let next = Arc::new(updated);
         current[index] = next.clone();
+        state.bump_seventv_room_revision(room_id);
         Some((previous, next))
+    }
+
+    pub fn clear_seventv_channel_set(&self, room_id: &str) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.get_room_seventv_emotes(room_id).is_none() {
+            return false;
+        }
+        state.room_seventv_set_request_seq.remove(room_id);
+        state.set_room_seventv_emotes(room_id, Vec::new());
+        if let Some(mut binding) = state.room_seventv_bindings.get(room_id).cloned() {
+            binding.emote_set_id.clear();
+            state.set_seventv_room_binding(room_id, binding);
+        }
+        true
+    }
+
+    pub async fn refresh_seventv_room(&self, room_id: &str) -> Result<bool, ProviderError> {
+        for _ in 0..SEVENTV_REFRESH_ATTEMPTS {
+            let revision = {
+                let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.get_room_seventv_emotes(room_id).is_none() {
+                    return Ok(false);
+                }
+                state.room_seventv_revisions.get(room_id).copied()
+            };
+
+            let (emotes, binding) = self
+                .fetch_for_key(
+                    &CacheKey::Room(room_id.to_string(), ThirdPartyProvider::SevenTv),
+                    None,
+                )
+                .await?;
+
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(current) = state.get_room_seventv_emotes(room_id) else {
+                return Ok(false);
+            };
+            if state.room_seventv_revisions.get(room_id).copied() != revision {
+                continue;
+            }
+            if *current == emotes && state.room_seventv_bindings.get(room_id) == binding.as_ref() {
+                return Ok(false);
+            }
+            state.set_room_seventv_emotes(room_id, emotes);
+            state.apply_seventv_room_binding(room_id, binding);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn replace_seventv_channel_emotes_from_set(
@@ -1594,8 +1673,7 @@ impl ThirdPartyEmoteService {
             if state.get_room_seventv_emotes(room_id).is_none() {
                 return Ok(None);
             }
-            state.next_request_id += 1;
-            let next_seq = state.next_request_id;
+            let next_seq = state.next_id();
             state
                 .room_seventv_set_request_seq
                 .insert(room_id.to_string(), next_seq);
@@ -2374,6 +2452,66 @@ mod tests {
                 .apply_seventv_channel_emote_remove("123", "e1")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_live_changes_that_arrive_while_it_is_fetching() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicUsize;
+
+        fn room(emotes: &[&str]) -> String {
+            let emotes: Vec<String> = emotes
+                .iter()
+                .map(|id| {
+                    format!(
+                        r#"{{"id":"{id}","name":"{id}","data":{{"host":{{"url":"//cdn.7tv.app/emote/{id}","files":[{{"name":"1x.webp"}}]}}}}}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"user":{{"id":"u7","connections":[]}},"emote_set":{{"id":"set1","emotes":[{}]}}}}"#,
+                emotes.join(",")
+            )
+        }
+
+        let service: Arc<OnceLock<ThirdPartyEmoteService>> = Arc::default();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let transport = MockTransport::new({
+            let (service, requests) = (service.clone(), requests.clone());
+            move |_| {
+                let body = match requests.fetch_add(1, Ordering::SeqCst) {
+                    0 => room(&["a", "b"]),
+                    1 => {
+                        service
+                            .get()
+                            .unwrap()
+                            .apply_seventv_channel_emote_remove("123", "a");
+                        room(&["a", "b", "c"])
+                    }
+                    _ => room(&["b", "c"]),
+                };
+                async move { Ok(HttpResponse { status: 200, body }) }
+            }
+        });
+        let service = service.get_or_init(|| ThirdPartyEmoteService::with_transport(transport));
+        let options = ThirdPartyEmoteFetchOptions {
+            bttv_enabled: false,
+            ffz_enabled: false,
+            ..Default::default()
+        };
+        service.load_room("123", &options).await;
+
+        assert!(service.refresh_seventv_room("123").await.unwrap());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        let codes: Vec<String> = service
+            .room_seventv_emotes("123", true)
+            .unwrap()
+            .iter()
+            .map(|emote| emote.code.clone())
+            .collect();
+        assert_eq!(codes, vec!["b", "c"]);
+        assert!(!service.refresh_seventv_room("123").await.unwrap());
+        assert!(!service.refresh_seventv_room("unknown").await.unwrap());
     }
 
     #[test]

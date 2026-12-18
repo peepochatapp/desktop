@@ -8,6 +8,7 @@ pub mod pings;
 mod room;
 mod roster;
 mod secrets;
+mod seventv;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -238,6 +239,7 @@ pub struct Session {
     eventsub: Option<EventSubHandle>,
     eventsub_generation: u64,
     eventsub_desired: Option<Vec<DesiredSubscription>>,
+    seventv_live: seventv::SevenTvLive,
     blocked_users: Arc<BlockedUsers>,
     blocked_users_load: Option<Task<()>>,
 }
@@ -387,6 +389,7 @@ impl Session {
             eventsub: None,
             eventsub_generation: 0,
             eventsub_desired: None,
+            seventv_live: seventv::SevenTvLive::default(),
             blocked_users: Arc::new(BlockedUsers::new()),
             blocked_users_load: None,
         }
@@ -701,6 +704,7 @@ impl Session {
                 }
                 self.load_room_assets(&login, cx);
             }
+            self.sync_seventv_live(cx);
         }
         if previous.chat.badges != self.config.chat.badges {
             let logins: Vec<String> = self.rooms.keys().cloned().collect();
@@ -854,6 +858,7 @@ impl Session {
             self.request_recent_messages(&login, startup, cx);
         }
         self.sync_eventsub(cx);
+        self.sync_seventv_live(cx);
     }
 
     fn release_room_emotes(&self, room_id: &str, cx: &App) {
@@ -1427,8 +1432,10 @@ impl Session {
                     if let Some(assets) = session.room_assets.get_mut(&login) {
                         assets.third_party = Some(Arc::new(room_emotes));
                     }
+                    session.pull_seventv_room_emotes(&login, cx);
                     session.rebuild_room_catalog(&login, cx);
                     session.release_room_emotes(&room_id, cx);
+                    session.sync_seventv_live(cx);
                 });
             }
             if let Some(task) = helix_assets
@@ -2490,7 +2497,13 @@ impl Session {
     }
 
     pub fn reload_room_emotes(&mut self, login: &str, cx: &mut Context<Self>) {
-        self.emote_service.clear_all_cache();
+        if let Some(room_id) = self
+            .rooms
+            .get(login)
+            .and_then(|room| room.read(cx).room_id.clone())
+        {
+            self.emote_service.clear_room_cache(&room_id);
+        }
         if let Some(assets) = self.room_assets.get_mut(login) {
             assets.loading_room_id = None;
         }
