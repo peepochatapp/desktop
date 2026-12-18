@@ -13,6 +13,9 @@ publish.workspace = true
 name = "peepochat"
 path = "src/main.rs"
 
+[features]
+hot-reload = ["dep:gpui", "gpui/hot-reload"]
+
 [dependencies]
 peepochat-model.workspace = true
 peepochat-config.workspace = true
@@ -26,6 +29,7 @@ chrono.workspace = true
 clipboard-rs = { version = "0.3.6", default-features = false, features = ["wayland"] }
 dirs.workspace = true
 futures.workspace = true
+gpui = { workspace = true, optional = true }
 gpui-kit.workspace = true
 image.workspace = true
 indexmap.workspace = true

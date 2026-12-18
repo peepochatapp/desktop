@@ -15,12 +15,25 @@ You can view more of the history behind Peepochat and how it came to be over on 
 
 ## How do I modify this?
 
-This project runs off of Rust and [gpui](https://gpui.rs) to be truly cross-platform and performant. To get it running in a Linux environment, make sure you have the xcb and xkbcommon dev packages (`libxcb1-dev libxkbcommon-x11-dev` on Debian/Ubuntu):
+This project runs off of [Rust](https://rustup.rs) and [gpui](https://gpui.rs) to be truly cross-platform and performant. To get it running in a Linux environment, make sure you have the xcb and xkbcommon dev packages (`libxcb1-dev libxkbcommon-x11-dev` on Debian/Ubuntu):
 
-1. Install Rust with [rustup](https://rustup.rs).
-2. Create a **public client type** app in the [Twitch developer console](https://dev.twitch.tv/console) (any redirect URL works, e.g. `http://localhost`).
-3. Copy `.env.example` to `.env` and paste in your client ID.
-4. Run `cargo run`.
+```sh
+# Clone the repo
+git clone https://github.com/rcwowo/peepochat-desktop
+
+# Setup the environment variables
+cp .env.example .env
+
+# Install deps and run the app
+cargo run
+```
+
+If you have the [Dioxus CLI](https://dioxuslabs.com/) installed, you can use hot reloading for development by running the command:
+
+```sh
+dx serve --hot-patch --linux -p peepochat --features hot-reload
+# Replace linux with your dev platform of choice (--windows or --macos)
+```
 
 ### What about builds?
 
