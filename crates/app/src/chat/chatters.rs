@@ -19,6 +19,7 @@ use crate::session::{Room, Session};
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuItem, popup_at};
+use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::windows::WindowFrame;
@@ -346,7 +347,11 @@ impl Render for Chatters {
                 .px_4()
                 .tw_text_sm()
                 .text_color(palette.muted_foreground)
-                .child(lucide(if loading { "loader-circle" } else { "users" }).size(px(20.)))
+                .child(if loading {
+                    spinner(px(20.), palette.muted_foreground).into_any_element()
+                } else {
+                    lucide("users").size(px(20.)).into_any_element()
+                })
                 .child(empty)
                 .into_any_element()
         } else {

@@ -3,6 +3,7 @@ pub mod layers;
 pub mod menu;
 pub mod motion;
 pub mod slider;
+pub mod spinner;
 pub mod switch;
 pub mod text;
 pub mod toast;

@@ -18,6 +18,7 @@ use crate::chat::row::lucide;
 use crate::session::Session;
 use crate::theme::ActivePalette;
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
+use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::windows::WindowFrame;
 
@@ -486,15 +487,14 @@ impl Render for AddChannelDialog {
                         .left_3()
                         .flex()
                         .items_center()
-                        .child(
-                            lucide(if matches!(self.follows, FollowsState::Loading) {
-                                "loader-circle"
-                            } else {
-                                "search"
-                            })
-                            .size(px(16.))
-                            .text_color(palette.muted_foreground),
-                        ),
+                        .child(if matches!(self.follows, FollowsState::Loading) {
+                            spinner(px(16.), palette.muted_foreground).into_any_element()
+                        } else {
+                            lucide("search")
+                                .size(px(16.))
+                                .text_color(palette.muted_foreground)
+                                .into_any_element()
+                        }),
                 )
                 .when(has_query, |this| {
                     this.child(
@@ -557,11 +557,7 @@ impl Render for AddChannelDialog {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(
-                    lucide("loader-circle")
-                        .size(px(20.))
-                        .text_color(palette.muted_foreground),
-                )
+                .child(spinner(px(20.), palette.muted_foreground))
                 .child(
                     div()
                         .tw_text_sm()

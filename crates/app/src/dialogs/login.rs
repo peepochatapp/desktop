@@ -15,6 +15,7 @@ use crate::runtime;
 use crate::session::{Session, fetch_login_user};
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
+use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
@@ -214,22 +215,14 @@ impl Render for LoginDialog {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    lucide("loader-circle")
-                        .size(px(16.))
-                        .text_color(palette.muted_foreground),
-                )
+                .child(spinner(px(16.), palette.muted_foreground))
                 .child(muted("Requesting a sign in code…"))
                 .into_any_element(),
             LoginState::Finishing => div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    lucide("loader-circle")
-                        .size(px(16.))
-                        .text_color(palette.muted_foreground),
-                )
+                .child(spinner(px(16.), palette.muted_foreground))
                 .child(muted("Finishing sign in…"))
                 .into_any_element(),
             LoginState::Failed(message) => div()
@@ -315,7 +308,7 @@ impl Render for LoginDialog {
                             .gap_2()
                             .tw_text_xs()
                             .text_color(palette.muted_foreground)
-                            .child(lucide("loader-circle").size(px(12.)))
+                            .child(spinner(px(12.), palette.muted_foreground))
                             .child("Waiting for confirmation…"),
                     )
                     .into_any_element()
