@@ -147,6 +147,10 @@ impl ImageStore {
     }
 
     pub fn get(url: &SharedString, cx: &mut App) -> ImageStatus {
+        Self::get_with(url, true, cx)
+    }
+
+    pub fn get_with(url: &SharedString, redirects: bool, cx: &mut App) -> ImageStatus {
         if url.is_empty() {
             return ImageStatus::Failed;
         }
@@ -176,19 +180,24 @@ impl ImageStore {
                     last_used: now,
                 },
             );
-            Self::start_load(url.clone(), attempts, cx);
+            Self::start_load(url.clone(), redirects, attempts, cx);
         }
         ImageStatus::Loading
     }
 
-    fn start_load(url: SharedString, attempts: u32, cx: &mut App) {
+    fn start_load(url: SharedString, redirects: bool, attempts: u32, cx: &mut App) {
         let store = cx.global::<ImageStore>();
         let disk_dir = store.disk_dir.clone();
         let semaphore = store.semaphore.clone();
         let fetch_url = url.to_string();
         let job = runtime::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            load_image(&fetch_url, &disk_dir).await
+            let http = if redirects {
+                runtime::http()
+            } else {
+                runtime::http_without_redirects()?
+            };
+            load_image(&http, &fetch_url, &disk_dir).await
         });
         cx.spawn(async move |cx| {
             let result = match job.await {
@@ -429,12 +438,16 @@ fn cache_key(url: &str) -> String {
     format!("{:016x}-{:x}", hasher.finish(), url.len())
 }
 
-async fn load_image(url: &str, disk_dir: &Path) -> anyhow::Result<DecodedImage> {
+async fn load_image(
+    http: &reqwest::Client,
+    url: &str,
+    disk_dir: &Path,
+) -> anyhow::Result<DecodedImage> {
     let path = disk_dir.join(cache_key(url));
     let cached = tokio::fs::read(&path).await.ok();
     let (bytes, from_disk) = match cached {
         Some(bytes) if !bytes.is_empty() => (bytes, true),
-        _ => (download(url).await?, false),
+        _ => (download(http, url).await?, false),
     };
     let (decoded, write_back) = tokio::task::spawn_blocking(move || {
         let decoded = decode(&bytes);
@@ -475,7 +488,7 @@ pub(super) async fn image_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     let path = runtime::cache_dir().join("images").join(cache_key(url));
     match tokio::fs::read(path).await {
         Ok(bytes) if !bytes.is_empty() => Ok(bytes),
-        _ => download(url).await,
+        _ => download(&runtime::http(), url).await,
     }
 }
 
@@ -504,8 +517,11 @@ pub(super) fn encode_png(image: &image::DynamicImage) -> anyhow::Result<Vec<u8>>
     Ok(png.into_inner())
 }
 
-async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
-    let mut response = runtime::http().get(url).send().await?.error_for_status()?;
+async fn download(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+    let mut response = http.get(url).send().await?.error_for_status()?;
+    if response.status().is_redirection() {
+        anyhow::bail!("image redirects elsewhere");
+    }
     if let Some(length) = response.content_length()
         && length as usize > MAX_DOWNLOAD_BYTES
     {
@@ -576,6 +592,37 @@ mod tests {
     fn cache_keys_are_stable_and_distinct() {
         assert_eq!(cache_key("https://a/1"), cache_key("https://a/1"));
         assert_ne!(cache_key("https://a/1"), cache_key("https://a/2"));
+    }
+
+    #[tokio::test]
+    async fn downloads_can_refuse_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let read = client.read(&mut request).await.unwrap_or(0);
+                let response = if request[..read].starts_with(b"GET /a.png") {
+                    "HTTP/1.1 302 Found\r\nLocation: /b.png\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage"
+                };
+                let _ = client.write_all(response.as_bytes()).await;
+            }
+        });
+        let client = |policy| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(policy)
+                .build()
+                .unwrap()
+        };
+        let follows = client(reqwest::redirect::Policy::default());
+        assert_eq!(download(&follows, &url).await.unwrap(), b"image");
+        let refuses = client(reqwest::redirect::Policy::none());
+        assert!(download(&refuses, &url).await.is_err());
     }
 
     fn test_store(now: Instant) -> ImageStore {

@@ -3,6 +3,7 @@ mod appearance;
 mod chat;
 mod data;
 mod keybindings;
+mod link_previews;
 mod notifications;
 mod users;
 pub(crate) mod widgets;
@@ -42,17 +43,19 @@ pub enum SettingsPage {
     Chat,
     Users,
     Notifications,
+    LinkPreviews,
     Keybindings,
     Data,
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 7] = [
+    const ALL: [SettingsPage; 8] = [
         SettingsPage::Accounts,
         SettingsPage::Appearance,
         SettingsPage::Chat,
         SettingsPage::Users,
         SettingsPage::Notifications,
+        SettingsPage::LinkPreviews,
         SettingsPage::Keybindings,
         SettingsPage::Data,
     ];
@@ -64,8 +67,21 @@ impl SettingsPage {
             SettingsPage::Chat => "Chat",
             SettingsPage::Users => "Users",
             SettingsPage::Notifications => "Notifications",
+            SettingsPage::LinkPreviews => "Link Previews",
             SettingsPage::Keybindings => "Keybindings",
             SettingsPage::Data => "Data Management",
+        }
+    }
+
+    fn group(self) -> &'static str {
+        match self {
+            SettingsPage::Accounts
+            | SettingsPage::Appearance
+            | SettingsPage::Chat
+            | SettingsPage::Users
+            | SettingsPage::Notifications => "Preferences",
+            SettingsPage::LinkPreviews => "Tools",
+            SettingsPage::Keybindings | SettingsPage::Data => "System",
         }
     }
 
@@ -76,6 +92,7 @@ impl SettingsPage {
             SettingsPage::Chat => "message-square",
             SettingsPage::Users => "users",
             SettingsPage::Notifications => "bell",
+            SettingsPage::LinkPreviews => "link-2",
             SettingsPage::Keybindings => "keyboard",
             SettingsPage::Data => "database",
         }
@@ -92,6 +109,7 @@ impl SettingsPage {
                 "Nicknames for specific chatters. Nicknames only change what you see; mentions appear normally for everyone else."
             }
             SettingsPage::Notifications => "How indicators, pings, and notifications behave.",
+            SettingsPage::LinkPreviews => "See what a link is before you open it.",
             SettingsPage::Keybindings => "Customize keyboard shortcuts on this device.",
             SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
         }
@@ -112,6 +130,12 @@ struct OpenSelect {
 
 struct NicknameEdit {
     login: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+struct LinkSiteEdit {
+    id: String,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -147,6 +171,8 @@ pub struct Settings {
     user_search: Entity<InputState>,
     user_page: usize,
     nickname_edit: Option<NicknameEdit>,
+    new_link_site: Entity<InputState>,
+    link_site_edit: Option<LinkSiteEdit>,
     new_ping: Entity<InputState>,
     ping_inputs: HashMap<String, PingInput>,
     pending_ping_reset: Option<String>,
@@ -234,6 +260,8 @@ impl Settings {
             cx.new(|cx| InputState::new(window, cx).placeholder("Nickname (optional)"));
         let user_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search users…"));
         let new_ping = cx.new(|cx| InputState::new(window, cx).placeholder("Keyword or RegEx"));
+
+        let new_link_site = cx.new(|cx| InputState::new(window, cx).placeholder("example.com"));
 
         let subscriptions = vec![
             cx.observe_in(&session, window, |dialog, _, window, cx| {
@@ -331,6 +359,15 @@ impl Settings {
                     _ => {}
                 },
             ),
+            cx.subscribe_in(
+                &new_link_site,
+                window,
+                |dialog, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => dialog.add_link_site(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            ),
         ];
 
         Self {
@@ -353,6 +390,8 @@ impl Settings {
             user_search,
             user_page: 0,
             nickname_edit: None,
+            new_link_site,
+            link_site_edit: None,
             new_ping,
             ping_inputs: HashMap::new(),
             pending_ping_reset: None,
@@ -446,6 +485,7 @@ impl Settings {
         self.recording = None;
         self.select = None;
         self.nickname_edit = None;
+        self.link_site_edit = None;
         self.confirming_delete = false;
         self.confirming_remove = None;
         self.scroll.set_offset(Point::default());
@@ -476,7 +516,7 @@ impl Settings {
             cx.notify();
             return;
         }
-        if self.nickname_edit.take().is_some() {
+        if self.nickname_edit.take().is_some() || self.link_site_edit.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();
             return;
@@ -503,9 +543,10 @@ impl Settings {
     fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let mut rows = div().flex().flex_col().gap(px(2.));
+        let mut group = None;
         for category in SettingsPage::ALL {
-            if matches!(category, SettingsPage::Accounts | SettingsPage::Keybindings) {
-                let system = category == SettingsPage::Keybindings;
+            if group != Some(category.group()) {
+                let first = group.replace(category.group()).is_none();
                 rows = rows.child(
                     div()
                         .px_2p5()
@@ -513,8 +554,8 @@ impl Settings {
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.muted_foreground.opacity(0.6))
-                        .when(system, |this| this.mt_4())
-                        .child(if system { "System" } else { "Preferences" }),
+                        .when(!first, |this| this.mt_4())
+                        .child(category.group()),
                 );
             }
             let selected = self.category == category;
@@ -573,6 +614,7 @@ impl Settings {
             SettingsPage::Chat => self.render_chat(cx),
             SettingsPage::Users => self.render_users(cx),
             SettingsPage::Notifications => self.render_notifications(window, cx),
+            SettingsPage::LinkPreviews => self.render_link_previews(cx),
             SettingsPage::Keybindings => self.render_keybindings(cx),
             SettingsPage::Data => self.render_data(cx),
         }

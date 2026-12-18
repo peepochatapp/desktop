@@ -338,6 +338,7 @@ impl Settings {
         UiPrefs::update(cx, |state| {
             state.theme_mode = defaults.theme_mode;
             state.color_scheme = defaults.color_scheme;
+            state.link_previews = defaults.link_previews;
         });
         crate::shell::hotkeys::save(Default::default(), cx);
         apply_theme(

@@ -7,6 +7,7 @@ use gpui_kit::{App, AppContext, Global};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::link_previews::LinkPreviewSettings;
 use crate::theme::{ColorScheme, ThemeMode};
 
 const UI_STATE_FILE_NAME: &str = "ui-state.json";
@@ -35,6 +36,7 @@ pub struct UiState {
     pub stream_tooltip_preview: bool,
     pub emote_tooltip_preview: bool,
     pub emote_tooltip_details: bool,
+    pub link_previews: LinkPreviewSettings,
 }
 
 fn deserialize_keybindings<'de, D: serde::Deserializer<'de>>(
@@ -73,6 +75,7 @@ impl Default for UiState {
             stream_tooltip_preview: false,
             emote_tooltip_preview: false,
             emote_tooltip_details: false,
+            link_previews: LinkPreviewSettings::default(),
         }
     }
 }
@@ -164,6 +167,7 @@ impl UiPrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link_previews::CustomSite;
 
     #[test]
     fn legacy_bindings_keep_only_the_first_shortcut_and_explicit_unbinds() {
@@ -202,6 +206,13 @@ mod tests {
             stream_tooltip_preview: true,
             emote_tooltip_preview: true,
             emote_tooltip_details: true,
+            link_previews: LinkPreviewSettings {
+                enabled: true,
+                creator: false,
+                disabled_sites: ["youtube".to_owned()].into(),
+                custom_sites: vec![CustomSite::new("example.com, *.example.net").unwrap()],
+                ..Default::default()
+            },
         };
         store.save(&state).expect("save");
         assert_eq!(store.load(), state);
@@ -217,5 +228,7 @@ mod tests {
         assert!(!partial.stream_tooltip_preview);
         assert!(!partial.emote_tooltip_preview);
         assert!(!partial.emote_tooltip_details);
+        assert_eq!(partial.link_previews, LinkPreviewSettings::default());
+        assert!(!partial.link_previews.enabled);
     }
 }

@@ -5,9 +5,12 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, Delay, Frame, ImageFormat, RgbaImage};
+use image::{
+    AnimationDecoder, Delay, Frame, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
+};
 
 const MAX_DIMENSION: u32 = 4096;
+const MAX_DECODER_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STATIC_DIMENSION: u32 = 1024;
 const MAX_ANIMATED_DIMENSION: u32 = 512;
 const MIN_DOWNSCALED_DIMENSION: u32 = 128;
@@ -46,9 +49,14 @@ impl DecodedImage {
 pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
     let format = image::guess_format(bytes).map_err(|_| DecodeError::Unsupported)?;
     let (frames, width, height) = match format {
-        ImageFormat::Gif => collect_frames(GifDecoder::new(Cursor::new(bytes))?)?,
+        ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+            decoder.set_limits(limits())?;
+            collect_frames(decoder)?
+        }
         ImageFormat::WebP => {
-            let decoder = WebPDecoder::new(Cursor::new(bytes))?;
+            let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+            decoder.set_limits(limits())?;
             if decoder.has_animation() {
                 collect_frames(decoder)?
             } else {
@@ -56,7 +64,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
             }
         }
         ImageFormat::Png => {
-            let decoder = PngDecoder::new(Cursor::new(bytes))?;
+            let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits())?;
             if decoder.is_apng()? {
                 collect_frames(decoder.apng()?)?
             } else {
@@ -67,6 +75,14 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
         _ => return Err(DecodeError::Unsupported),
     };
     finish(frames, width, height)
+}
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODER_BYTES);
+    limits
 }
 
 fn fit_dimensions(width: u32, height: u32, max_extent: u32) -> (u32, u32) {
@@ -102,7 +118,9 @@ fn downscale_frame(frame: Frame, max_extent: u32) -> Frame {
 }
 
 fn static_frame(bytes: &[u8], format: ImageFormat) -> Result<(Vec<Frame>, u32, u32), DecodeError> {
-    let image = image::load_from_memory_with_format(bytes, format)?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits());
+    let image = reader.decode()?;
     let (width, height) = (image.width(), image.height());
     check_dimensions(width, height)?;
     let buffer = downscale_buffer(image.into_rgba8(), MAX_STATIC_DIMENSION);
@@ -267,6 +285,29 @@ mod tests {
             gif_decoded.frames[0].buffer().dimensions(),
             (MAX_ANIMATED_DIMENSION, 256)
         );
+    }
+
+    #[test]
+    fn oversized_images_are_rejected_before_their_frames_are_decoded() {
+        let mut gif = encode_gif(4, 4, 2);
+        gif[6..10].copy_from_slice(&[0xff; 4]);
+        let png = encode_png(MAX_DIMENSION + 1, 1);
+        let mut webp = Vec::new();
+        ImageBuffer::from_pixel(MAX_DIMENSION + 1, 1, Rgba([255u8, 0, 0, 255]))
+            .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
+            .unwrap();
+        let mut jpeg = Vec::new();
+        ImageBuffer::from_pixel(MAX_DIMENSION + 1, 1, image::Rgb([255u8, 0, 0]))
+            .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        for bytes in [gif, png, webp, jpeg] {
+            assert!(matches!(
+                decode(&bytes),
+                Err(DecodeError::Image(image::ImageError::Limits(_)))
+            ));
+        }
+        assert!(decode(&encode_png(MAX_DIMENSION, 1)).is_ok());
+        assert!(decode(&encode_gif(MAX_DIMENSION as u16 as u32, 1, 2)).is_ok());
     }
 
     #[test]

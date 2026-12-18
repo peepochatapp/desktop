@@ -36,9 +36,11 @@ use super::emote_card::{EmoteHandler, EmoteMenu, Target};
 use super::emote_tooltip::{EmoteTooltip, catalog_entry};
 use super::hover_overlay::{HoverOverlay, hover_overlay};
 use super::inline_flow::{Atom, FlowClickHandler, FlowItem, FlowSelectable, TextSpan, inline_flow};
+use super::link_menu::{LinkHandler, LinkMenu};
 use super::presentation::{ChatMetrics, format_timestamp, readable_username_color};
 use super::selection::ChatSelection;
 use crate::images::{ImageStore, remote_image};
+use crate::link_previews;
 use crate::session::{Room, Session};
 use crate::theme::{Palette, parse_hex_color};
 use crate::ui::button::surface;
@@ -74,13 +76,18 @@ pub type MessageMenuHandler = Box<
 
 const SCOPE_MANAGE_AUTOMOD: &str = "moderator:manage:automod";
 
+pub struct RowMenus {
+    pub emote: EmoteHandler,
+    pub link: LinkHandler,
+    pub timeout: MessageMenuHandler,
+}
+
 pub struct RowCallbacks {
     pub open_user: UserHandler,
-    pub emote: EmoteHandler,
+    pub menus: RowMenus,
     pub reply: MessageHandler,
     pub delete: MessageHandler,
     pub ban: BanHandler,
-    pub timeout_menu: MessageMenuHandler,
     pub automod: AutomodHandler,
     pub automod_pending: Rc<std::cell::RefCell<HashMap<String, bool>>>,
 }
@@ -449,10 +456,24 @@ impl RowEnv {
         )
     }
 
-    fn link_click(url: String) -> FlowClickHandler {
-        Rc::new(move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-            cx.open_url(&url);
-        })
+    fn link_span(&self, label: String, url: String) -> TextSpan {
+        let target = url.clone();
+        let menu_target = url.clone();
+        let callbacks = self.callbacks.clone();
+        TextSpan::new(label, self.palette.chat_link)
+            .hover_color(self.palette.chat_link_hover)
+            .underline(true)
+            .tooltip(Rc::new(move |cx: &App| link_previews::tooltip(&url, cx)))
+            .on_click(Rc::new(
+                move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.open_url(&target),
+            ))
+            .on_right_click(Rc::new(move |event: &MouseDownEvent, window, cx| {
+                let menu = LinkMenu {
+                    url: menu_target.clone(),
+                    position: event.position,
+                };
+                (callbacks.menus.link)(menu, window, cx);
+            }))
     }
 
     fn emote_atom(&self, emote: &Emote) -> Atom {
@@ -505,7 +526,7 @@ impl RowEnv {
         let container = container
             .cursor_pointer()
             .on_click(move |event, window, cx| {
-                (click.emote)(
+                (click.menus.emote)(
                     EmoteMenu {
                         target: target.clone(),
                         position: event.position(),
@@ -517,7 +538,7 @@ impl RowEnv {
             })
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                (menu.emote)(
+                (menu.menus.emote)(
                     EmoteMenu {
                         target: menu_target.clone(),
                         position: event.position,
@@ -701,11 +722,8 @@ impl RowEnv {
                     };
                     self.push_span(
                         items,
-                        TextSpan::new(label.to_owned(), self.palette.chat_link)
-                            .hover_color(self.palette.chat_link_hover)
-                            .underline(true)
-                            .strikethrough(strikethrough)
-                            .on_click(Self::link_click(url.clone())),
+                        self.link_span(label.to_owned(), url.clone())
+                            .strikethrough(strikethrough),
                         range.start,
                         &hits,
                     );
@@ -725,10 +743,7 @@ impl RowEnv {
                     GifMessageAppearance::Display => items.push(self.gif_atom(gif).into()),
                     GifMessageAppearance::Links => self.push_span(
                         items,
-                        TextSpan::new(gif.url.clone(), self.palette.chat_link)
-                            .hover_color(self.palette.chat_link_hover)
-                            .underline(true)
-                            .on_click(Self::link_click(gif.url.clone())),
+                        self.link_span(gif.url.clone(), gif.url.clone()),
                         gif.range.start,
                         &hits,
                     ),
@@ -1074,7 +1089,7 @@ impl RowEnv {
                             .child(capture_bounds(trigger.clone()))
                             .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
                                 cx.stop_propagation();
-                                (callbacks.timeout_menu)(
+                                (callbacks.menus.timeout)(
                                     message.clone(),
                                     event.position,
                                     trigger.get(),

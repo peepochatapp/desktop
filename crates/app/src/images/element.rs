@@ -12,6 +12,7 @@ pub struct RemoteImage {
     style: StyleRefinement,
     corner_radius: Pixels,
     fit: ObjectFit,
+    redirects: bool,
 }
 
 pub fn remote_image(url: impl Into<SharedString>) -> RemoteImage {
@@ -20,12 +21,18 @@ pub fn remote_image(url: impl Into<SharedString>) -> RemoteImage {
         style: StyleRefinement::default(),
         corner_radius: Pixels::ZERO,
         fit: ObjectFit::Contain,
+        redirects: true,
     }
 }
 
 impl RemoteImage {
     pub fn object_fit(mut self, fit: ObjectFit) -> Self {
         self.fit = fit;
+        self
+    }
+
+    pub fn without_redirects(mut self) -> Self {
+        self.redirects = false;
         self
     }
 
@@ -85,7 +92,7 @@ impl Element for RemoteImage {
         cx: &mut App,
     ) {
         if bounds.intersect(&window.content_mask().bounds).is_empty() {
-            let _ = ImageStore::get(&self.url, cx);
+            let _ = ImageStore::get_with(&self.url, self.redirects, cx);
             return;
         }
         let style = self.resolved_style();
@@ -96,7 +103,7 @@ impl Element for RemoteImage {
             style.corner_radii.to_pixels(window.rem_size())
         };
         style.paint(bounds, window, cx, |window, cx| {
-            let loaded = match ImageStore::get(&url, cx) {
+            let loaded = match ImageStore::get_with(&url, self.redirects, cx) {
                 ImageStatus::Ready(loaded) => loaded,
                 ImageStatus::Loading | ImageStatus::Failed => return,
             };

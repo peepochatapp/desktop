@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static HTTP_WITHOUT_REDIRECTS: OnceLock<reqwest::Client> = OnceLock::new();
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const USER_AGENT: &str = concat!("Peepochat-Desktop/", env!("CARGO_PKG_VERSION"));
@@ -39,17 +40,31 @@ where
     handle().spawn(future)
 }
 
+fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(std::time::Duration::from_secs(60))
+}
+
 pub fn http() -> reqwest::Client {
     HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
+        http_builder()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
     .clone()
+}
+
+pub fn http_without_redirects() -> anyhow::Result<reqwest::Client> {
+    if let Some(client) = HTTP_WITHOUT_REDIRECTS.get() {
+        return Ok(client.clone());
+    }
+    let client = http_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    Ok(HTTP_WITHOUT_REDIRECTS.get_or_init(|| client).clone())
 }
 
 const BUILD_TWITCH_CLIENT_ID: &str = env!("PEEPOCHAT_BUILD_TWITCH_CLIENT_ID");

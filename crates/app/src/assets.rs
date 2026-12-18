@@ -69,6 +69,7 @@ gpui_kit::assets::icon_assets!(
         MessagesSquare,
         Monitor,
         Paintbrush,
+        Pencil,
         PinOff,
         Radio,
         RefreshCcw,

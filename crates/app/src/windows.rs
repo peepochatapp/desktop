@@ -1035,6 +1035,77 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn links_can_be_opened_copied_and_trusted_from_their_menu(cx: &mut TestAppContext) {
+        use gpui_kit::MouseButton;
+        use gpui_kit::px;
+        const LINK: &str = "https://www.example.com/a?b=c";
+        let (_dir, main, _, session) = workspace(cx);
+        let room = session.read_with(cx, |s, _| s.room("channel").unwrap());
+        let message = peepochat_irc::recent::parse_recent_chat_messages(
+            &[format!(
+                "@id=example :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :{LINK}"
+            )],
+            chrono::Utc::now(),
+        )
+        .pop()
+        .unwrap();
+        room.update(cx, |room, cx| room.push_message(message.into(), None, cx));
+        cx.run_until_parked();
+        let mut view = VisualTestContext::from_window(main, cx);
+        let has = |view: &mut VisualTestContext, id: &'static str| {
+            view.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id.into()).is_some()
+            })
+        };
+        let size = view.update(|window, _| window.viewport_size());
+        let mut position = None;
+        'search: for y in (0..f32::from(size.height) as usize).step_by(8) {
+            for x in (100..400).step_by(40) {
+                let candidate = gpui_kit::point(px(x as f32), px(y as f32));
+                view.simulate_mouse_down(candidate, MouseButton::Right, Modifiers::default());
+                view.simulate_mouse_up(candidate, MouseButton::Right, Modifiers::default());
+                view.run_until_parked();
+                if has(&mut view, "link-menu-0") {
+                    position = Some(candidate);
+                    break 'search;
+                }
+            }
+        }
+        let position = position.expect("link should open its menu");
+        assert!(!has(&mut view, "link-menu-3"));
+        click(&mut view, "link-menu-1");
+        view.run_until_parked();
+        assert!(!has(&mut view, "link-menu-0"));
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some(LINK)
+        );
+
+        cx.update(|cx| {
+            UiPrefs::update(cx, |state| state.link_previews.enabled = true);
+        });
+        let open_menu = |view: &mut VisualTestContext| {
+            view.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+            view.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+            view.run_until_parked();
+            assert!(has(view, "link-menu-0"));
+        };
+        open_menu(&mut view);
+        click(&mut view, "link-menu-3");
+        view.run_until_parked();
+        cx.update(|cx| {
+            let sites = &UiPrefs::state(cx).link_previews.custom_sites;
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].domains, ["example.com"]);
+        });
+        open_menu(&mut view);
+        assert!(!has(&mut view, "link-menu-3"));
+        click(&mut view, "link-menu-0");
+        assert_eq!(cx.opened_url().as_deref(), Some(LINK));
+    }
+
+    #[gpui_kit::test]
     fn emote_menu_and_card_work_from_chat(cx: &mut TestAppContext) {
         use gpui_kit::MouseButton;
         let (_dir, main, _, session) = workspace(cx);

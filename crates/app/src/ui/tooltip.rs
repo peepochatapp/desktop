@@ -6,7 +6,7 @@ use gpui_kit::base::{Placement, Positioner};
 use gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Entity, Global, GlobalElementId,
     HitboxBehavior, IntoElement, MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement,
-    PathBuilder, Pixels, Render, SharedString, Styled, WeakEntity, Window, WindowId, canvas,
+    PathBuilder, Pixels, Render, SharedString, Styled, Task, WeakEntity, Window, WindowId, canvas,
     deferred, div, point, prelude::FluentBuilder, px,
 };
 
@@ -19,6 +19,7 @@ const ARROW_HALF_WIDTH: f32 = 5.;
 const VIEWPORT_MARGIN: f32 = 8.;
 
 type Builder = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+type ShowHandler = Rc<dyn Fn(&mut App) -> Option<Task<()>>>;
 
 #[derive(Clone)]
 pub struct Tooltip {
@@ -29,6 +30,7 @@ pub struct Tooltip {
     padding_x: Pixels,
     padding_y: Pixels,
     max_width: Pixels,
+    on_show: Option<ShowHandler>,
 }
 
 impl Tooltip {
@@ -46,7 +48,13 @@ impl Tooltip {
             padding_x: px(12.),
             padding_y: px(6.),
             max_width: px(320.),
+            on_show: None,
         }
+    }
+
+    pub fn on_show(mut self, handler: impl Fn(&mut App) -> Option<Task<()>> + 'static) -> Self {
+        self.on_show = Some(Rc::new(handler));
+        self
     }
 
     pub fn placement(mut self, placement: Placement) -> Self {
@@ -138,6 +146,7 @@ fn trigger(tooltip: Tooltip) -> impl IntoElement {
                             owner: id.clone(),
                             state: state.clone(),
                             tooltip: tooltip.clone(),
+                            _task: None,
                         };
                         layer.update(cx, |layer, cx| layer.show(request, cx));
                     }
@@ -191,6 +200,7 @@ struct ActiveTooltip {
     owner: GlobalElementId,
     state: Rc<TriggerState>,
     tooltip: Tooltip,
+    _task: Option<Task<()>>,
 }
 
 #[derive(Default)]
@@ -218,7 +228,12 @@ impl TooltipLayer {
             .upgrade()
     }
 
-    fn show(&mut self, request: ActiveTooltip, cx: &mut Context<Self>) {
+    fn show(&mut self, mut request: ActiveTooltip, cx: &mut Context<Self>) {
+        request._task = request
+            .tooltip
+            .on_show
+            .clone()
+            .and_then(|handler| handler(cx));
         if let Some(previous) = self.active.take() {
             previous.state.shown.set(false);
         }

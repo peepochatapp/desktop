@@ -216,6 +216,7 @@ pub(super) struct Search {
     oldest_first: bool,
     timeout: Option<result::Timeout>,
     emote_menu: Option<crate::chat::emote_card::EmoteMenu>,
+    link_menu: Option<crate::chat::link_menu::LinkMenu>,
     env_key: Option<GlobalEnvKey>,
     environments: HashMap<String, CachedEnv>,
     bodies: HashMap<SharedString, CachedBody>,
@@ -332,6 +333,7 @@ impl Search {
             oldest_first: false,
             timeout: None,
             emote_menu: None,
+            link_menu: None,
             env_key: None,
             environments: HashMap::new(),
             bodies: HashMap::new(),
@@ -406,6 +408,7 @@ impl Search {
         if reset {
             self.timeout = None;
             self.emote_menu = None;
+            self.link_menu = None;
             self.bodies.clear();
             self.scope = scope;
             if prefs_changed {

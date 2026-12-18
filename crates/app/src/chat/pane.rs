@@ -20,11 +20,12 @@ use super::composer::{Composer, ComposerEvent};
 use super::emote_card::{EmoteHandler, EmoteMenu};
 use super::emote_picker::{EmotePicker, EmotePickerEvent};
 use super::highlights::PingMatcher;
+use super::link_menu::{LinkHandler, LinkMenu};
 use super::presentation::{ChatMetrics, chat_font_family};
 use super::reply_tray::ReplyTray;
 use super::row::{
-    BodyModel, ModerationContext, RowCallbacks, RowEnv, RowState, UserTarget, build_chat_body,
-    build_system_details, lucide,
+    BodyModel, ModerationContext, RowCallbacks, RowEnv, RowMenus, RowState, UserTarget,
+    build_chat_body, build_system_details, lucide,
 };
 use super::selection::{ChatSelection, SelectionController};
 use super::user_card::UserCard;
@@ -333,6 +334,7 @@ pub(crate) fn same_entry(left: &TimelineItem, right: &TimelineItem) -> bool {
 
 enum PaneMenu {
     Emote(EmoteMenu),
+    Link(LinkMenu),
     Options(Point<Pixels>),
     Timeout {
         message: Arc<ChatMessage>,
@@ -621,6 +623,15 @@ impl ChatPane {
                 });
             }
         };
+        let link_menu: LinkHandler = {
+            let weak = weak.clone();
+            Box::new(move |menu, _, cx| {
+                let _ = weak.update(cx, |pane, cx| {
+                    pane.menu = Some(PaneMenu::Link(menu));
+                    cx.notify();
+                });
+            })
+        };
         let emote: EmoteHandler = Box::new(move |menu, button, window, cx| {
             let _ = weak.update(cx, |pane, cx| {
                 if button == gpui_kit::MouseButton::Right {
@@ -636,9 +647,12 @@ impl ChatPane {
             login,
             session,
             Box::new(open_user),
-            emote,
             Box::new(reply),
-            Box::new(timeout_menu),
+            RowMenus {
+                emote,
+                link: link_menu,
+                timeout: Box::new(timeout_menu),
+            },
             cx,
         )
     }
@@ -647,9 +661,8 @@ impl ChatPane {
         login: &str,
         session: &Entity<Session>,
         open_user: super::row::UserHandler,
-        emote: EmoteHandler,
         reply: super::row::MessageHandler,
-        timeout_menu: super::row::MessageMenuHandler,
+        menus: RowMenus,
         cx: &Context<V>,
     ) -> Rc<RowCallbacks> {
         let weak = cx.weak_entity();
@@ -706,12 +719,11 @@ impl ChatPane {
             }
         };
         Rc::new(RowCallbacks {
-            emote,
+            menus,
             open_user,
             reply,
             delete: Box::new(delete),
             ban: Box::new(ban),
-            timeout_menu,
             automod: Box::new(automod),
             automod_pending,
         })
@@ -1495,6 +1507,7 @@ impl ChatPane {
         };
         match menu {
             PaneMenu::Emote(menu) => Some(menu.render(&self.session, dismiss, cx)),
+            PaneMenu::Link(menu) => Some(menu.render(&self.session, dismiss, cx)),
             PaneMenu::Options(position) => {
                 let login = self.login.clone();
                 let session = self.session.downgrade();

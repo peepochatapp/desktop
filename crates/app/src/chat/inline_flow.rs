@@ -6,18 +6,20 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, fill, font, point, px, size,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, TextAlign,
+    TextRun, UnderlineStyle, Window, div, fill, font, point, px, size,
 };
 
 use crate::images::ImageStore;
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 use super::selection::{
     ChatSelection, FlowGeometry, FragmentCarets, FragmentGeometry, LineGeometry,
 };
 
 pub type FlowClickHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+pub type FlowTooltip = Rc<dyn Fn(&App) -> Option<Tooltip>>;
 
 #[derive(Clone)]
 pub struct TextSpan {
@@ -35,6 +37,8 @@ pub struct TextSpan {
     pub tabular_numbers: bool,
     pub nowrap: bool,
     pub on_click: Option<FlowClickHandler>,
+    pub on_right_click: Option<FlowClickHandler>,
+    pub tooltip: Option<FlowTooltip>,
 }
 
 impl TextSpan {
@@ -54,6 +58,8 @@ impl TextSpan {
             tabular_numbers: false,
             nowrap: false,
             on_click: None,
+            on_right_click: None,
+            tooltip: None,
         }
     }
 
@@ -114,6 +120,16 @@ impl TextSpan {
 
     pub fn on_click(mut self, handler: FlowClickHandler) -> Self {
         self.on_click = Some(handler);
+        self
+    }
+
+    pub fn on_right_click(mut self, handler: FlowClickHandler) -> Self {
+        self.on_right_click = Some(handler);
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: FlowTooltip) -> Self {
+        self.tooltip = Some(tooltip);
         self
     }
 }
@@ -393,6 +409,7 @@ pub struct FlowPrepaint {
     layout: FlowLayout,
     hitboxes: Vec<(usize, Hitbox)>,
     text_hitbox: Option<Hitbox>,
+    tooltips: Vec<AnyElement>,
 }
 
 impl Element for InlineFlow {
@@ -470,6 +487,7 @@ impl Element for InlineFlow {
                 layout: FlowLayout::default(),
                 hitboxes: Vec::new(),
                 text_hitbox: None,
+                tooltips: Vec::new(),
             };
         }
         let layout = {
@@ -482,6 +500,7 @@ impl Element for InlineFlow {
             .is_some()
             .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
         let mut hitboxes = Vec::new();
+        let mut tooltips = Vec::new();
         for line in &layout.lines {
             for fragment in &line.fragments {
                 match &fragment.kind {
@@ -504,17 +523,32 @@ impl Element for InlineFlow {
                         }
                     }
                     FragmentKind::Text { item, .. } => {
-                        if let FlowItem::Text(span) = &self.items[*item]
-                            && span.on_click.is_some()
-                        {
-                            let fragment_bounds = Bounds::new(
-                                point(bounds.origin.x + fragment.x, bounds.origin.y + line.top),
-                                size(fragment.width, line.height),
-                            );
+                        let FlowItem::Text(span) = &self.items[*item] else {
+                            continue;
+                        };
+                        let fragment_bounds = Bounds::new(
+                            point(bounds.origin.x + fragment.x, bounds.origin.y + line.top),
+                            size(fragment.width, line.height),
+                        );
+                        if span.on_click.is_some() || span.on_right_click.is_some() {
                             hitboxes.push((
                                 *item,
                                 window.insert_hitbox(fragment_bounds, HitboxBehavior::Normal),
                             ));
+                        }
+                        if let Some(tooltip) = span.tooltip.as_ref().and_then(|build| build(cx)) {
+                            let mut trigger = div()
+                                .id(("flow-tooltip", tooltips.len()))
+                                .size_full()
+                                .app_tooltip(tooltip)
+                                .into_any_element();
+                            trigger.layout_as_root(
+                                fragment_bounds.size.map(AvailableSpace::Definite),
+                                window,
+                                cx,
+                            );
+                            trigger.prepaint_at(fragment_bounds.origin, window, cx);
+                            tooltips.push(trigger);
                         }
                     }
                 }
@@ -525,6 +559,7 @@ impl Element for InlineFlow {
             layout,
             hitboxes,
             text_hitbox,
+            tooltips,
         }
     }
 
@@ -700,6 +735,10 @@ impl Element for InlineFlow {
             });
         }
 
+        for tooltip in &mut prepaint.tooltips {
+            tooltip.paint(window, cx);
+        }
+
         for (item, hitbox) in &prepaint.hitboxes {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
             let FlowItem::Text(span) = &self.items[*item] else {
@@ -716,19 +755,24 @@ impl Element for InlineFlow {
                     }
                 });
             }
-            let Some(handler) = span.on_click.clone() else {
-                continue;
-            };
-            let click_hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && click_hitbox.is_hovered(window)
-                {
-                    cx.stop_propagation();
-                    handler(event, window, cx);
-                }
-            });
+            for (button, handler) in [
+                (MouseButton::Left, &span.on_click),
+                (MouseButton::Right, &span.on_right_click),
+            ] {
+                let Some(handler) = handler.clone() else {
+                    continue;
+                };
+                let click_hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == button
+                        && click_hitbox.is_hovered(window)
+                    {
+                        cx.stop_propagation();
+                        handler(event, window, cx);
+                    }
+                });
+            }
         }
     }
 }

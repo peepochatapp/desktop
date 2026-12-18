@@ -28,6 +28,7 @@ base64.workspace = true
 chrono.workspace = true
 clipboard-rs = { version = "0.3.6", default-features = false, features = ["wayland"] }
 dirs.workspace = true
+encoding_rs.workspace = true
 futures.workspace = true
 gpui = { workspace = true, optional = true }
 gpui-kit.workspace = true

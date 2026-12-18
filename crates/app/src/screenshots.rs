@@ -668,6 +668,7 @@ fn render_screenshots() {
         "chat",
         "users",
         "notifications",
+        "link-previews",
         "keybindings",
         "data",
     ]

@@ -14,7 +14,7 @@ use super::super::{hotkeys, sidebar::channel_label};
 use super::{CachedBody, CachedEnv, Search};
 use crate::chat::pane::ChatPane;
 use crate::chat::row::{
-    RowEnv, RowState, SearchPresentation, build_chat_body, build_system_details,
+    RowEnv, RowMenus, RowState, SearchPresentation, build_chat_body, build_system_details,
 };
 use peepochat_model::TimelineItem;
 
@@ -45,6 +45,19 @@ impl Search {
                 move |_, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.emote_menu = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            ));
+        }
+        if let Some(menu) = &self.link_menu {
+            let weak = cx.weak_entity();
+            return Some(menu.render(
+                &self.session,
+                move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.link_menu = None;
                         cx.notify();
                     });
                 },
@@ -156,6 +169,7 @@ impl Search {
             move |message: Arc<ChatMessage>, position, trigger, _: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |view, cx| {
                     view.emote_menu = None;
+                    view.link_menu = None;
                     let open = view
                         .timeout
                         .as_ref()
@@ -175,6 +189,7 @@ impl Search {
             Box::new(move |menu, button, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     view.timeout = None;
+                    view.link_menu = None;
                     if button == gpui_kit::MouseButton::Right {
                         view.emote_menu = Some(menu);
                     } else {
@@ -184,8 +199,27 @@ impl Search {
                     cx.notify();
                 });
             });
-        let callbacks =
-            ChatPane::row_callbacks(channel, &self.session, open_user, emote, reply, timeout, cx);
+        let weak = cx.weak_entity();
+        let link_menu: crate::chat::link_menu::LinkHandler = Box::new(move |menu, _, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.timeout = None;
+                view.emote_menu = None;
+                view.link_menu = Some(menu);
+                cx.notify();
+            });
+        });
+        let callbacks = ChatPane::row_callbacks(
+            channel,
+            &self.session,
+            open_user,
+            reply,
+            RowMenus {
+                emote,
+                link: link_menu,
+                timeout,
+            },
+            cx,
+        );
         let mut env = ChatPane::build_env(
             config,
             &self.session,

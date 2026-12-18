@@ -6,6 +6,7 @@ pub mod emote_tooltip;
 pub mod highlights;
 pub mod hover_overlay;
 pub mod inline_flow;
+pub mod link_menu;
 pub mod notice_banner;
 pub mod pane;
 pub mod presentation;

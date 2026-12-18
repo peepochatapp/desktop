@@ -7,6 +7,7 @@ mod backup_extras;
 mod chat;
 mod dialogs;
 mod images;
+mod link_previews;
 mod runtime;
 #[cfg(test)]
 mod screenshots;

@@ -5993,6 +5993,7 @@ dependencies = [
  "chrono",
  "clipboard-rs",
  "dirs 7.0.0",
+ "encoding_rs",
  "futures",
  "gpui",
  "gpui-kit",
