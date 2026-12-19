@@ -6,6 +6,7 @@ pub mod eventsub;
 pub mod helix;
 pub mod ivr;
 pub mod moderation;
+pub mod profile_image;
 pub mod rcw;
 pub mod user_card;
 

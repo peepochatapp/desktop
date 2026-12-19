@@ -14,6 +14,7 @@ use peepochat_config::{
     AppConfig, ChatSplit, TwitchChannel, active_channel_login, is_split_view_active,
     is_unread_indicator_enabled_for_channel, is_unread_indicator_enabled_for_split, ops,
 };
+use peepochat_twitch::profile_image::sized_profile_image_url;
 
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::row::lucide;
@@ -162,6 +163,7 @@ fn avatar_fill(
 ) -> AnyElement {
     match url.filter(|url| !url.is_empty()) {
         Some(url) => remote_image(url.to_owned())
+            .sized_variant(sized_profile_image_url)
             .size(size)
             .rounded(radius)
             .into_any_element(),

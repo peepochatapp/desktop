@@ -15,6 +15,7 @@ use gpui_kit::{
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{AutomodHeldMessage, BlockedUsers, ChatMessage, TimelineEntry, TimelineItem};
+use peepochat_twitch::profile_image::sized_profile_image_url;
 
 use super::chatters::Chatters;
 use super::composer::{Composer, ComposerEvent};
@@ -1843,6 +1844,7 @@ pub fn channel_avatar(login: &str, url: Option<&str>, size: Pixels, cx: &App) ->
     let palette = *cx.palette();
     match url.filter(|url| !url.is_empty()) {
         Some(url) => remote_image(url.to_owned())
+            .sized_variant(sized_profile_image_url)
             .size(size)
             .flex_shrink_0()
             .rounded_full()

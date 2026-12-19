@@ -185,6 +185,15 @@ impl ImageStore {
         ImageStatus::Loading
     }
 
+    pub fn peek_ready(url: &SharedString, cx: &mut App) -> Option<LoadedImage> {
+        let entry = cx.global_mut::<ImageStore>().entries.get_mut(url)?;
+        let EntryState::Ready(image, _) = &entry.state else {
+            return None;
+        };
+        entry.last_used = Instant::now();
+        Some(image.clone())
+    }
+
     fn start_load(url: SharedString, redirects: bool, attempts: u32, cx: &mut App) {
         let store = cx.global::<ImageStore>();
         let disk_dir = store.disk_dir.clone();

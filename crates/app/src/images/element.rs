@@ -7,12 +7,15 @@ use gpui_kit::{
 
 use super::store::{ImageStatus, ImageStore};
 
+pub type SizedVariant = fn(&str, u32) -> Option<String>;
+
 pub struct RemoteImage {
     url: SharedString,
     style: StyleRefinement,
     corner_radius: Pixels,
     fit: ObjectFit,
     redirects: bool,
+    variant: Option<SizedVariant>,
 }
 
 pub fn remote_image(url: impl Into<SharedString>) -> RemoteImage {
@@ -22,6 +25,7 @@ pub fn remote_image(url: impl Into<SharedString>) -> RemoteImage {
         corner_radius: Pixels::ZERO,
         fit: ObjectFit::Contain,
         redirects: true,
+        variant: None,
     }
 }
 
@@ -38,6 +42,11 @@ impl RemoteImage {
 
     pub fn corner_radius(mut self, radius: Pixels) -> Self {
         self.corner_radius = radius;
+        self
+    }
+
+    pub fn sized_variant(mut self, variant: SizedVariant) -> Self {
+        self.variant = Some(variant);
         self
     }
 }
@@ -91,8 +100,10 @@ impl Element for RemoteImage {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let variant = self.variant_url(bounds, window.scale_factor());
         if bounds.intersect(&window.content_mask().bounds).is_empty() {
-            let _ = ImageStore::get_with(&self.url, self.redirects, cx);
+            let url = variant.as_ref().unwrap_or(&self.url);
+            let _ = ImageStore::get_with(url, self.redirects, cx);
             return;
         }
         let style = self.resolved_style();
@@ -103,7 +114,7 @@ impl Element for RemoteImage {
             style.corner_radii.to_pixels(window.rem_size())
         };
         style.paint(bounds, window, cx, |window, cx| {
-            let loaded = match ImageStore::get_with(&url, self.redirects, cx) {
+            let loaded = match self.status(variant.as_ref(), cx) {
                 ImageStatus::Ready(loaded) => loaded,
                 ImageStatus::Loading | ImageStatus::Failed => return,
             };
@@ -132,6 +143,29 @@ impl Element for RemoteImage {
 }
 
 impl RemoteImage {
+    fn variant_url(&self, bounds: Bounds<Pixels>, scale_factor: f32) -> Option<SharedString> {
+        let variant = self.variant?;
+        let extent = f32::from(bounds.size.width.max(bounds.size.height)) * scale_factor;
+        if !extent.is_finite() || extent <= 0. {
+            return None;
+        }
+        variant(&self.url, extent.ceil() as u32).map(SharedString::from)
+    }
+
+    fn status(&self, variant: Option<&SharedString>, cx: &mut App) -> ImageStatus {
+        if let Some(variant) = variant {
+            match ImageStore::get_with(variant, self.redirects, cx) {
+                ImageStatus::Ready(loaded) => return ImageStatus::Ready(loaded),
+                ImageStatus::Loading => {
+                    return ImageStore::peek_ready(&self.url, cx)
+                        .map_or(ImageStatus::Loading, ImageStatus::Ready);
+                }
+                ImageStatus::Failed => {}
+            }
+        }
+        ImageStore::get_with(&self.url, self.redirects, cx)
+    }
+
     fn resolved_style(&self) -> Style {
         let mut style = Style::default();
         style.refine(&self.style);
