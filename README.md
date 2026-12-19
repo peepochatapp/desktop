@@ -19,7 +19,7 @@ This project runs off of [Rust](https://rustup.rs) and [gpui](https://gpui.rs) t
 
 ```sh
 # Clone the repo
-git clone https://github.com/rcwowo/peepochat-desktop
+git clone https://github.com/peepochatapp/desktop
 
 # Setup the environment variables
 cp .env.example .env

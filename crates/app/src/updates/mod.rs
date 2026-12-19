@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{runtime, ui_state::UiPrefs};
 
-const API: &str = "https://api.github.com/repos/rcwowo/peepochat-desktop/releases";
+const API: &str = "https://api.github.com/repos/peepochatapp/desktop/releases";
 pub const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
