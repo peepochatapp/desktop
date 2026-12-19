@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +8,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::link_previews::LinkPreviewSettings;
+use crate::session::write_private_atomic;
 use crate::theme::{ColorScheme, ThemeMode};
+use crate::uploads::UploaderSettings;
 
 const UI_STATE_FILE_NAME: &str = "ui-state.json";
 
@@ -37,6 +39,7 @@ pub struct UiState {
     pub emote_tooltip_preview: bool,
     pub emote_tooltip_details: bool,
     pub link_previews: LinkPreviewSettings,
+    pub file_uploader: UploaderSettings,
 }
 
 fn deserialize_keybindings<'de, D: serde::Deserializer<'de>>(
@@ -76,6 +79,7 @@ impl Default for UiState {
             emote_tooltip_preview: false,
             emote_tooltip_details: false,
             link_previews: LinkPreviewSettings::default(),
+            file_uploader: UploaderSettings::default(),
         }
     }
 }
@@ -105,15 +109,8 @@ impl UiStateStore {
     }
 
     pub fn save(&self, state: &UiState) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
         let payload = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-        let temp = self.dir.join(format!("{UI_STATE_FILE_NAME}.tmp"));
-        {
-            let mut file = fs::File::create(&temp)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-        }
-        fs::rename(&temp, self.path())
+        write_private_atomic(&self.dir, UI_STATE_FILE_NAME, &payload)
     }
 }
 
@@ -213,9 +210,23 @@ mod tests {
                 custom_sites: vec![CustomSite::new("example.com, *.example.net").unwrap()],
                 ..Default::default()
             },
+            file_uploader: UploaderSettings {
+                enabled: true,
+                request_url: "https://example.com/upload".into(),
+                form_field: "file".into(),
+                headers: "Authorization: token".into(),
+                link: "{url}".into(),
+                deletion_link: "{delete}".into(),
+            },
         };
         store.save(&state).expect("save");
         assert_eq!(store.load(), state);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         fs::write(
             dir.path().join(UI_STATE_FILE_NAME),
             br#"{"themeMode":"light"}"#,
@@ -230,5 +241,6 @@ mod tests {
         assert!(!partial.emote_tooltip_details);
         assert_eq!(partial.link_previews, LinkPreviewSettings::default());
         assert!(!partial.link_previews.enabled);
+        assert_eq!(partial.file_uploader, UploaderSettings::default());
     }
 }

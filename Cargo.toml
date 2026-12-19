@@ -28,14 +28,15 @@ encoding_rs = "0.8.44"
 futures = "0.3.34"
 gpui = "=0.3.0"
 gpui-kit = "1.0.0"
-image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "jpeg", "bmp", "tiff"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+mime_guess = "2"
 parking_lot = "0.13"
 pretty_assertions = "1.4.1"
 rand = "0.10"
 regex = "1.13.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "query", "form"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "query", "form", "multipart", "stream"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "flac", "mp3", "mp4", "vorbis"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }

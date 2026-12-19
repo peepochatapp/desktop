@@ -13,6 +13,7 @@ use super::row::lucide;
 use crate::session::ComposerNotice;
 use crate::theme::Palette;
 use crate::ui::motion;
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 pub const BANNER_OFFSET: f32 = 28.;
 const BANNER_OVERLAP: f32 = 12.;
@@ -79,10 +80,20 @@ impl BannerTimer {
     }
 }
 
+pub enum BannerKind {
+    Notice {
+        queue_count: usize,
+        elapsed: f32,
+    },
+    Upload {
+        progress: f32,
+        cancel: motion::Hover,
+    },
+}
+
 pub struct BannerProps {
     pub message: String,
-    pub queue_count: usize,
-    pub progress: f32,
+    pub kind: BannerKind,
     pub hovered: bool,
     pub lift: f32,
 }
@@ -95,11 +106,23 @@ pub fn render_banner(
 ) -> AnyElement {
     let hovered = props.hovered;
     let lift = props.lift.clamp(0., 1.);
-    let ring_size = if hovered { 18. } else { 14. };
-    let stroke = if hovered { 1.5 } else { 1.25 };
-    let remaining = 1. - props.progress;
-    let track = palette.border;
-    let fill = palette.muted_foreground;
+    let (icon, status) = match &props.kind {
+        BannerKind::Notice { queue_count, .. } => (
+            "info",
+            (*queue_count > 1).then(|| format!("1/{queue_count}")),
+        ),
+        BannerKind::Upload { progress, .. } => {
+            ("upload", Some(format!("{:.0}%", (progress * 100.).floor())))
+        }
+    };
+    let control = match props.kind {
+        BannerKind::Notice { elapsed, .. } => {
+            dismiss_button(1. - elapsed, hovered, palette, on_dismiss)
+        }
+        BannerKind::Upload { progress, cancel } => {
+            cancel_button(progress, cancel, palette, on_dismiss)
+        }
+    };
     let resting = palette
         .background
         .opacity(if palette.is_dark { 0.5 } else { 0.8 });
@@ -127,7 +150,7 @@ pub fn render_banner(
                 .py(px(4.))
                 .flex_shrink_0()
                 .child(
-                    lucide("info")
+                    lucide(icon)
                         .size(px(14.))
                         .flex_shrink_0()
                         .text_color(palette.muted_foreground.opacity(0.7)),
@@ -142,37 +165,14 @@ pub fn render_banner(
                         .text_color(palette.muted_foreground)
                         .child(SharedString::from(props.message)),
                 )
-                .when(props.queue_count > 1, |this| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(palette.muted_foreground.opacity(0.7))
-                            .child(format!("1/{}", props.queue_count)),
-                    )
-                })
-                .child(
+                .children(status.map(|status| {
                     div()
-                        .id("composer-notice-dismiss")
-                        .relative()
                         .flex_shrink_0()
-                        .size(px(ring_size))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_color(palette.muted_foreground)
-                        .hover(|style| style.text_color(palette.foreground))
-                        .on_click(on_dismiss)
-                        .child(
-                            progress_ring(remaining, px(ring_size), stroke, track, fill)
-                                .absolute()
-                                .top_0()
-                                .left_0(),
-                        )
-                        .when(hovered, |this| this.child(lucide("x").size(px(10.)))),
-                ),
+                        .text_size(px(11.))
+                        .text_color(palette.muted_foreground.opacity(0.7))
+                        .child(status)
+                }))
+                .child(control),
         );
     div()
         .id("composer-notice-banner")
@@ -186,6 +186,98 @@ pub fn render_banner(
         .pb(px((BANNER_LIFT + BANNER_OVERLAP) * lift))
         .on_hover(on_hover)
         .child(card)
+        .into_any_element()
+}
+
+fn dismiss_button(
+    remaining: f32,
+    hovered: bool,
+    palette: &Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let ring_size = px(if hovered { 18. } else { 14. });
+    let stroke = if hovered { 1.5 } else { 1.25 };
+    let foreground = palette.foreground;
+    div()
+        .id("composer-notice-dismiss")
+        .relative()
+        .flex_shrink_0()
+        .size(ring_size)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .text_color(palette.muted_foreground)
+        .hover(move |style| style.text_color(foreground))
+        .on_click(on_click)
+        .child(
+            progress_ring(
+                remaining,
+                ring_size,
+                stroke,
+                palette.border,
+                palette.muted_foreground,
+            )
+            .absolute()
+            .top_0()
+            .left_0(),
+        )
+        .when(hovered, |this| this.child(lucide("x").size(px(10.))))
+        .into_any_element()
+}
+
+fn cancel_button(
+    progress: f32,
+    hover: motion::Hover,
+    palette: &Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let morph = hover.progress.clamp(0., 1.);
+    let ring_size = px(14. + 4. * morph);
+    div()
+        .id("composer-upload-cancel")
+        .test_support()
+        .relative()
+        .flex_shrink_0()
+        .size(px(18.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_hover(hover.listener())
+        .on_click(on_click)
+        .app_tooltip(Tooltip::text("Cancel upload"))
+        .child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .size(ring_size)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(palette.destructive.opacity(0.15 * morph))
+                .child(
+                    progress_ring(
+                        progress + (1. - progress) * morph,
+                        ring_size,
+                        1.5,
+                        palette.border,
+                        motion::mix(palette.primary, palette.destructive, morph),
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0(),
+                )
+                .when(morph > 0.01, |this| {
+                    this.child(
+                        lucide("x")
+                            .size(px(4. + 6. * morph))
+                            .text_color(palette.destructive.opacity(morph)),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
@@ -262,8 +354,10 @@ mod tests {
                         message:
                             "This notice should wrap across several lines in a narrow chat pane."
                                 .into(),
-                        queue_count: 2,
-                        progress: 0.,
+                        kind: super::BannerKind::Notice {
+                            queue_count: 2,
+                            elapsed: 0.,
+                        },
                         hovered,
                         lift: if hovered { 1. } else { 0. },
                     },

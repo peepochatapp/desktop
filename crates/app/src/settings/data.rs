@@ -339,6 +339,7 @@ impl Settings {
             state.theme_mode = defaults.theme_mode;
             state.color_scheme = defaults.color_scheme;
             state.link_previews = defaults.link_previews;
+            state.file_uploader = defaults.file_uploader;
         });
         crate::shell::hotkeys::save(Default::default(), cx);
         apply_theme(

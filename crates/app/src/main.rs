@@ -18,6 +18,7 @@ mod theme;
 mod ui;
 mod ui_state;
 mod updates;
+mod uploads;
 mod windows;
 
 use gpui_kit::*;

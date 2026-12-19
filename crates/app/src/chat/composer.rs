@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Paste, Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, Keystroke, ParentElement, Render, ScrollHandle, SharedString,
@@ -26,7 +26,9 @@ use peepochat_twitch::commands::completion::{
     should_suppress_emote_completion,
 };
 
-use super::notice_banner::{BANNER_OFFSET, BannerProps, BannerTick, BannerTimer, render_banner};
+use super::notice_banner::{
+    BANNER_OFFSET, BannerKind, BannerProps, BannerTick, BannerTimer, render_banner,
+};
 use super::row::{UserTarget, lucide};
 use super::sent_history::SentHistory;
 use crate::images::remote_image;
@@ -36,7 +38,9 @@ use crate::ui::button::{shine_surface, surface};
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::motion;
 use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui_state::UiPrefs;
 
+mod attachments;
 mod modes;
 
 const MESSAGE_LIMIT: usize = 500;
@@ -91,6 +95,9 @@ pub struct Composer {
     tab: Option<EmoteTabCompleterState>,
     suppress_change: bool,
     sending: bool,
+    attachments: attachments::Attachments,
+    upload: Option<attachments::Upload>,
+    paste_task: Option<Task<()>>,
     applied_placeholder: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -125,7 +132,7 @@ impl Composer {
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                        InputEvent::Change => this.on_change(cx),
+                        InputEvent::Change => this.on_change(window, cx),
                         _ => {}
                     }
                 }),
@@ -144,6 +151,8 @@ impl Composer {
         let input_focus = input.read(cx).focus_handle(cx);
         let weak = cx.weak_entity();
         let mut subscriptions = subscriptions;
+        subscriptions.push(cx.on_release(|this, cx| this.attachments.clear(None, cx)));
+        subscriptions.push(cx.observe_global::<UiPrefs>(|_, cx| cx.notify()));
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             if !input_focus.is_focused(window) {
                 return;
@@ -173,6 +182,9 @@ impl Composer {
             tab: None,
             suppress_change: false,
             sending: false,
+            attachments: attachments::Attachments::default(),
+            upload: None,
+            paste_task: None,
             applied_placeholder: None,
             _subscriptions: subscriptions,
         };
@@ -285,6 +297,9 @@ impl Composer {
     }
 
     pub fn append_token(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.upload.is_some() {
+            return;
+        }
         let current = self.input.read(cx).value().to_string();
         let next = insert_emote_at_end(&current, code);
         let caret = next.len();
@@ -300,18 +315,20 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         self.suppress_change = true;
+        let content = self.attachments.content(&text);
         self.input.update(cx, |input, cx| {
-            input.set_value(text, window, cx);
+            input.set_value(content, window, cx);
             input.set_selected_range(caret..caret, cx);
         });
         self.suppress_change = false;
         self.refresh_completers(cx);
     }
 
-    fn on_change(&mut self, cx: &mut Context<Self>) {
+    fn on_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.suppress_change {
             return;
         }
+        self.sync_attachments(window, cx);
         let value = self.input.read(cx).value();
         let cursor = self.input.read(cx).cursor();
         if !is_tab_state_current(self.tab.as_ref(), &value, cursor) {
@@ -579,6 +596,12 @@ impl Composer {
         if modifiers.platform || modifiers.function {
             return;
         }
+        if self.upload.is_some() {
+            if key == "tab" {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let colon_open = !self.colon.suggestions.is_empty();
         let chatter_open = !self.chatter.suggestions.is_empty();
         let command_list_open = self.command_list_open();
@@ -706,10 +729,39 @@ impl Composer {
             self.apply_command(index, window, cx);
             return;
         }
-        if self.sending {
+        if self.sending || self.upload.is_some() || self.paste_task.is_some() {
             return;
         }
-        let composed = self.input.read(cx).value().trim().to_string();
+        if value.trim().is_empty() {
+            return;
+        }
+        if self.attachments.count(&value) > attachments::MAX_ATTACHMENTS {
+            self.show_attachment_limit(cx);
+            return;
+        }
+        let text = attachments::without_markers(value.trim());
+        if text.chars().count() > MESSAGE_LIMIT {
+            self.show_notice(
+                Some(NoticeLevel::Error),
+                format!("Messages can be at most {MESSAGE_LIMIT} characters."),
+                cx,
+            );
+            return;
+        }
+        if let Some(message) = self.ban_block(cx) {
+            self.show_notice(Some(NoticeLevel::Error), message, cx);
+            return;
+        }
+        let pending = self.attachments.pending(&value);
+        if pending.is_empty() {
+            self.deliver(self.reply.clone(), window, cx);
+        } else {
+            self.start_upload(pending, window, cx);
+        }
+    }
+
+    fn deliver(&mut self, reply: Option<ChatReply>, window: &mut Window, cx: &mut Context<Self>) {
+        let composed = self.attachments.resolve(self.input.read(cx).value().trim());
         let text = composed.replace(['\r', '\n'], " ");
         if text.trim().is_empty() {
             return;
@@ -726,11 +778,7 @@ impl Composer {
             self.show_notice(Some(NoticeLevel::Error), message, cx);
             return;
         }
-        let reply_snapshot = self.reply.clone();
-        let reply_id = self
-            .reply
-            .as_ref()
-            .map(|reply| reply.parent_message_id.clone());
+        let reply_id = reply.as_ref().map(|reply| reply.parent_message_id.clone());
         let login = self.login.clone();
         let task = self.session.update(cx, |session, cx| {
             session.send_message(&login, &text, reply_id, cx)
@@ -740,6 +788,7 @@ impl Composer {
             let outcome = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = false;
+                let sent_reply = reply.clone();
                 match outcome {
                     SendOutcome::Sent {
                         sent_text,
@@ -750,25 +799,25 @@ impl Composer {
                                 composed: composed.clone(),
                                 sent_text,
                                 is_action,
-                                reply: reply_snapshot,
+                                reply,
                                 sent_at: Instant::now(),
                             }))
                         });
-                        this.clear_after_send(composed, window, cx);
+                        this.clear_after_send(composed, sent_reply, window, cx);
                     }
                     SendOutcome::OpenUserCard(target) => {
-                        this.clear_after_send(composed, window, cx);
+                        this.clear_after_send(composed, sent_reply, window, cx);
                         cx.emit(ComposerEvent::OpenUserCard(UserTarget {
                             user_id: target.user_id,
                             login: target.user_name,
                             display_name: target.display_name,
                         }));
                     }
-                    SendOutcome::Done => this.clear_after_send(composed, window, cx),
+                    SendOutcome::Done => this.clear_after_send(composed, sent_reply, window, cx),
                     SendOutcome::Hint { message } => this.show_notice(None, message, cx),
                     SendOutcome::Feedback { level, message } => {
                         if level != NoticeLevel::Error {
-                            this.clear_after_send(composed, window, cx);
+                            this.clear_after_send(composed, sent_reply, window, cx);
                         }
                         this.show_notice(Some(level), message, cx);
                     }
@@ -779,12 +828,21 @@ impl Composer {
         .detach();
     }
 
-    fn clear_after_send(&mut self, composed: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_after_send(
+        &mut self,
+        composed: String,
+        sent_reply: Option<ChatReply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.history.push(composed);
-        self.replace_reply(None, cx);
+        if self.reply == sent_reply {
+            self.replace_reply(None, cx);
+        }
         self.tab = None;
         self.notice = None;
         self.notice_task = None;
+        self.attachments.clear(Some(&mut *window), cx);
         self.set_text(String::new(), 0, window, cx);
     }
 
@@ -1069,8 +1127,12 @@ impl Composer {
     ) -> AnyElement {
         let show_modes = self.show_modes_button(cx);
         let modes_button = show_modes.then(|| self.render_modes_button(palette, cx));
+        let show_attach = UiPrefs::state(cx).file_uploader.enabled && can_send;
+        let attach_button = show_attach.then(|| self.render_attach_button(palette, cx));
+        let buttons = 1 + usize::from(show_modes) + usize::from(show_attach);
         div()
             .relative()
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)))
             .tw_rounded_lg()
             .border_1()
             .border_color(palette.border.opacity(0.5))
@@ -1086,8 +1148,10 @@ impl Composer {
                 Textarea::new(&self.input)
                     .appearance(false)
                     .disabled(!can_send)
+                    .readonly(self.upload.is_some())
+                    .token(self.chip_renderer(cx))
                     .tw_text_sm()
-                    .pr(px(if show_modes { 58. } else { 30. })),
+                    .pr(px(2. + 28. * buttons as f32)),
             )
             .children(
                 self.hint_keys
@@ -1102,6 +1166,7 @@ impl Composer {
                     .flex()
                     .items_center()
                     .children(modes_button)
+                    .children(attach_button)
                     .child(
                         surface("emote-picker-button")
                             .colors(gpui_kit::transparent_black(), palette.accent)
@@ -1128,6 +1193,27 @@ impl Composer {
     }
 
     fn render_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(upload) = &self.upload {
+            let message = upload.message();
+            let progress = motion::value(
+                "composer-upload-progress",
+                upload.fraction(),
+                motion::colors(),
+                window,
+                cx,
+            );
+            let cancel = motion::hover("composer-upload-cancel", motion::colors(), window, cx);
+            let weak = cx.weak_entity();
+            return Some(self.render_banner_kind(
+                message,
+                BannerKind::Upload { progress, cancel },
+                move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.cancel_upload(window, cx));
+                },
+                window,
+                cx,
+            ));
+        }
         let room = self.room.read(cx);
         let blocked = room
             .active_send_block()
@@ -1145,6 +1231,31 @@ impl Composer {
             BannerTick::Running => window.request_animation_frame(),
             BannerTick::Idle => {}
         }
+        let kind = BannerKind::Notice {
+            queue_count,
+            elapsed: timer.progress(),
+        };
+        let weak = cx.weak_entity();
+        let id = notice.id;
+        Some(self.render_banner_kind(
+            notice.message,
+            kind,
+            move |_, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.dismiss_banner(&id, cx));
+            },
+            window,
+            cx,
+        ))
+    }
+
+    fn render_banner_kind(
+        &self,
+        message: String,
+        kind: BannerKind,
+        on_dismiss: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.palette();
         let lift = motion::value(
             "composer-notice-lift",
@@ -1154,30 +1265,25 @@ impl Composer {
             cx,
         );
         let weak = cx.weak_entity();
-        let hover_weak = weak.clone();
-        let id = notice.id.clone();
-        Some(render_banner(
+        render_banner(
             BannerProps {
-                message: notice.message,
-                queue_count,
-                progress: timer.progress(),
+                message,
+                kind,
                 hovered: self.banner_hovered,
                 lift,
             },
             &palette,
             move |hovered, _, cx| {
                 let hovered = *hovered;
-                let _ = hover_weak.update(cx, |this, cx| {
+                let _ = weak.update(cx, |this, cx| {
                     if this.banner_hovered != hovered {
                         this.banner_hovered = hovered;
                         cx.notify();
                     }
                 });
             },
-            move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| this.dismiss_banner(&id, cx));
-            },
-        ))
+            on_dismiss,
+        )
     }
 }
 
@@ -1245,7 +1351,7 @@ impl Render for Composer {
                             ),
                     )
                     .child({
-                        let enabled = can_send && has_text;
+                        let enabled = can_send && has_text && self.upload.is_none();
                         let hover = motion::hover("send-button", motion::colors(), window, cx);
                         let brightness = if enabled {
                             1. + 0.1 * hover.progress

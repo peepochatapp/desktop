@@ -35,6 +35,7 @@ gpui-kit.workspace = true
 image.workspace = true
 indexmap.workspace = true
 keyring.workspace = true
+mime_guess.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 reqwest.workspace = true
@@ -58,6 +59,7 @@ winresource.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.packager]
 product-name = "Peepochat"

@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, FollowMode, FontWeight, InteractiveElement, IntoElement, ListAlignment,
-    ListState, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, WeakEntity, Window, div, list, prelude::FluentBuilder, px, size,
+    ExternalPaths, FocusHandle, Focusable, FollowMode, FontWeight, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, list,
+    prelude::FluentBuilder, px, size,
 };
 use peepochat_config::AppConfig;
 use peepochat_irc::threads::reply_for_message;
@@ -31,7 +32,7 @@ use super::selection::{ChatSelection, SelectionController};
 use super::user_card::UserCard;
 use crate::images::{ImageStore, remote_image};
 use crate::session::{ModerationAction, NoticeLevel, Room, RoomStatus, Session, SessionEvent};
-use crate::theme::{ActivePalette, resolve_font_family};
+use crate::theme::{ActivePalette, Palette, resolve_font_family};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popup_at};
 use crate::ui::motion;
@@ -1690,8 +1691,18 @@ impl Render for ChatPane {
             self.render_empty(cx)
         };
 
+        let can_attach = self.composer.read(cx).can_attach(cx);
+
         div()
             .id(SharedString::from(format!("pane-{}", self.login)))
+            .when(can_attach, |this| {
+                this.on_drop(cx.listener(|pane, paths: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    pane.composer.update(cx, |composer, cx| {
+                        composer.attach_paths(paths.paths(), window, cx)
+                    });
+                }))
+            })
             .track_focus(&self.selection.focus_handle)
             .key_context(SELECTION_KEY_CONTEXT)
             .on_action(cx.listener(|pane, _: &CopySelection, _, cx| pane.copy_selection(cx)))
@@ -1772,7 +1783,37 @@ impl Render for ChatPane {
                     .child(picker)
             }))
             .children(self.render_menu(cx))
+            .when(can_attach, |this| this.child(render_drop_overlay(&palette)))
     }
+}
+
+fn render_drop_overlay(palette: &Palette) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .p_2()
+        .invisible()
+        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .tw_rounded_lg()
+                .border_2()
+                .border_dashed()
+                .border_color(palette.primary)
+                .bg(palette.background.opacity(0.85))
+                .tw_text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .child(lucide("upload").size(px(24.)))
+                .child("Drop to attach"),
+        )
+        .into_any_element()
 }
 
 const RESUME_SCROLL_DURATION: f32 = 0.3;

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Modifiers, MouseExitEvent,
-    MouseMoveEvent, Pixels, PlatformInput, Point, point, px, size,
+    AnyWindowHandle, AppContext, Entity, ExternalPaths, FileDropEvent, HeadlessAppContext,
+    Modifiers, MouseExitEvent, MouseMoveEvent, Pixels, PlatformInput, Point, point, px, size,
 };
 use peepochat_config::{AppConfig, TwitchChannel, create_chat_split, normalize_config};
 use peepochat_irc::recent::parse_recent_chat_messages;
@@ -19,6 +19,7 @@ use crate::settings::Settings;
 use crate::shell::Workspace;
 use crate::theme::{ColorScheme, ThemeMode, apply_theme};
 use crate::ui_state::{UiPrefs, UiStateStore};
+use crate::uploads::UploaderSettings;
 use crate::{images, runtime};
 
 fn fixture_config() -> AppConfig {
@@ -188,9 +189,16 @@ fn capture(cx: &mut HeadlessAppContext, window: AnyWindowHandle, dir: &Path, nam
         .expect("save screenshot");
 }
 
-#[test]
-#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
-fn render_screenshots() {
+struct Fixture {
+    cx: HeadlessAppContext,
+    window: AnyWindowHandle,
+    workspace: Entity<Workspace>,
+    session: Entity<Session>,
+    output: PathBuf,
+    _state_dir: tempfile::TempDir,
+}
+
+fn fixture() -> Fixture {
     let output =
         PathBuf::from(std::env::var("PEEPOCHAT_SCREENSHOT_DIR").expect("PEEPOCHAT_SCREENSHOT_DIR"));
     std::fs::create_dir_all(&output).expect("output dir");
@@ -253,6 +261,126 @@ fn render_screenshots() {
             session.handle_read_events(events, cx);
         })
     });
+    Fixture {
+        cx,
+        window,
+        workspace,
+        session,
+        output,
+        _state_dir: state_dir,
+    }
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_upload_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        _state_dir,
+    } = fixture();
+    let files = tempfile::tempdir().expect("attachment dir");
+    let photo = files.path().join("stream highlight.png");
+    image::RgbImage::from_fn(640, 360, |x, y| {
+        image::Rgb([(x / 3) as u8, (y / 2) as u8, 180])
+    })
+    .save(&photo)
+    .expect("save attachment");
+    let video = files
+        .path()
+        .join("a-very-long-file-name-for-a-clip-from-last-night.mp4");
+    std::fs::write(&video, vec![0; 24 * 1024 * 1024]).expect("save attachment");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("upload server");
+    let request_url = format!("http://{}/", server.local_addr().expect("server address"));
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        UiPrefs::update(cx, |state| {
+            state.theme_mode = ThemeMode::Dark;
+            state.file_uploader = UploaderSettings {
+                enabled: true,
+                request_url,
+                form_field: "file".into(),
+                ..Default::default()
+            };
+        });
+        apply_theme(
+            ThemeMode::Dark,
+            ColorScheme::Gray,
+            window.appearance(),
+            Some(window),
+            cx,
+        );
+        session.update(cx, |session, cx| session.mock_connection(cx));
+    });
+    let composer = cx.update(|cx| {
+        let pane = workspace.read(cx).pane_for("forsen").expect("chat pane");
+        pane.read(cx).composer().clone()
+    });
+    let _ = cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_draft("look at this", window, cx);
+            composer.attach_paths(&[video, photo], window, cx);
+        });
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    capture(&mut cx, window, &output, "attachments-dark");
+    if hover_first_tooltip(&mut cx, window, 120..200, 768..784) {
+        capture(&mut cx, window, &output, "attachment-tooltip-dark");
+    }
+    unhover(&mut cx, window);
+    let position = point(px(250.), px(300.));
+    dispatch(
+        &mut cx,
+        window,
+        PlatformInput::FileDrop(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(vec![files.path().join("stream highlight.png")].into()),
+        }),
+    );
+    dispatch(
+        &mut cx,
+        window,
+        PlatformInput::FileDrop(FileDropEvent::Pending { position }),
+    );
+    capture(&mut cx, window, &output, "attachment-drop-dark");
+    dispatch(
+        &mut cx,
+        window,
+        PlatformInput::FileDrop(FileDropEvent::Exited),
+    );
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| composer.upload_draft(window, cx));
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    cx.run_until_parked();
+    capture(&mut cx, window, &output, "upload-dark");
+    let cancel = cx
+        .update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"composer-upload-cancel".into())
+                .expect("cancel button")
+                .bounds()
+                .center()
+        })
+        .expect("find cancel button");
+    hover(&mut cx, window, cancel);
+    capture(&mut cx, window, &output, "upload-cancel-hover-dark");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        _state_dir,
+    } = fixture();
     capture(&mut cx, window, &output, "workspace-dark");
     cx.update_window(window, |_, window, cx| {
         cx.set_global(crate::updates::Status::Current(chrono::Local::now()));
@@ -669,6 +797,7 @@ fn render_screenshots() {
         "users",
         "notifications",
         "link-previews",
+        "file-uploader",
         "keybindings",
         "data",
     ]

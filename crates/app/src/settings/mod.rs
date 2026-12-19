@@ -2,6 +2,7 @@ mod accounts;
 mod appearance;
 mod chat;
 mod data;
+mod file_uploader;
 mod keybindings;
 mod link_previews;
 mod notifications;
@@ -33,6 +34,7 @@ use crate::ui::menu::TriggerBounds;
 use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::toast::ToastLayer;
+use crate::ui_state::UiPrefs;
 use crate::windows::WindowFrame;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -44,18 +46,20 @@ pub enum SettingsPage {
     Users,
     Notifications,
     LinkPreviews,
+    FileUploader,
     Keybindings,
     Data,
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 8] = [
+    const ALL: [SettingsPage; 9] = [
         SettingsPage::Accounts,
         SettingsPage::Appearance,
         SettingsPage::Chat,
         SettingsPage::Users,
         SettingsPage::Notifications,
         SettingsPage::LinkPreviews,
+        SettingsPage::FileUploader,
         SettingsPage::Keybindings,
         SettingsPage::Data,
     ];
@@ -68,6 +72,7 @@ impl SettingsPage {
             SettingsPage::Users => "Users",
             SettingsPage::Notifications => "Notifications",
             SettingsPage::LinkPreviews => "Link Previews",
+            SettingsPage::FileUploader => "File Uploader",
             SettingsPage::Keybindings => "Keybindings",
             SettingsPage::Data => "Data Management",
         }
@@ -80,7 +85,7 @@ impl SettingsPage {
             | SettingsPage::Chat
             | SettingsPage::Users
             | SettingsPage::Notifications => "Preferences",
-            SettingsPage::LinkPreviews => "Tools",
+            SettingsPage::LinkPreviews | SettingsPage::FileUploader => "Tools",
             SettingsPage::Keybindings | SettingsPage::Data => "System",
         }
     }
@@ -93,6 +98,7 @@ impl SettingsPage {
             SettingsPage::Users => "users",
             SettingsPage::Notifications => "bell",
             SettingsPage::LinkPreviews => "link-2",
+            SettingsPage::FileUploader => "upload",
             SettingsPage::Keybindings => "keyboard",
             SettingsPage::Data => "database",
         }
@@ -110,6 +116,7 @@ impl SettingsPage {
             }
             SettingsPage::Notifications => "How indicators, pings, and notifications behave.",
             SettingsPage::LinkPreviews => "See what a link is before you open it.",
+            SettingsPage::FileUploader => "Attach files to your messages and send them as links.",
             SettingsPage::Keybindings => "Customize keyboard shortcuts on this device.",
             SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
         }
@@ -173,6 +180,7 @@ pub struct Settings {
     nickname_edit: Option<NicknameEdit>,
     new_link_site: Entity<InputState>,
     link_site_edit: Option<LinkSiteEdit>,
+    uploader: file_uploader::UploaderForm,
     new_ping: Entity<InputState>,
     ping_inputs: HashMap<String, PingInput>,
     pending_ping_reset: Option<String>,
@@ -263,7 +271,12 @@ impl Settings {
 
         let new_link_site = cx.new(|cx| InputState::new(window, cx).placeholder("example.com"));
 
+        let uploader = file_uploader::UploaderForm::new(window, cx);
+
         let subscriptions = vec![
+            cx.observe_global_in::<UiPrefs>(window, |dialog, window, cx| {
+                dialog.sync_uploader(window, cx)
+            }),
             cx.observe_in(&session, window, |dialog, _, window, cx| {
                 dialog.sync_from_config(window, cx)
             }),
@@ -392,6 +405,7 @@ impl Settings {
             nickname_edit: None,
             new_link_site,
             link_site_edit: None,
+            uploader,
             new_ping,
             ping_inputs: HashMap::new(),
             pending_ping_reset: None,
@@ -488,6 +502,7 @@ impl Settings {
         self.link_site_edit = None;
         self.confirming_delete = false;
         self.confirming_remove = None;
+        self.uploader.confirming_import = false;
         self.scroll.set_offset(Point::default());
         cx.notify();
     }
@@ -615,6 +630,7 @@ impl Settings {
             SettingsPage::Users => self.render_users(cx),
             SettingsPage::Notifications => self.render_notifications(window, cx),
             SettingsPage::LinkPreviews => self.render_link_previews(cx),
+            SettingsPage::FileUploader => self.render_file_uploader(cx),
             SettingsPage::Keybindings => self.render_keybindings(cx),
             SettingsPage::Data => self.render_data(cx),
         }

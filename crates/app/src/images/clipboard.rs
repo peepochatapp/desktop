@@ -4,6 +4,9 @@ use parking_lot::Mutex;
 
 use super::store::{decode_image, encode_png, image_bytes};
 
+#[cfg(all(target_os = "linux", not(test)))]
+const CLIPBOARD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 static CLIPBOARD: Mutex<Option<ClipboardContext>> = Mutex::new(None);
 
 fn clipboard_format(format: ImageFormat) -> &'static str {
@@ -55,6 +58,41 @@ pub async fn copy_image(url: &str) -> anyhow::Result<()> {
         context.set(contents).map_err(anyhow::Error::from_boxed)
     })
     .await?
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+pub async fn copied_files() -> Vec<std::path::PathBuf> {
+    static READER: Mutex<Option<ClipboardContext>> = Mutex::new(None);
+
+    let read = tokio::task::spawn_blocking(|| {
+        let mut reader = READER.try_lock_for(CLIPBOARD_READ_TIMEOUT)?;
+        let files = match reader.take() {
+            Some(context @ ClipboardContext::X11(_)) => reader.insert(context).get_files(),
+            _ => match ClipboardContext::new().ok()? {
+                context @ ClipboardContext::X11(_) => reader.insert(context).get_files(),
+                context => {
+                    drop(reader);
+                    context.get_files()
+                }
+            },
+        }
+        .ok()?;
+        Some(
+            files
+                .iter()
+                .filter_map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
+                .collect::<Vec<_>>(),
+        )
+    });
+    match tokio::time::timeout(CLIPBOARD_READ_TIMEOUT, read).await {
+        Ok(Ok(files)) => files.unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub async fn copied_files() -> Vec<std::path::PathBuf> {
+    Vec::new()
 }
 
 #[cfg(test)]

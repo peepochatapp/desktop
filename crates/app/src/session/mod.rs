@@ -68,6 +68,7 @@ pub(crate) use cards::FollowKey;
 pub use notices::{ComposerNotice, ComposerNoticeKind, PendingSend, SendBlock};
 pub use room::{Room, RoomEvent, RoomStatus};
 pub use roster::SavedAccount;
+pub(crate) use secrets::write_private_atomic;
 
 use auth::revoke_account_tokens;
 use roster::{AccountRoster, AccountRosterStore, AccountRosterWriter, StoredAccount};
@@ -445,6 +446,67 @@ impl Session {
             }
             session
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_connection(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<String> {
+        use futures::StreamExt;
+        use futures::stream::BoxStream;
+        use peepochat_irc::client::{BoxFuture, ConnectResult, IrcSink, TransportIncoming};
+
+        struct Sink(async_channel::Sender<String>);
+        impl IrcSink for Sink {
+            fn send_line(&mut self, line: String) -> BoxFuture<'_, Result<(), String>> {
+                if line.contains("PRIVMSG") {
+                    let _ = self.0.try_send(line);
+                }
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn close(&mut self, _: Option<String>) -> BoxFuture<'_, ()> {
+                Box::pin(std::future::ready(()))
+            }
+        }
+
+        struct Transport(async_channel::Sender<String>);
+        impl IrcTransportFactory for Transport {
+            type Sink = Sink;
+            type Stream = BoxStream<'static, TransportIncoming>;
+
+            fn connect(&self, _: String) -> BoxFuture<'_, ConnectResult<Sink, Self::Stream>> {
+                let welcome = TransportIncoming::Text(":tmi.twitch.tv 001 me :Welcome".into());
+                let stream = futures::stream::iter([welcome])
+                    .chain(futures::stream::pending())
+                    .boxed();
+                let sink = Sink(self.0.clone());
+                Box::pin(std::future::ready(Ok((sink, stream))))
+            }
+        }
+
+        let (lines, sent) = async_channel::unbounded();
+        let (send, events) = {
+            let _guard = runtime::handle().enter();
+            IrcClient::spawn_with_transport(
+                IrcClientOptions {
+                    role: ConnectionRole::Send,
+                    credentials: Some(Credentials {
+                        login: "me".into(),
+                        access_token: "token".into(),
+                    }),
+                },
+                peepochat_irc::client::IrcTimings::default(),
+                Transport(lines),
+            )
+        };
+        assert!(matches!(events.recv_blocking(), Ok(ChatEvent::Connected)));
+        self.send = Some(send);
+        self.send_connected = true;
+        self.auth = AuthState::Active;
+        cx.notify();
+        sent
     }
 
     #[cfg(test)]
