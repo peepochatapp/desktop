@@ -28,8 +28,8 @@ use peepochat_emotes::providers::{
     GlobalEmotes, RoomEmotes, ThirdPartyEmoteFetchOptions, ThirdPartyEmoteService,
 };
 use peepochat_irc::client::{
-    Credentials, IrcClient, IrcClientOptions, IrcHandle, IrcTransportFactory, SendError,
-    WebSocketTransport,
+    Credentials, IrcClient, IrcClientOptions, IrcHandle, IrcTimings, IrcTransportFactory,
+    SendError, WebSocketTransport,
 };
 use peepochat_irc::recent::{
     RECENT_MESSAGES_ERROR_TEXT, RECENT_MESSAGES_UNAVAILABLE_TEXT, RecentMessagesError,
@@ -280,6 +280,7 @@ impl Session {
                 roster_writer,
                 secrets,
                 config,
+                IrcTimings::default(),
                 WebSocketTransport,
                 #[cfg(test)]
                 false,
@@ -307,6 +308,7 @@ impl Session {
         roster_writer: Arc<AccountRosterWriter>,
         secrets: Arc<SecretStore>,
         config: AppConfig,
+        timings: IrcTimings,
         transport: impl IrcTransportFactory,
         #[cfg(test)] offline_mode: bool,
         cx: &mut Context<Self>,
@@ -318,7 +320,7 @@ impl Session {
                     role: ConnectionRole::Read,
                     credentials: None,
                 },
-                Default::default(),
+                timings,
                 transport,
             )
         };
@@ -397,6 +399,17 @@ impl Session {
     }
 
     #[cfg(test)]
+    fn offline_timings() -> IrcTimings {
+        const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
+        IrcTimings {
+            handshake_timeout: NEVER,
+            heartbeat_interval: NEVER,
+            heartbeat_pong_timeout: NEVER,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn offline(
         dir: std::path::PathBuf,
         config: AppConfig,
@@ -434,6 +447,7 @@ impl Session {
                 roster_writer,
                 secrets,
                 config,
+                Self::offline_timings(),
                 Offline,
                 true,
                 cx,
@@ -497,11 +511,12 @@ impl Session {
                         access_token: "token".into(),
                     }),
                 },
-                peepochat_irc::client::IrcTimings::default(),
+                Self::offline_timings(),
                 Transport(lines),
             )
         };
         assert!(matches!(events.recv_blocking(), Ok(ChatEvent::Connected)));
+        cx.on_release(move |_, _| drop(events)).detach();
         self.send = Some(send);
         self.send_connected = true;
         self.auth = AuthState::Active;
