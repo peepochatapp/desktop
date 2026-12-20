@@ -41,6 +41,9 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "w
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+spellbook = "0.4.2"
+strsim = "0.11.1"
+sys-locale = "0.3.2"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util"] }

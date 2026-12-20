@@ -6,7 +6,7 @@ use gpui_kit::{
 use peepochat_config::nicknames::{NICKNAME_MAX_LENGTH, is_valid_nickname, is_valid_twitch_login};
 use peepochat_config::{AppConfig, NicknameEntry};
 
-use super::widgets::{group, section, tab};
+use super::widgets::{group, pagination, section, tab};
 use super::{NicknameEdit, Settings};
 use crate::chat::row::lucide;
 use crate::session::NoticeLevel;
@@ -328,57 +328,18 @@ impl Settings {
             );
         }
 
-        let pagination = (total > USER_PAGE_SIZE).then(|| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .tw_text_xs()
-                .text_color(palette.muted_foreground)
-                .child(format!("{total} users · page {} of {pages}", page + 1))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(
-                            disabled_when(
-                                icon_button(
-                                    "settings-users-prev",
-                                    "chevron-left",
-                                    ButtonVariant::Outline,
-                                    ButtonSize::IconSm,
-                                    cx,
-                                ),
-                                page == 0,
-                            )
-                            .on_click(cx.listener(
-                                |dialog, _, _, cx| {
-                                    dialog.user_page = dialog.user_page.saturating_sub(1);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            disabled_when(
-                                icon_button(
-                                    "settings-users-next",
-                                    "chevron-right",
-                                    ButtonVariant::Outline,
-                                    ButtonSize::IconSm,
-                                    cx,
-                                ),
-                                page + 1 >= pages,
-                            )
-                            .on_click(cx.listener(
-                                move |dialog, _, _, cx| {
-                                    if dialog.user_page + 1 < pages {
-                                        dialog.user_page += 1;
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        ),
-                )
+        let pagination = (pages > 1).then(|| {
+            pagination(
+                "settings-users",
+                format!("{total} users"),
+                page,
+                pages,
+                cx.listener(|dialog, page: &usize, _, cx| {
+                    dialog.user_page = *page;
+                    cx.notify();
+                }),
+                cx,
+            )
         });
 
         let users = div()

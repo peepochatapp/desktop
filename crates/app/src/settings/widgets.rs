@@ -5,7 +5,7 @@ use gpui_kit::{
 
 use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, mono_font};
-use crate::ui::button::{Button, surface};
+use crate::ui::button::{Button, ButtonSize, ButtonVariant, disabled_when, icon_button, surface};
 use crate::ui::switch::Switch;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -397,5 +397,49 @@ pub fn icon_tile(icon: &str, destructive: bool, cx: &App) -> AnyElement {
         .bg(color.opacity(0.1))
         .text_color(color)
         .child(lucide(icon).size(px(16.)))
+        .into_any_element()
+}
+
+pub fn pagination(
+    id: &str,
+    summary: String,
+    page: usize,
+    pages: usize,
+    on_change: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    let on_change = std::rc::Rc::new(on_change);
+    let step = |suffix: &str, icon: &str, target: Option<usize>| {
+        let on_change = on_change.clone();
+        disabled_when(
+            icon_button(
+                SharedString::from(format!("{id}-{suffix}")),
+                icon,
+                ButtonVariant::Outline,
+                ButtonSize::IconSm,
+                cx,
+            ),
+            target.is_none(),
+        )
+        .when_some(target, |this, target| {
+            this.on_click(move |_, window, cx| on_change(&target, window, cx))
+        })
+    };
+    let next = (page + 1 < pages).then_some(page + 1);
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .tw_text_xs()
+        .text_color(palette.muted_foreground)
+        .child(format!("{summary} · page {} of {pages}", page + 1))
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(step("prev", "chevron-left", page.checked_sub(1)))
+                .child(step("next", "chevron-right", next)),
+        )
         .into_any_element()
 }

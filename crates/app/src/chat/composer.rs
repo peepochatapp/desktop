@@ -33,6 +33,7 @@ use super::row::{UserTarget, lucide};
 use super::sent_history::SentHistory;
 use crate::images::remote_image;
 use crate::session::{AuthState, NoticeLevel, PendingSend, Room, RoomEvent, SendOutcome, Session};
+use crate::spellcheck::Spellcheck;
 use crate::theme::ActivePalette;
 use crate::ui::button::{shine_surface, surface};
 use crate::ui::menu::{TriggerBounds, capture_bounds};
@@ -42,6 +43,7 @@ use crate::ui_state::UiPrefs;
 
 mod attachments;
 mod modes;
+mod spelling;
 
 const MESSAGE_LIMIT: usize = 500;
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
@@ -99,6 +101,7 @@ pub struct Composer {
     upload: Option<attachments::Upload>,
     paste_task: Option<Task<()>>,
     applied_placeholder: Option<String>,
+    applied_spelling: Option<spelling::AppliedSpelling>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -153,6 +156,7 @@ impl Composer {
         let mut subscriptions = subscriptions;
         subscriptions.push(cx.on_release(|this, cx| this.attachments.clear(None, cx)));
         subscriptions.push(cx.observe_global::<UiPrefs>(|_, cx| cx.notify()));
+        subscriptions.push(cx.observe_global::<Spellcheck>(|_, cx| cx.notify()));
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             if !input_focus.is_focused(window) {
                 return;
@@ -186,6 +190,7 @@ impl Composer {
             upload: None,
             paste_task: None,
             applied_placeholder: None,
+            applied_spelling: None,
             _subscriptions: subscriptions,
         };
         composer.sync_placeholder(window, cx);
@@ -1290,6 +1295,7 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
+        self.sync_spelling(cx);
         let palette = *cx.palette();
         let session = self.session.read(cx);
         let can_send = session.can_send() && self.ban_block(cx).is_none();

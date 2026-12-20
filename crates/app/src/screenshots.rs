@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext, Entity, ExternalPaths, FileDropEvent, HeadlessAppContext,
-    Modifiers, MouseExitEvent, MouseMoveEvent, Pixels, PlatformInput, Point, point, px, size,
+    Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, point, px, size,
 };
 use peepochat_config::{AppConfig, TwitchChannel, create_chat_split, normalize_config};
 use peepochat_irc::recent::parse_recent_chat_messages;
@@ -368,6 +369,144 @@ fn render_upload_screenshots() {
         .expect("find cancel button");
     hover(&mut cx, window, cancel);
     capture(&mut cx, window, &output, "upload-cancel-hover-dark");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_spellcheck_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        _state_dir,
+    } = fixture();
+    let composer = cx.update(|cx| {
+        UiPrefs::update(cx, |state| {
+            state.spellcheck.enabled = true;
+            state.spellcheck.words = ["zorp", "blarfo", "Kebabington"].map(str::to_owned).into();
+        });
+        let root = _state_dir.path().join("dictionaries");
+        crate::spellcheck::fixtures::install(&root, "en", crate::spellcheck::fixtures::ENGLISH);
+        crate::spellcheck::init(root, cx);
+        session.update(cx, |session, cx| session.mock_connection(cx));
+        let pane = workspace.read(cx).pane_for("lirik").expect("chat pane");
+        pane.read(cx).composer().clone()
+    });
+    cx.run_until_parked();
+    let _ = cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_draft("definately a zorp @Alice idk", window, cx)
+        });
+    });
+    settle(&mut cx, window);
+    capture(&mut cx, window, &output, "spellcheck-underline-dark");
+    let position = cx.update(|cx| composer.read(cx).input_position(cx));
+    dispatch(
+        &mut cx,
+        window,
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+    );
+    dispatch(
+        &mut cx,
+        window,
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }),
+    );
+    capture(&mut cx, window, &output, "spellcheck-menu-dark");
+
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings_page(crate::settings::SettingsPage::System, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let settings = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("settings window");
+    capture(&mut cx, settings, &output, "spellcheck-settings-dark");
+}
+
+fn click(cx: &mut HeadlessAppContext, window: AnyWindowHandle, id: &'static str) {
+    let position = cx
+        .update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::find(window, &[], &id.into())
+                .expect("click target")
+                .bounds()
+                .center()
+        })
+        .expect("window");
+    dispatch(
+        cx,
+        window,
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+    );
+    dispatch(
+        cx,
+        window,
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }),
+    );
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_license_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session: _session,
+        output,
+        _state_dir,
+    } = fixture();
+    cx.update_window(window, |_, window, cx| {
+        cx.set_global(crate::updates::Status::Current(chrono::Local::now()));
+        workspace.update(cx, |workspace, cx| workspace.open_about(window, cx));
+    })
+    .expect("open About");
+    cx.run_until_parked();
+    let about = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("About window");
+    dispatch(
+        &mut cx,
+        about,
+        PlatformInput::Scroll(gpui_kit::ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+            ..Default::default()
+        }),
+    );
+    capture(&mut cx, about, &output, "about-footer-dark");
+    click(&mut cx, about, "Open source licenses");
+    capture(&mut cx, about, &output, "licenses-dark");
+    click(&mut cx, about, "license-6");
+    capture(&mut cx, about, &output, "license-text-dark");
+    click(&mut cx, about, "about-back");
+    click(&mut cx, about, "license-2");
+    capture(&mut cx, about, &output, "license-font-dark");
 }
 
 #[test]
@@ -796,10 +935,11 @@ fn render_screenshots() {
         "chat",
         "users",
         "notifications",
-        "link-previews",
-        "file-uploader",
+        "system",
         "keybindings",
         "data",
+        "link-previews",
+        "file-uploader",
     ]
     .iter()
     .enumerate()

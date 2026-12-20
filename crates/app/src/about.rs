@@ -1,7 +1,8 @@
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
-    div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb,
+    IntoElement, KeyDownEvent, ListState, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, img, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder, px, rgb,
 };
 
 use crate::chat::row::lucide;
@@ -9,16 +10,47 @@ use crate::runtime;
 use crate::settings::widgets::{SwitchRow, group, row_text, section, segmented};
 use crate::shell::Workspace;
 use crate::theme::{ActivePalette, mono_font};
-use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
+use crate::ui::button::{Button, ButtonSize, ButtonVariant, button, icon_button, surface};
 use crate::ui::motion::mix;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 use crate::updates::{self, Channel, Status};
 use crate::windows::WindowFrame;
 
+mod licenses;
+
+const TITLE: &str = "About Peepochat";
+
+#[derive(Clone, Copy)]
+enum Page {
+    Overview,
+    Licenses,
+    License(&'static licenses::Component),
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Page::Overview => TITLE,
+            Page::Licenses | Page::License(_) => "Open source licenses",
+        }
+    }
+
+    fn parent(self) -> Option<Self> {
+        match self {
+            Page::Overview => None,
+            Page::Licenses => Some(Page::Overview),
+            Page::License(_) => Some(Page::Licenses),
+        }
+    }
+}
+
 pub struct About {
     frame: WindowFrame,
     focus: FocusHandle,
+    page: Page,
+    licenses: Option<ListState>,
 }
 
 impl About {
@@ -33,9 +65,100 @@ impl About {
             updates::refresh(cx);
         }
         Self {
-            frame: WindowFrame::new(owner, "About Peepochat", window, cx),
+            frame: WindowFrame::new(owner, TITLE, window, cx),
             focus,
+            page: Page::Overview,
+            licenses: None,
         }
+    }
+
+    fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.frame.set_title(page.title(), window);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.page.parent() {
+            Some(page) => self.open(page, window, cx),
+            None => window.remove_window(),
+        }
+    }
+
+    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = *cx.palette();
+        let header = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .py_6()
+            .gap_1()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(p.primary.opacity(0.2), 0.),
+                linear_color_stop(p.primary.opacity(0.), 1.),
+            ))
+            .child(img("brand/appicon.png").size(px(64.)).mb_2())
+            .child(
+                div()
+                    .tw_text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Peepochat"),
+            )
+            .child(
+                div()
+                    .font_family(mono_font(cx))
+                    .tw_text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(format!(
+                        "v{} · {}",
+                        runtime::APP_VERSION,
+                        Channel::installed().label()
+                    )),
+            );
+        div()
+            .id("about-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .tw_text_sm()
+            .child(header)
+            .child(
+                div()
+                    .px_5()
+                    .pb_5()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .child(updates(cx))
+                    .child(developer(cx))
+                    .child(services(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .gap_4()
+                            .child(external_link(
+                                "Releases",
+                                updates::RELEASES,
+                                p.muted_foreground,
+                            ))
+                            .child(external_link(
+                                "GitHub",
+                                env!("CARGO_PKG_REPOSITORY"),
+                                p.muted_foreground,
+                            ))
+                            .child(
+                                footer_link("Open source licenses", p.muted_foreground).on_click(
+                                    cx.listener(|about, _, window, cx| {
+                                        about.open(Page::Licenses, window, cx)
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -167,7 +290,7 @@ fn updates(cx: &App) -> AnyElement {
     )
 }
 
-fn external_link(label: &'static str, url: &'static str, color: Hsla) -> impl IntoElement {
+fn footer_link(label: &'static str, color: Hsla) -> Button {
     surface(label)
         .flex()
         .items_center()
@@ -176,8 +299,12 @@ fn external_link(label: &'static str, url: &'static str, color: Hsla) -> impl In
         .tw_text_xs()
         .font_weight(FontWeight::MEDIUM)
         .foreground(color, color.opacity(0.75))
-        .on_click(move |_, _, cx| cx.open_url(url))
         .child(label)
+}
+
+fn external_link(label: &'static str, url: &'static str, color: Hsla) -> impl IntoElement {
+    footer_link(label, color)
+        .on_click(move |_, _, cx| cx.open_url(url))
         .child(lucide("external-link").size(px(12.)).opacity(0.7))
 }
 
@@ -354,80 +481,89 @@ fn services(cx: &App) -> AnyElement {
 
 impl Render for About {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = *cx.palette();
-        let header = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .py_6()
-            .gap_1()
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(p.primary.opacity(0.2), 0.),
-                linear_color_stop(p.primary.opacity(0.), 1.),
-            ))
-            .child(img("brand/appicon.png").size(px(64.)).mb_2())
-            .child(
-                div()
-                    .tw_text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Peepochat"),
+        let back = self.page.parent().map(|_| {
+            icon_button(
+                "about-back",
+                "chevron-left",
+                ButtonVariant::GhostMuted,
+                ButtonSize::IconSm,
+                cx,
             )
-            .child(
-                div()
-                    .font_family(mono_font(cx))
-                    .tw_text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(format!(
-                        "v{} · {}",
-                        runtime::APP_VERSION,
-                        Channel::installed().label()
-                    )),
-            );
+            .app_tooltip(Tooltip::text("Back"))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|about, _, window, cx| about.back(window, cx)))
+            .into_any_element()
+        });
+        let page = match self.page {
+            Page::Overview => self.render_overview(cx),
+            Page::Licenses => {
+                let state = self.licenses.get_or_insert_with(licenses::list_state);
+                licenses::render_list(state, cx)
+            }
+            Page::License(component) => licenses::render_license(component, cx),
+        };
         self.frame
-            .render(None, cx)
+            .render(back, cx)
             .id("about-window")
             .track_focus(&self.focus)
-            .on_key_down(|event: &KeyDownEvent, window, _| {
+            .on_key_down(cx.listener(|about, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    window.remove_window();
+                    cx.stop_propagation();
+                    about.back(window, cx);
                 }
+            }))
+            .child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::windows::tests::{click, workspace};
+
+    #[gpui_kit::test]
+    fn licenses_open_from_the_footer_and_escape_goes_back(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, _) = workspace(cx);
+        cx.update(|cx| cx.set_global(Status::Current(chrono::Local::now())));
+        main.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_about(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let handle = cx
+            .windows()
+            .into_iter()
+            .find(|handle| *handle != main)
+            .unwrap();
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.simulate_resize(gpui_kit::size(px(540.), px(1600.)));
+        view.run_until_parked();
+        let shown = |view: &mut VisualTestContext, id: &'static str| {
+            view.run_until_parked();
+            view.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id.into()).is_some()
             })
-            .child(
-                div()
-                    .id("about-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .tw_text_sm()
-                    .child(header)
-                    .child(
-                        div()
-                            .px_5()
-                            .pb_5()
-                            .flex()
-                            .flex_col()
-                            .gap_6()
-                            .child(updates(cx))
-                            .child(developer(cx))
-                            .child(services(cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_center()
-                                    .gap_4()
-                                    .child(external_link(
-                                        "Releases",
-                                        updates::RELEASES,
-                                        p.muted_foreground,
-                                    ))
-                                    .child(external_link(
-                                        "GitHub",
-                                        env!("CARGO_PKG_REPOSITORY"),
-                                        p.muted_foreground,
-                                    )),
-                            ),
-                    ),
-            )
+        };
+
+        assert!(!shown(&mut view, "about-back"));
+        click(&mut view, "Open source licenses");
+        assert!(shown(&mut view, "about-back"));
+        assert!(shown(&mut view, "license-1"));
+        click(&mut view, "license-1");
+        assert!(!shown(&mut view, "license-1"));
+        assert!(shown(&mut view, "Website"));
+        view.simulate_keystrokes("escape");
+        assert!(shown(&mut view, "license-1"));
+        click(&mut view, "about-back");
+        assert!(!shown(&mut view, "about-back"));
+        assert!(shown(&mut view, "Open source licenses"));
+        view.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), [main]);
     }
 }

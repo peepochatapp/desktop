@@ -6,6 +6,7 @@ mod file_uploader;
 mod keybindings;
 mod link_previews;
 mod notifications;
+mod system;
 mod users;
 pub(crate) mod widgets;
 
@@ -28,6 +29,7 @@ use crate::chat::row::lucide;
 use crate::dialogs::login::LoginDialog;
 use crate::session::{NoticeLevel, Session};
 use crate::shell::{Workspace, hotkeys::ToggleSettings};
+use crate::spellcheck::Spellcheck;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
@@ -47,21 +49,23 @@ pub enum SettingsPage {
     Notifications,
     LinkPreviews,
     FileUploader,
+    System,
     Keybindings,
     Data,
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 9] = [
+    const ALL: [SettingsPage; 10] = [
         SettingsPage::Accounts,
         SettingsPage::Appearance,
         SettingsPage::Chat,
         SettingsPage::Users,
         SettingsPage::Notifications,
-        SettingsPage::LinkPreviews,
-        SettingsPage::FileUploader,
+        SettingsPage::System,
         SettingsPage::Keybindings,
         SettingsPage::Data,
+        SettingsPage::LinkPreviews,
+        SettingsPage::FileUploader,
     ];
 
     fn label(self) -> &'static str {
@@ -73,6 +77,7 @@ impl SettingsPage {
             SettingsPage::Notifications => "Notifications",
             SettingsPage::LinkPreviews => "Link Previews",
             SettingsPage::FileUploader => "File Uploader",
+            SettingsPage::System => "System",
             SettingsPage::Keybindings => "Keybindings",
             SettingsPage::Data => "Data Management",
         }
@@ -86,7 +91,7 @@ impl SettingsPage {
             | SettingsPage::Users
             | SettingsPage::Notifications => "Preferences",
             SettingsPage::LinkPreviews | SettingsPage::FileUploader => "Tools",
-            SettingsPage::Keybindings | SettingsPage::Data => "System",
+            SettingsPage::System | SettingsPage::Keybindings | SettingsPage::Data => "System",
         }
     }
 
@@ -99,6 +104,7 @@ impl SettingsPage {
             SettingsPage::Notifications => "bell",
             SettingsPage::LinkPreviews => "link-2",
             SettingsPage::FileUploader => "upload",
+            SettingsPage::System => "monitor",
             SettingsPage::Keybindings => "keyboard",
             SettingsPage::Data => "database",
         }
@@ -117,6 +123,7 @@ impl SettingsPage {
             SettingsPage::Notifications => "How indicators, pings, and notifications behave.",
             SettingsPage::LinkPreviews => "See what a link is before you open it.",
             SettingsPage::FileUploader => "Attach files to your messages and send them as links.",
+            SettingsPage::System => "How Peepochat behaves on this device.",
             SettingsPage::Keybindings => "Customize keyboard shortcuts on this device.",
             SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
         }
@@ -177,6 +184,8 @@ pub struct Settings {
     new_nickname: Entity<InputState>,
     user_search: Entity<InputState>,
     user_page: usize,
+    language_search: Entity<InputState>,
+    language_page: usize,
     nickname_edit: Option<NicknameEdit>,
     new_link_site: Entity<InputState>,
     link_site_edit: Option<LinkSiteEdit>,
@@ -267,6 +276,8 @@ impl Settings {
         let new_nickname =
             cx.new(|cx| InputState::new(window, cx).placeholder("Nickname (optional)"));
         let user_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search users…"));
+        let language_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search languages…"));
         let new_ping = cx.new(|cx| InputState::new(window, cx).placeholder("Keyword or RegEx"));
 
         let new_link_site = cx.new(|cx| InputState::new(window, cx).placeholder("example.com"));
@@ -364,6 +375,17 @@ impl Settings {
                 },
             ),
             cx.subscribe_in(
+                &language_search,
+                window,
+                |dialog, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        dialog.language_page = 0;
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.observe_global::<Spellcheck>(|_, cx| cx.notify()),
+            cx.subscribe_in(
                 &new_ping,
                 window,
                 |dialog, _, event: &InputEvent, window, cx| match event {
@@ -402,6 +424,8 @@ impl Settings {
             new_nickname,
             user_search,
             user_page: 0,
+            language_search,
+            language_page: 0,
             nickname_edit: None,
             new_link_site,
             link_site_edit: None,
@@ -618,7 +642,17 @@ impl Settings {
             .border_r_1()
             .border_color(palette.border)
             .bg(palette.sidebar)
-            .child(div().flex_1().min_h_0().px_2().pt_3().pb_1().child(rows))
+            .child(
+                div()
+                    .id("settings-nav-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .child(rows),
+            )
             .into_any_element()
     }
 
@@ -631,6 +665,7 @@ impl Settings {
             SettingsPage::Notifications => self.render_notifications(window, cx),
             SettingsPage::LinkPreviews => self.render_link_previews(cx),
             SettingsPage::FileUploader => self.render_file_uploader(cx),
+            SettingsPage::System => self.render_system(cx),
             SettingsPage::Keybindings => self.render_keybindings(cx),
             SettingsPage::Data => self.render_data(cx),
         }

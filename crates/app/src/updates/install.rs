@@ -1,12 +1,12 @@
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+#[cfg(not(target_os = "windows"))]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 
 use super::Update;
+#[cfg(target_os = "windows")]
 use crate::runtime;
 
 pub(super) async fn run(update: Update) -> Result<PathBuf> {
@@ -19,41 +19,20 @@ async fn install_to(update: Update, destination: PathBuf) -> Result<PathBuf> {
         .context("Missing installation directory")?;
     let staging = tempfile::tempdir_in(parent)?;
     let package = staging.path().join("package");
-    let mut response = runtime::http()
-        .get(&update.url)
-        .timeout(Duration::from_secs(600))
-        .send()
-        .await?
-        .error_for_status()?;
-    let mut file = tokio::fs::File::create_new(&package).await?;
-    let mut hash = Sha256::new();
-    let mut received = 0;
-    while let Some(chunk) = response.chunk().await? {
-        received += chunk.len() as u64;
-        ensure!(received <= update.size, "Oversized download");
-        hash.update(&chunk);
-        file.write_all(&chunk).await?;
-    }
-    ensure!(
-        received == update.size && format_digest(&hash.finalize()) == update.digest,
-        "Package verification failed"
-    );
-    file.flush().await?;
-    file.sync_all().await?;
-    drop(file);
+    crate::download::verified(
+        &update.url,
+        update.size,
+        &update.digest,
+        Duration::from_secs(600),
+        &package,
+    )
+    .await?;
     tokio::task::spawn_blocking(move || {
         apply(&package, &destination)?;
         drop(staging);
         Ok(destination)
     })
     .await?
-}
-
-fn format_digest(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::from("sha256:"), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -128,16 +107,13 @@ fn apply(package: &Path, destination: &Path) -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::download::format_digest;
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
-    use tokio::{io::AsyncReadExt, net::TcpListener};
-
-    #[test]
-    fn formats_digest_as_lowercase_hex() {
-        assert_eq!(
-            format_digest(&Sha256::digest(b"abc")),
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     #[tokio::test]
     async fn replaces_only_after_size_and_hash_match() {

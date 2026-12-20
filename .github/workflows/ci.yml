@@ -73,6 +73,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
 
+      - name: Generate open source licenses
+        run: |
+          .github/scripts/install-cargo-about.sh
+          .github/scripts/generate-licenses.py
+
       - name: Test
         run: cargo test --workspace --locked --profile ci
 

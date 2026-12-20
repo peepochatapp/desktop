@@ -340,7 +340,9 @@ impl Settings {
             state.color_scheme = defaults.color_scheme;
             state.link_previews = defaults.link_previews;
             state.file_uploader = defaults.file_uploader;
+            state.spellcheck = defaults.spellcheck;
         });
+        crate::spellcheck::Spellcheck::remove_all(cx);
         crate::shell::hotkeys::save(Default::default(), cx);
         apply_theme(
             defaults.theme_mode,

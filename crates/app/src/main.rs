@@ -6,6 +6,7 @@ mod assets;
 mod backup_extras;
 mod chat;
 mod dialogs;
+mod download;
 mod images;
 mod link_previews;
 mod runtime;
@@ -14,6 +15,7 @@ mod screenshots;
 mod session;
 mod settings;
 mod shell;
+mod spellcheck;
 mod theme;
 mod ui;
 mod ui_state;
@@ -43,6 +45,7 @@ fn main() -> anyhow::Result<()> {
             tracing::error!(%error, "failed to load bundled fonts");
         }
         let ui_state = UiPrefs::init(UiStateStore::new(runtime::config_dir()), cx);
+        spellcheck::init(runtime::config_dir().join("dictionaries"), cx);
         shell::hotkeys::bind_keys(cx);
         updates::init(cx);
         theme::apply_theme(

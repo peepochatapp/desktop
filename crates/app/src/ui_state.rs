@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::link_previews::LinkPreviewSettings;
 use crate::session::write_private_atomic;
+use crate::spellcheck::SpellcheckSettings;
 use crate::theme::{ColorScheme, ThemeMode};
 use crate::uploads::UploaderSettings;
 
@@ -40,6 +41,7 @@ pub struct UiState {
     pub emote_tooltip_details: bool,
     pub link_previews: LinkPreviewSettings,
     pub file_uploader: UploaderSettings,
+    pub spellcheck: SpellcheckSettings,
 }
 
 fn deserialize_keybindings<'de, D: serde::Deserializer<'de>>(
@@ -80,6 +82,7 @@ impl Default for UiState {
             emote_tooltip_details: false,
             link_previews: LinkPreviewSettings::default(),
             file_uploader: UploaderSettings::default(),
+            spellcheck: SpellcheckSettings::default(),
         }
     }
 }
@@ -218,6 +221,10 @@ mod tests {
                 link: "{url}".into(),
                 deletion_link: "{delete}".into(),
             },
+            spellcheck: SpellcheckSettings {
+                enabled: false,
+                words: ["zorp".to_owned()].into(),
+            },
         };
         store.save(&state).expect("save");
         assert_eq!(store.load(), state);
@@ -242,5 +249,6 @@ mod tests {
         assert_eq!(partial.link_previews, LinkPreviewSettings::default());
         assert!(!partial.link_previews.enabled);
         assert_eq!(partial.file_uploader, UploaderSettings::default());
+        assert_eq!(partial.spellcheck, SpellcheckSettings::default());
     }
 }

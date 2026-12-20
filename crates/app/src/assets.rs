@@ -86,6 +86,7 @@ gpui_kit::assets::icon_assets!(
         ShieldAlert,
         ShieldCheck,
         SlidersHorizontal,
+        SpellCheck,
         Sword,
         Trash,
         Type,
