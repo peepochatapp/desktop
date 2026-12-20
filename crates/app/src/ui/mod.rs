@@ -2,6 +2,7 @@ pub mod button;
 pub mod layers;
 pub mod menu;
 pub mod motion;
+pub mod scroll;
 pub mod slider;
 pub mod spinner;
 pub mod switch;

@@ -1,8 +1,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::animation::ease_out_cubic;
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
     RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas,
@@ -16,6 +17,105 @@ use crate::ui::text::{ShadcnRadius, TailwindText};
 
 pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type TriggerBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Open,
+    Closing(f32),
+}
+
+impl Phase {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    pub fn opacity(self) -> f32 {
+        match self {
+            Self::Open => 1.,
+            Self::Closing(opacity) => opacity.clamp(0., 1.),
+        }
+    }
+}
+
+pub struct Dismissible<T> {
+    open: Option<T>,
+    closing: Option<(T, Instant)>,
+}
+
+impl<T> Default for Dismissible<T> {
+    fn default() -> Self {
+        Self {
+            open: None,
+            closing: None,
+        }
+    }
+}
+
+impl<T> Dismissible<T> {
+    pub fn get(&self) -> Option<&T> {
+        self.open.as_ref()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub fn open(&mut self, value: T) {
+        self.closing = None;
+        self.open = Some(value);
+    }
+
+    pub fn clear(&mut self) {
+        self.open = None;
+        self.closing = None;
+    }
+
+    pub fn close(&mut self, cx: &App) -> bool {
+        let Some(value) = self.open.take() else {
+            return false;
+        };
+        self.closing = (!cx.reduce_motion()).then(|| (value, cx.background_executor().now()));
+        true
+    }
+
+    pub fn set(&mut self, value: Option<T>, cx: &App) {
+        match value {
+            Some(value) => self.open(value),
+            None => {
+                self.close(cx);
+            }
+        }
+    }
+
+    pub fn visible(&self, window: &Window, cx: &App) -> Option<(&T, Phase)> {
+        let visible = self.phase(cx);
+        if visible.is_some_and(|(_, phase)| !phase.is_open()) {
+            window.request_animation_frame();
+        }
+        visible
+    }
+
+    fn phase(&self, cx: &App) -> Option<(&T, Phase)> {
+        if let Some(value) = &self.open {
+            return Some((value, Phase::Open));
+        }
+        let (value, closed_at) = self.closing.as_ref()?;
+        let progress = closing_progress(*closed_at, cx)?;
+        Some((value, Phase::Closing(1. - ease_out_cubic(progress))))
+    }
+}
+
+fn closing_progress(closed_at: Instant, cx: &App) -> Option<f32> {
+    if cx.reduce_motion() {
+        return None;
+    }
+    let elapsed = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(closed_at);
+    let progress = elapsed.as_secs_f32() / motion::MENU_EXIT_DURATION.as_secs_f32();
+    (progress < 1.).then_some(progress)
+}
 
 pub fn capture_bounds(target: TriggerBounds) -> impl IntoElement {
     canvas(
@@ -103,6 +203,7 @@ pub struct Menu {
     width: Pixels,
     on_dismiss: MenuAction,
     trigger: Option<Bounds<Pixels>>,
+    phase: Phase,
 }
 
 impl Menu {
@@ -116,7 +217,13 @@ impl Menu {
             width: px(192.),
             on_dismiss: Rc::new(on_dismiss),
             trigger: None,
+            phase: Phase::Open,
         }
+    }
+
+    pub fn phase(mut self, phase: Phase) -> Self {
+        self.phase = phase;
+        self
     }
 
     pub fn width(mut self, width: Pixels) -> Self {
@@ -143,9 +250,11 @@ impl Menu {
         let palette = *cx.palette();
         let dismiss = self.on_dismiss.clone();
         let trigger = self.trigger;
+        let open = self.phase.is_open();
         let mut panel = div()
             .id(self.id.clone())
-            .occlude()
+            .when(open, |this| this.occlude())
+            .opacity(self.phase.opacity())
             .w(self.width)
             .max_h(px(480.))
             .overflow_y_scroll()
@@ -158,15 +267,19 @@ impl Menu {
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
             .shadow_md()
-            .on_mouse_down_out(move |event, window, cx| {
-                if !trigger.is_some_and(|bounds| bounds.contains(&event.position)) {
-                    dismiss(window, cx);
-                }
+            .when(open, |this| {
+                this.on_mouse_down_out(move |event, window, cx| {
+                    if !trigger.is_some_and(|bounds| bounds.contains(&event.position)) {
+                        dismiss(window, cx);
+                    }
+                })
             });
         for (index, entry) in self.entries.into_iter().enumerate() {
             let id = SharedString::from(format!("{}-{index}", self.id));
             panel = match entry {
-                MenuEntry::Item(item) => panel.child(render_item(id, item, &self.on_dismiss, cx)),
+                MenuEntry::Item(item) => {
+                    panel.child(render_item(id, item, open, &self.on_dismiss, cx))
+                }
                 MenuEntry::Label(label) => panel.child(
                     div()
                         .px_1p5()
@@ -176,9 +289,14 @@ impl Menu {
                         .text_color(palette.muted_foreground)
                         .child(label),
                 ),
-                MenuEntry::Checkbox(item, checked) => {
-                    panel.child(render_checkbox(id, item, checked, &self.on_dismiss, cx))
-                }
+                MenuEntry::Checkbox(item, checked) => panel.child(render_checkbox(
+                    id,
+                    item,
+                    checked,
+                    open,
+                    &self.on_dismiss,
+                    cx,
+                )),
                 MenuEntry::Separator => {
                     panel.child(div().mx_neg_1().my_1().h_px().bg(palette.border))
                 }
@@ -188,7 +306,13 @@ impl Menu {
     }
 }
 
-fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App) -> AnyElement {
+fn render_item(
+    id: SharedString,
+    item: MenuItem,
+    open: bool,
+    dismiss: &MenuAction,
+    cx: &App,
+) -> AnyElement {
     let palette = *cx.palette();
     let color = if item.destructive {
         palette.destructive
@@ -204,9 +328,8 @@ fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App)
     };
     let on_select = item.on_select.clone();
     let dismiss = dismiss.clone();
-    div()
+    let row = div()
         .id(id)
-        .test_support()
         .flex()
         .items_center()
         .gap_1p5()
@@ -218,24 +341,31 @@ fn render_item(id: SharedString, item: MenuItem, dismiss: &MenuAction, cx: &App)
         .when(item.disabled, |this| this.opacity(0.5))
         .when(!item.disabled, |this| {
             this.hover(move |style| style.bg(hover))
-                .on_click(move |_, window, cx| {
-                    dismiss(window, cx);
-                    on_select(window, cx);
-                })
+        })
+        .when(open && !item.disabled, |this| {
+            this.on_click(move |_, window, cx| {
+                dismiss(window, cx);
+                on_select(window, cx);
+            })
         })
         .when_some(item.icon, |this, icon| {
             this.child(lucide(icon).size(px(16.)).flex_shrink_0().text_color(color))
         })
         .children(item.leading)
         .child(div().flex_1().min_w_0().truncate().child(item.label))
-        .children(item.trailing)
-        .into_any_element()
+        .children(item.trailing);
+    if open {
+        row.test_support().into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 fn render_checkbox(
     id: SharedString,
     item: MenuItem,
     checked: bool,
+    open: bool,
     dismiss: &MenuAction,
     cx: &App,
 ) -> AnyElement {
@@ -279,9 +409,11 @@ fn render_checkbox(
         .tw_text_sm()
         .text_color(palette.popover_foreground)
         .hover(move |style| style.bg(hover))
-        .on_click(move |_, window, cx| {
-            dismiss(window, cx);
-            on_select(window, cx);
+        .when(open, |this| {
+            this.on_click(move |_, window, cx| {
+                dismiss(window, cx);
+                on_select(window, cx);
+            })
         })
         .child(check)
         .child(div().min_w_0().truncate().child(item.label))
@@ -289,7 +421,15 @@ fn render_checkbox(
 }
 
 pub fn popup_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
-    popup(position, anchor, motion::MENU_DURATION, content, None)
+    deferred(
+        anchored()
+            .position(position)
+            .anchor(anchor)
+            .snap_to_window_with_margin(px(8.))
+            .child(div().py_1().child(content)),
+    )
+    .with_priority(crate::ui::layers::POPUP)
+    .into_any_element()
 }
 
 pub fn popover_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {
@@ -366,5 +506,58 @@ impl RenderOnce for Entrance {
             .top(entrance.offset_y)
             .opacity(entrance.opacity)
             .child(self.content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    fn phase(menu: &Dismissible<u32>, cx: &mut TestAppContext) -> Option<(u32, Phase)> {
+        cx.update(|cx| menu.phase(cx).map(|(value, phase)| (*value, phase)))
+    }
+
+    #[gpui_kit::test]
+    fn closed_menus_fade_out_before_disappearing(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let mut menu = Dismissible::default();
+        assert!(!cx.update(|cx| menu.close(cx)));
+        assert_eq!(phase(&menu, cx), None);
+
+        menu.open(1);
+        assert_eq!(phase(&menu, cx), Some((1, Phase::Open)));
+        assert!(cx.update(|cx| menu.close(cx)));
+        assert!(menu.get().is_none());
+        assert_eq!(phase(&menu, cx), Some((1, Phase::Closing(1.))));
+
+        executor.advance_clock(motion::MENU_EXIT_DURATION / 2);
+        let Some((1, Phase::Closing(opacity))) = phase(&menu, cx) else {
+            panic!("expected the menu to be fading out");
+        };
+        assert!(opacity > 0. && opacity < 1.);
+
+        executor.advance_clock(motion::MENU_EXIT_DURATION);
+        assert_eq!(phase(&menu, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn opening_replaces_a_fading_menu_immediately(cx: &mut TestAppContext) {
+        let mut menu = Dismissible::default();
+        menu.open(1);
+        cx.update(|cx| menu.close(cx));
+        menu.open(2);
+        assert_eq!(phase(&menu, cx), Some((2, Phase::Open)));
+        menu.clear();
+        assert_eq!(phase(&menu, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn reduced_motion_skips_the_fade(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut menu = Dismissible::default();
+        menu.open(1);
+        assert!(cx.update(|cx| menu.close(cx)));
+        assert_eq!(phase(&menu, cx), None);
     }
 }

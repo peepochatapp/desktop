@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::base::Placement;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, list, prelude::FluentBuilder, px, svg,
+    ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, list, prelude::FluentBuilder, px, svg,
 };
 use peepochat_emotes::picker::{
     EmotePickerPlatform, default_picker_selection, emote_picker_cell_width_px,
@@ -21,6 +22,8 @@ use crate::images::remote_image;
 use crate::session::{Room, Session};
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::menu::{self, TriggerBounds};
+use crate::ui::motion;
+use crate::ui::scroll::vertical_scrollbar;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
@@ -34,6 +37,15 @@ const ROW_GAP: u32 = 4;
 const ROW_HEIGHT: f32 = 36.;
 const IMAGE_HEIGHT: f32 = 28.;
 const SEARCH_LIMIT: usize = 96;
+const SWITCH_DURATION: Duration = Duration::from_millis(180);
+const SWITCH_SLIDE: f32 = 12.;
+const TAB_INDICATOR_INSET: f32 = 8.;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Switch {
+    Platform(f32),
+    Category,
+}
 
 pub enum EmotePickerEvent {
     Pick(String),
@@ -56,6 +68,9 @@ pub struct EmotePicker {
     rows: Vec<Vec<Arc<CatalogEmote>>>,
     list: ListState,
     trigger: TriggerBounds,
+    switch: Option<Switch>,
+    switch_generation: usize,
+    nav_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,6 +180,9 @@ impl EmotePicker {
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             trigger,
+            switch: None,
+            switch_generation: 0,
+            nav_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         picker.rebuild(true, cx);
@@ -246,6 +264,16 @@ impl EmotePicker {
         if self.platform == Some(provider) {
             return;
         }
+        let index = |id: Option<EmoteProvider>| {
+            self.platforms
+                .iter()
+                .position(|platform| Some(platform.id) == id)
+        };
+        let direction = match (index(self.platform), index(Some(provider))) {
+            (Some(from), Some(to)) if to < from => -1.,
+            _ => 1.,
+        };
+        self.begin_switch(Switch::Platform(direction));
         self.platform = Some(provider);
         self.category.clear();
         self.chosen = true;
@@ -256,9 +284,38 @@ impl EmotePicker {
         if self.category == category {
             return;
         }
+        self.begin_switch(Switch::Category);
         self.category = category;
         self.chosen = true;
         self.rebuild(true, cx);
+    }
+
+    fn begin_switch(&mut self, switch: Switch) {
+        self.switch = Some(switch);
+        self.switch_generation += 1;
+    }
+
+    fn switch_offset(
+        &self,
+        moves: impl Fn(Switch) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (f32, Pixels, Pixels) {
+        let Some(switch) = self.switch.filter(|switch| moves(*switch)) else {
+            return (1., Pixels::ZERO, Pixels::ZERO);
+        };
+        let progress = motion::presence_progress(motion::presence(
+            gpui_kit::ElementId::from(("emote-picker-switch", self.switch_generation)),
+            true,
+            motion::tailwind(SWITCH_DURATION),
+            window,
+            cx,
+        ));
+        let remaining = px(SWITCH_SLIDE) * (1. - progress);
+        match switch {
+            Switch::Platform(direction) => (progress, remaining * direction, Pixels::ZERO),
+            Switch::Category => (progress, Pixels::ZERO, remaining * 0.5),
+        }
     }
 
     fn pick_first(&mut self, cx: &mut Context<Self>) {
@@ -340,9 +397,15 @@ impl EmotePicker {
         row.into_any_element()
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
+        let count = self.platforms.len().max(1) as f32;
+        let active_index = self
+            .platforms
+            .iter()
+            .position(|platform| Some(platform.id) == self.platform);
         let mut tabs = div()
+            .relative()
             .h(px(TABS_HEIGHT))
             .flex_shrink_0()
             .flex()
@@ -351,12 +414,24 @@ impl EmotePicker {
         for platform in self.platforms.iter() {
             let provider = platform.id;
             let active = self.platform == Some(provider);
+            let id = SharedString::from(format!("picker-tab-{}", provider.label()));
+            let color = motion::color(
+                gpui_kit::ElementId::NamedChild(
+                    std::sync::Arc::new(id.clone().into()),
+                    "color".into(),
+                ),
+                if active {
+                    palette.foreground
+                } else {
+                    palette.muted_foreground
+                },
+                motion::colors(),
+                window,
+                cx,
+            );
             tabs = tabs.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "picker-tab-{}",
-                        provider.label()
-                    )))
+                    .id(id)
                     .relative()
                     .flex_1()
                     .min_w_0()
@@ -367,11 +442,7 @@ impl EmotePicker {
                     .gap_1p5()
                     .px_2()
                     .cursor_pointer()
-                    .text_color(if active {
-                        palette.foreground
-                    } else {
-                        palette.muted_foreground
-                    })
+                    .text_color(color)
                     .hover(move |style| style.text_color(palette.foreground))
                     .on_click(
                         cx.listener(move |picker, _, _, cx| picker.select_platform(provider, cx)),
@@ -381,11 +452,7 @@ impl EmotePicker {
                             .path(provider_icon(provider))
                             .size(px(16.))
                             .flex_shrink_0()
-                            .text_color(if active {
-                                palette.foreground
-                            } else {
-                                palette.muted_foreground
-                            }),
+                            .text_color(color),
                     )
                     .child(
                         div()
@@ -394,49 +461,68 @@ impl EmotePicker {
                             .line_height(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(platform.label),
-                    )
-                    .when(active, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(8.))
-                                .right(px(8.))
-                                .bottom_0()
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(palette.primary),
-                        )
-                    }),
+                    ),
+            );
+        }
+        if let Some(index) = active_index {
+            let position = motion::value(
+                "picker-tab-indicator",
+                index as f32,
+                motion::tailwind(SWITCH_DURATION),
+                window,
+                cx,
+            );
+            tabs = tabs.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(gpui_kit::relative(position / count))
+                    .w(gpui_kit::relative(1. / count))
+                    .px(px(TAB_INDICATOR_INSET))
+                    .child(div().w_full().h(px(2.)).rounded_full().bg(palette.primary)),
             );
         }
         tabs.into_any_element()
     }
 
-    fn render_nav(&self, platform: &EmotePickerPlatform, cx: &mut Context<Self>) -> AnyElement {
+    fn render_nav(
+        &self,
+        platform: &EmotePickerPlatform,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.palette();
-        let mut nav = div()
-            .id("picker-categories")
-            .w(px(NAV_WIDTH))
-            .h_full()
-            .flex_shrink_0()
+        let (opacity, _, _) =
+            self.switch_offset(|switch| matches!(switch, Switch::Platform(_)), window, cx);
+        let mut items = div()
+            .w_full()
             .flex()
             .flex_col()
             .items_center()
             .gap_1()
-            .py_1p5()
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(palette.border.opacity(0.8));
+            .opacity(opacity);
         for category in &platform.categories {
             let active = category.id == self.category;
             let id = category.id.clone();
             let label = SharedString::from(category.label.clone());
-            nav = nav.child(
+            let element_id = SharedString::from(format!("picker-category-{}", category.id));
+            let ring = motion::color(
+                gpui_kit::ElementId::NamedChild(
+                    std::sync::Arc::new(element_id.clone().into()),
+                    "ring".into(),
+                ),
+                if active {
+                    palette.primary
+                } else {
+                    gpui_kit::transparent_black()
+                },
+                motion::colors(),
+                window,
+                cx,
+            );
+            items = items.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "picker-category-{}",
-                        category.id
-                    )))
+                    .id(element_id)
                     .size(px(32.))
                     .flex_shrink_0()
                     .flex()
@@ -444,15 +530,11 @@ impl EmotePicker {
                     .justify_center()
                     .rounded_full()
                     .border_2()
+                    .border_color(ring)
                     .cursor_pointer()
-                    .map(|this| {
-                        if active {
-                            this.border_color(palette.primary)
-                        } else {
-                            this.border_color(gpui_kit::transparent_black())
-                                .opacity(0.75)
-                                .hover(move |style| style.border_color(palette.border).opacity(1.))
-                        }
+                    .when(!active, |this| {
+                        this.opacity(0.75)
+                            .hover(move |style| style.border_color(palette.border).opacity(1.))
                     })
                     .app_tooltip(
                         Tooltip::text(label)
@@ -470,15 +552,30 @@ impl EmotePicker {
                     )),
             );
         }
-        nav.into_any_element()
+        div()
+            .id("picker-categories")
+            .w(px(NAV_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .py_1p5()
+            .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
+            .border_r_1()
+            .border_color(palette.border.opacity(0.8))
+            .child(items)
+            .child(vertical_scrollbar(
+                "picker-categories-scrollbar",
+                &self.nav_scroll,
+            ))
+            .into_any_element()
     }
 
-    fn render_grid(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_grid(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
-        if self.rows.is_empty() {
-            return div()
-                .flex_1()
-                .min_w_0()
+        let (opacity, x, y) = self.switch_offset(|_| true, window, cx);
+        let content = if self.rows.is_empty() {
+            div()
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -486,18 +583,30 @@ impl EmotePicker {
                 .tw_text_xs()
                 .text_color(palette.muted_foreground)
                 .child("None available.")
-                .into_any_element();
-        }
-        list(
-            self.list.clone(),
-            cx.processor(|picker, index, window, cx| {
-                picker.render_row(index, window.scale_factor(), cx)
-            }),
-        )
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .child(
+                    list(
+                        self.list.clone(),
+                        cx.processor(|picker, index, window, cx| {
+                            picker.render_row(index, window.scale_factor(), cx)
+                        }),
+                    )
+                    .size_full(),
+                )
+                .child(vertical_scrollbar("picker-grid-scrollbar", &self.list))
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .left(x)
+            .top(y)
+            .opacity(opacity)
+            .child(content)
+            .into_any_element()
     }
 
     fn render_message(&self, message: &'static str, cx: &mut Context<Self>) -> AnyElement {
@@ -517,14 +626,14 @@ impl EmotePicker {
 }
 
 impl Render for EmotePicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         let body = if !self.query.is_empty() {
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_grid(cx))
+                .child(self.render_grid(window, cx))
                 .into_any_element()
         } else if self.platforms.is_empty() {
             self.render_message("Emotes load after the channel connects.", cx)
@@ -538,14 +647,14 @@ impl Render for EmotePicker {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.render_tabs(cx))
+                .child(self.render_tabs(window, cx))
                 .children(active.map(|platform| {
                     div()
                         .flex_1()
                         .min_h_0()
                         .flex()
-                        .child(self.render_nav(platform, cx))
-                        .child(self.render_grid(cx))
+                        .child(self.render_nav(platform, window, cx))
+                        .child(self.render_grid(window, cx))
                 }))
                 .into_any_element()
         };

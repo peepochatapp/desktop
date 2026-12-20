@@ -113,6 +113,7 @@ impl WindowFrame {
             .text_color(palette.popover_foreground)
             .font_family(UI_FONT_FAMILY)
             .line_height(relative(1.5))
+            .child(crate::ui::scroll::smooth_wheel())
             .child(
                 TitleBar::new()
                     .h(px(36.))
@@ -701,6 +702,8 @@ pub(crate) mod tests {
         view.run_until_parked();
         click(&mut view, "select-pings");
         view.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::ui::motion::POPOVER_DURATION);
         for width in [480., 640., 639., 980., 480.] {
             cx.simulate_window_resize(main, size(px(width), px(360.)));
             view.run_until_parked();

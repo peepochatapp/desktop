@@ -11,7 +11,7 @@ use super::{SecondaryWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
-use crate::ui::menu::{Menu, MenuItem, capture_bounds, popup_at};
+use crate::ui::menu::{Menu, MenuItem, Phase, capture_bounds, popup_at};
 use crate::ui::text::ShadcnRadius;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::updates::Status;
@@ -88,7 +88,7 @@ impl Workspace {
     fn render_logo_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let bounds = self.logo_bounds.clone();
-        let open = matches!(self.menu, Some(WorkspaceMenu::App));
+        let open = matches!(self.menu.get(), Some(WorkspaceMenu::App));
         surface("app-menu-button")
             .colors(
                 if open {
@@ -111,7 +111,7 @@ impl Workspace {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                if matches!(workspace.menu, Some(WorkspaceMenu::App)) {
+                if matches!(workspace.menu.get(), Some(WorkspaceMenu::App)) {
                     workspace.close_menu(cx);
                 } else {
                     workspace.set_menu(Some(WorkspaceMenu::App), cx);
@@ -176,7 +176,7 @@ impl Workspace {
         let bell = icon_button(
             "notifications",
             if dnd { "bell-off" } else { "bell" },
-            matches!(self.menu, Some(WorkspaceMenu::Notifications)),
+            matches!(self.menu.get(), Some(WorkspaceMenu::Notifications)),
             cx,
         )
         .relative()
@@ -312,7 +312,11 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn render_app_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_app_menu(
+        &self,
+        phase: Phase,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let anchor = self.logo_bounds.get()?;
         let weak = cx.weak_entity();
         let dismiss = {
@@ -351,6 +355,7 @@ impl Workspace {
         let with_hint =
             |item, action: &dyn gpui_kit::Action| self.hint_keys().menu_item(item, action, cx);
         let menu = Menu::new("app-menu", dismiss)
+            .phase(phase)
             .width(px(208.))
             .trigger(anchor)
             .entry(about)

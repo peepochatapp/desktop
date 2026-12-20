@@ -29,6 +29,12 @@ fn item_ptr(item: &TimelineItem) -> usize {
     }
 }
 
+pub(super) enum ResultMenu {
+    Emote(crate::chat::emote_card::EmoteMenu),
+    Link(crate::chat::link_menu::LinkMenu),
+    Timeout(Timeout),
+}
+
 pub(super) struct Timeout {
     channel: String,
     message: Arc<ChatMessage>,
@@ -37,49 +43,28 @@ pub(super) struct Timeout {
 }
 
 impl Search {
-    pub(super) fn result_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if let Some(menu) = &self.emote_menu {
-            let weak = cx.weak_entity();
-            return Some(menu.render(
-                &self.session,
-                move |_, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.emote_menu = None;
-                        cx.notify();
-                    });
-                },
-                cx,
-            ));
-        }
-        if let Some(menu) = &self.link_menu {
-            let weak = cx.weak_entity();
-            return Some(menu.render(
-                &self.session,
-                move |_, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.link_menu = None;
-                        cx.notify();
-                    });
-                },
-                cx,
-            ));
-        }
-        let timeout = self.timeout.as_ref()?;
+    pub(super) fn result_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let (menu, phase) = self.menu.visible(window, cx)?;
         let weak = cx.weak_entity();
-        Some(ChatPane::timeout_menu(
-            &self.session,
-            &timeout.channel,
-            &timeout.message,
-            timeout.position,
-            timeout.trigger,
-            move |_, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.timeout = None;
-                    cx.notify();
-                });
-            },
-            cx,
-        ))
+        let dismiss = move |_: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |view, cx| {
+                view.menu.close(cx);
+                cx.notify();
+            });
+        };
+        Some(match menu {
+            ResultMenu::Emote(menu) => menu.render(&self.session, phase, dismiss, cx),
+            ResultMenu::Link(menu) => menu.render(&self.session, phase, dismiss, cx),
+            ResultMenu::Timeout(timeout) => ChatPane::timeout_menu(
+                &self.session,
+                &timeout.channel,
+                &timeout.message,
+                timeout.position,
+                timeout.trigger,
+                crate::ui::menu::Menu::new("timeout-menu", dismiss).phase(phase),
+                cx,
+            ),
+        })
     }
 
     fn cached_environment(&self, channel: &str, window: &Window, cx: &Context<Self>) -> CachedEnv {
@@ -168,18 +153,21 @@ impl Search {
         let timeout = Box::new(
             move |message: Arc<ChatMessage>, position, trigger, _: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |view, cx| {
-                    view.emote_menu = None;
-                    view.link_menu = None;
-                    let open = view
-                        .timeout
-                        .as_ref()
-                        .is_some_and(|menu| menu.channel == login && menu.message.id == message.id);
-                    view.timeout = (!open).then(|| Timeout {
-                        channel: login.clone(),
-                        message,
-                        position,
-                        trigger,
-                    });
+                    let open = matches!(
+                        view.menu.get(),
+                        Some(ResultMenu::Timeout(menu))
+                            if menu.channel == login && menu.message.id == message.id
+                    );
+                    if open {
+                        view.menu.close(cx);
+                    } else {
+                        view.menu.open(ResultMenu::Timeout(Timeout {
+                            channel: login.clone(),
+                            message,
+                            position,
+                            trigger,
+                        }));
+                    }
                     cx.notify();
                 });
             },
@@ -188,12 +176,10 @@ impl Search {
         let emote: crate::chat::emote_card::EmoteHandler =
             Box::new(move |menu, button, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    view.timeout = None;
-                    view.link_menu = None;
                     if button == gpui_kit::MouseButton::Right {
-                        view.emote_menu = Some(menu);
+                        view.menu.open(ResultMenu::Emote(menu));
                     } else {
-                        view.emote_menu = None;
+                        view.menu.close(cx);
                         menu.open(&view.session, window, cx);
                     }
                     cx.notify();
@@ -202,9 +188,7 @@ impl Search {
         let weak = cx.weak_entity();
         let link_menu: crate::chat::link_menu::LinkHandler = Box::new(move |menu, _, cx| {
             let _ = weak.update(cx, |view, cx| {
-                view.timeout = None;
-                view.emote_menu = None;
-                view.link_menu = Some(menu);
+                view.menu.open(ResultMenu::Link(menu));
                 cx.notify();
             });
         });

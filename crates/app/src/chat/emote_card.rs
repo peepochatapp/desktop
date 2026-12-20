@@ -20,7 +20,7 @@ use super::user_card::{action_button, action_footer, action_group, card_pin};
 use crate::images::{copy_image, remote_image};
 use crate::session::{NoticeLevel, Session};
 use crate::theme::ActivePalette;
-use crate::ui::menu::{Menu, MenuItem, popup_at};
+use crate::ui::menu::{Dismissible, Menu, MenuItem, Phase, popup_at};
 use crate::ui::slider::Slider;
 use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
@@ -222,6 +222,7 @@ impl EmoteMenu {
     pub fn render<T: 'static>(
         &self,
         session: &Entity<Session>,
+        phase: Phase,
         dismiss: impl Fn(&mut Window, &mut App) + 'static,
         cx: &Context<T>,
     ) -> AnyElement {
@@ -229,12 +230,15 @@ impl EmoteMenu {
         let position = self.position;
         let weak = cx.weak_entity();
         let owner_session = session.clone();
-        let menu = Menu::new("emote-menu", dismiss).width(px(212.)).entry(
-            MenuItem::new("View emote card", move |window, cx| {
-                let _ = weak.update(cx, |_, cx| menu_target.open(&owner_session, window, cx));
-            })
-            .icon("id-card"),
-        );
+        let menu = Menu::new("emote-menu", dismiss)
+            .phase(phase)
+            .width(px(212.))
+            .entry(
+                MenuItem::new("View emote card", move |window, cx| {
+                    let _ = weak.update(cx, |_, cx| menu_target.open(&owner_session, window, cx));
+                })
+                .icon("id-card"),
+            );
         self.target.actions(
             menu,
             position,
@@ -299,7 +303,7 @@ impl Target {
 struct EmoteCard {
     frame: WindowFrame,
     session: gpui_kit::WeakEntity<Session>,
-    menu: Option<Point<Pixels>>,
+    menu: Dismissible<Point<Pixels>>,
     focus: FocusHandle,
     pinned: bool,
     dark: bool,
@@ -329,7 +333,7 @@ impl EmoteCard {
         let subscriptions = vec![
             cx.observe_window_activation(window, |card, window, cx| {
                 if !window.is_window_active() {
-                    card.menu = None;
+                    card.menu.close(cx);
                     if !card.pinned {
                         window.remove_window();
                     }
@@ -404,7 +408,7 @@ impl EmoteCard {
         window.set_window_title(&target.code);
         Self {
             session,
-            menu: None,
+            menu: Dismissible::default(),
             frame,
             focus,
             pinned: false,
@@ -485,7 +489,7 @@ impl EmoteCard {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|card, event: &gpui_kit::MouseDownEvent, _, cx| {
-                            card.menu = Some(event.position);
+                            card.menu.open(event.position);
                             cx.notify();
                         }),
                     )
@@ -533,8 +537,9 @@ impl EmoteCard {
 }
 
 impl Render for EmoteCard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
+        let scroll = crate::ui::scroll::scroll_handle("emote-body-scroll", window, cx);
         let pin = card_pin(self.pinned, "emote", cx).on_click(cx.listener(|card, _, _, cx| {
             card.pinned = !card.pinned;
             cx.notify();
@@ -602,7 +607,7 @@ impl Render for EmoteCard {
                 cx.listener(|card, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
-                        if card.menu.take().is_some() {
+                        if card.menu.close(cx) {
                             cx.notify();
                         } else {
                             window.remove_window();
@@ -612,51 +617,64 @@ impl Render for EmoteCard {
             )
             .child(
                 div()
-                    .on_children_prepainted(move |children, window, cx| {
-                        let Some(content) = children.first() else {
-                            return;
-                        };
-                        let desired =
-                            (content.size.height + px(TITLE_BAR_HEIGHT + FOOTER_HEIGHT)).ceil();
-                        if height.replace(Some(desired)) == Some(desired)
-                            || window.is_maximized()
-                            || window.is_fullscreen()
-                        {
-                            return;
-                        }
-                        window.defer(cx, move |window, cx| {
-                            let mut bounds = window.bounds();
-                            let limit = window
-                                .display(cx)
-                                .map_or(desired, |d| d.visible_bounds().bottom() - bounds.top());
-                            let next = desired.min(limit.max(bounds.size.height));
-                            if bounds.size.height != next {
-                                bounds.size.height = next;
-                                window.resize(bounds.size);
-                            }
-                        });
-                    })
                     .id("emote-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .flex()
                     .flex_col()
-                    .child(body),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .on_children_prepainted(move |children, window, cx| {
+                                let Some(content) = children.first() else {
+                                    return;
+                                };
+                                let desired = (content.size.height
+                                    + px(TITLE_BAR_HEIGHT + FOOTER_HEIGHT))
+                                .ceil();
+                                if height.replace(Some(desired)) == Some(desired)
+                                    || window.is_maximized()
+                                    || window.is_fullscreen()
+                                {
+                                    return;
+                                }
+                                window.defer(cx, move |window, cx| {
+                                    let mut bounds = window.bounds();
+                                    let limit = window.display(cx).map_or(desired, |d| {
+                                        d.visible_bounds().bottom() - bounds.top()
+                                    });
+                                    let next = desired.min(limit.max(bounds.size.height));
+                                    if bounds.size.height != next {
+                                        bounds.size.height = next;
+                                        window.resize(bounds.size);
+                                    }
+                                });
+                            })
+                            .child(body),
+                    )
+                    .child(crate::ui::scroll::vertical_scrollbar(
+                        "emote-body-scrollbar",
+                        &scroll,
+                    )),
             )
             .child(self.footer(cx))
-            .when_some(self.menu, |el, position| {
+            .when_some(self.menu.visible(window, cx), |el, (position, phase)| {
                 let weak = cx.weak_entity();
                 let menu = Menu::new("preview-actions", move |_, cx| {
                     let _ = weak.update(cx, |card, cx| {
-                        card.menu = None;
+                        card.menu.close(cx);
                         cx.notify();
                     });
                 })
+                .phase(phase)
                 .width(px(212.));
                 el.child(target.actions(
                     menu,
-                    position,
+                    *position,
                     target.image_url(self.dark),
                     self.session.clone(),
                     cx,

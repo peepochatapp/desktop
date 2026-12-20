@@ -10,6 +10,7 @@ pub const COLORS_DURATION: Duration = Duration::from_millis(150);
 pub const MENU_DURATION: Duration = Duration::from_millis(100);
 pub const POPOVER_DURATION: Duration = Duration::from_millis(150);
 pub const DIALOG_DURATION: Duration = Duration::from_millis(100);
+pub const MENU_EXIT_DURATION: Duration = Duration::from_millis(150);
 pub const SLIDE_DISTANCE: Pixels = px(8.);
 
 pub fn tailwind(duration: Duration) -> Transition {

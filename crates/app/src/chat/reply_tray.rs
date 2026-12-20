@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_irc::threads::{ReplyThread, ReplyThreadRoot, build_reply_thread, reply_in_thread};
@@ -14,6 +15,7 @@ use super::composer::Composer;
 use super::pane::visible_items;
 use super::row::{BodyModel, RowEnv, ThreadLine, build_chat_body, lucide};
 use crate::ui::button::surface;
+use crate::ui::scroll::vertical_scrollbar;
 use crate::ui::text::ShadcnRadius;
 
 const TRAY_MAX_HEIGHT: f32 = 296.;
@@ -84,7 +86,12 @@ impl ReplyTray {
             .is_some_and(|message| message.deleted_at.is_some())
     }
 
-    pub fn render(&self, env: &RowEnv, composer: &Entity<Composer>) -> AnyElement {
+    pub fn render(
+        &self,
+        env: &RowEnv,
+        composer: &Entity<Composer>,
+        scroll: &ScrollHandle,
+    ) -> AnyElement {
         let palette = env.palette;
         let thread = &self.thread;
         let target = thread.reply_target();
@@ -235,13 +242,15 @@ impl ReplyTray {
                             .id("reply-thread-lines")
                             .max_h(px(TRAY_MAX_HEIGHT))
                             .overflow_y_scroll()
+                            .track_scroll(scroll)
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .px_1p5()
                             .py_1p5()
                             .child(root)
-                            .children(replies),
+                            .children(replies)
+                            .child(vertical_scrollbar("reply-thread-scrollbar", scroll)),
                     ),
             )
             .into_any_element()

@@ -16,7 +16,9 @@ use crate::ui::motion;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 pub const BANNER_OFFSET: f32 = 28.;
+pub const BANNER_DURATION: Duration = Duration::from_millis(200);
 const BANNER_OVERLAP: f32 = 12.;
+const BANNER_SLIDE: f32 = 12.;
 const BANNER_LIFT: f32 = 6.;
 const MAX_FRAME_STEP: Duration = Duration::from_millis(50);
 const RING_SEGMENTS: usize = 64;
@@ -96,6 +98,8 @@ pub struct BannerProps {
     pub kind: BannerKind,
     pub hovered: bool,
     pub lift: f32,
+    pub presence: f32,
+    pub reveal: f32,
 }
 
 pub fn render_banner(
@@ -106,6 +110,8 @@ pub fn render_banner(
 ) -> AnyElement {
     let hovered = props.hovered;
     let lift = props.lift.clamp(0., 1.);
+    let presence = props.presence.clamp(0., 1.);
+    let reveal = props.reveal.clamp(0., 1.);
     let (icon, status) = match &props.kind {
         BannerKind::Notice { queue_count, .. } => (
             "info",
@@ -149,6 +155,7 @@ pub fn render_banner(
                 .min_h(px(BANNER_OFFSET - 2.))
                 .py(px(4.))
                 .flex_shrink_0()
+                .opacity(reveal)
                 .child(
                     lucide(icon)
                         .size(px(14.))
@@ -181,7 +188,8 @@ pub fn render_banner(
         .left_0()
         .right_0()
         .bottom_full()
-        .mb(px(-BANNER_OVERLAP))
+        .mb(px(-BANNER_OVERLAP - BANNER_SLIDE * (1. - presence)))
+        .opacity(presence)
         .pt(px(BANNER_LIFT * (1. - lift)))
         .pb(px((BANNER_LIFT + BANNER_OVERLAP) * lift))
         .on_hover(on_hover)
@@ -360,6 +368,8 @@ mod tests {
                         },
                         hovered,
                         lift: if hovered { 1. } else { 0. },
+                        presence: 1.,
+                        reveal: 1.,
                     },
                     &Palette::build(ColorScheme::ALL[0], true),
                     |_, _, _| {},

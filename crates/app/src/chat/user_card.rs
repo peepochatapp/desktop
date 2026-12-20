@@ -24,7 +24,7 @@ use crate::images::remote_image;
 use crate::runtime;
 use crate::session::{FollowKey, ModerationAction, Room, Session};
 use crate::theme::{ActivePalette, mono_font};
-use crate::ui::menu::{TriggerBounds, capture_bounds};
+use crate::ui::menu::{Dismissible, TriggerBounds, capture_bounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::windows::WindowFrame;
@@ -50,7 +50,7 @@ pub struct UserCard {
     followed_at: Option<DateTime<Utc>>,
     copied: Option<(&'static str, Task<()>)>,
     pending_profiles: u8,
-    menu_open: bool,
+    menu: Dismissible<()>,
     menu_trigger: TriggerBounds,
     moderation_pending: Option<ModerationAction>,
     block_pending: bool,
@@ -139,7 +139,7 @@ impl UserCard {
         let subscriptions = vec![
             cx.observe_window_activation(window, |card, window, cx| {
                 if !window.is_window_active() {
-                    card.menu_open = false;
+                    card.menu.close(cx);
                     if !card.pinned {
                         window.remove_window();
                     }
@@ -195,7 +195,7 @@ impl UserCard {
             followed_at: None,
             copied: None,
             pending_profiles: 2,
-            menu_open: false,
+            menu: Dismissible::default(),
             menu_trigger: TriggerBounds::default(),
             moderation_pending: None,
             block_pending: false,
@@ -206,7 +206,9 @@ impl UserCard {
     }
 
     pub(crate) fn toggle_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = !self.menu_open;
+        if !self.menu.close(cx) {
+            self.menu.open(());
+        }
         cx.notify();
     }
 
@@ -456,8 +458,8 @@ impl UserCard {
                 card_control(cx, "card-more", "ellipsis")
                     .cursor_pointer()
                     .hover(move |style| style.bg(palette.accent))
-                    .when(self.menu_open, |button| button.bg(palette.accent))
-                    .when(!self.menu_open, |button| {
+                    .when(self.menu.is_open(), |button| button.bg(palette.accent))
+                    .when(!self.menu.is_open(), |button| {
                         button.app_tooltip(Tooltip::text("More actions"))
                     })
                     .child(capture_bounds(self.menu_trigger.clone()))
@@ -594,11 +596,13 @@ impl Render for UserCard {
             Vec::new()
         };
         let timestamp_format = self.session.read(cx).config().chat.message_timestamp_format;
+        let scroll = crate::ui::scroll::scroll_handle("card-body-scroll", window, cx);
         let mut body = div()
             .id("card-body")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .flex()
             .flex_col()
             .gap_4()
@@ -669,8 +673,7 @@ impl Render for UserCard {
                 cx.listener(|card, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
-                        if card.menu_open {
-                            card.menu_open = false;
+                        if card.menu.close(cx) {
                             cx.notify();
                         } else {
                             window.remove_window();
@@ -679,9 +682,12 @@ impl Render for UserCard {
                 }),
             )
             .child(self.render_header(cx))
-            .child(body)
+            .child(body.child(crate::ui::scroll::vertical_scrollbar(
+                "card-body-scrollbar",
+                &scroll,
+            )))
             .children(self.render_moderation(cx))
-            .children(self.render_menu(cx))
+            .children(self.render_menu(window, cx))
     }
 }
 

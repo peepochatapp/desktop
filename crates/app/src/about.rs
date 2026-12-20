@@ -1,6 +1,6 @@
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ListState, MouseButton, ParentElement, Render,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ListState, MouseButton, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, img, linear_color_stop, linear_gradient,
     prelude::FluentBuilder, px, rgb,
 };
@@ -12,6 +12,7 @@ use crate::shell::Workspace;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant, button, icon_button, surface};
 use crate::ui::motion::mix;
+use crate::ui::scroll::{scroll_handle, vertical_scrollbar};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
@@ -86,7 +87,7 @@ impl About {
         }
     }
 
-    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_overview(&self, scroll: &ScrollHandle, cx: &mut Context<Self>) -> AnyElement {
         let p = *cx.palette();
         let header = div()
             .flex()
@@ -122,6 +123,7 @@ impl About {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(scroll)
             .tw_text_sm()
             .child(header)
             .child(
@@ -158,6 +160,7 @@ impl About {
                             ),
                     ),
             )
+            .child(vertical_scrollbar("about-scrollbar", scroll))
             .into_any_element()
     }
 }
@@ -480,7 +483,7 @@ fn services(cx: &App) -> AnyElement {
 }
 
 impl Render for About {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let back = self.page.parent().map(|_| {
             icon_button(
                 "about-back",
@@ -497,13 +500,22 @@ impl Render for About {
             .on_click(cx.listener(|about, _, window, cx| about.back(window, cx)))
             .into_any_element()
         });
+        let scroll_id: ElementId = match self.page {
+            Page::License(component) => (
+                "about-license-scroll",
+                std::ptr::from_ref(component) as usize,
+            )
+                .into(),
+            Page::Overview | Page::Licenses => "about-overview-scroll".into(),
+        };
+        let scroll = scroll_handle(scroll_id, window, cx);
         let page = match self.page {
-            Page::Overview => self.render_overview(cx),
+            Page::Overview => self.render_overview(&scroll, cx),
             Page::Licenses => {
                 let state = self.licenses.get_or_insert_with(licenses::list_state);
                 licenses::render_list(state, cx)
             }
-            Page::License(component) => licenses::render_license(component, cx),
+            Page::License(component) => licenses::render_license(component, &scroll, cx),
         };
         self.frame
             .render(back, cx)

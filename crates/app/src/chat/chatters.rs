@@ -18,7 +18,8 @@ use super::user_card::{user_links, user_safety};
 use crate::session::{Room, Session};
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
-use crate::ui::menu::{Menu, MenuItem, popup_at};
+use crate::ui::menu::{Dismissible, Menu, MenuItem, popup_at};
+use crate::ui::scroll::vertical_scrollbar;
 use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
@@ -79,7 +80,7 @@ pub(super) struct Chatters {
     recent: bool,
     rows: Vec<Row>,
     list: ListState,
-    menu: Option<(Point<Pixels>, Chatter)>,
+    menu: Dismissible<(Point<Pixels>, Chatter)>,
     pending: HashSet<String>,
     refresh: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -117,7 +118,7 @@ impl Chatters {
             }),
             cx.observe(&session, |view, _, cx| view.rebuild(false, cx)),
             cx.observe_window_activation(window, |view, window, cx| {
-                if !window.is_window_active() && view.menu.take().is_some() {
+                if !window.is_window_active() && view.menu.close(cx) {
                     cx.notify();
                 }
             }),
@@ -131,7 +132,7 @@ impl Chatters {
             recent: false,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            menu: None,
+            menu: Dismissible::default(),
             pending: HashSet::new(),
             refresh: None,
             _subscriptions: subscriptions,
@@ -157,7 +158,7 @@ impl Chatters {
             self.rows = next;
         }
         if reset {
-            self.menu = None;
+            self.menu.clear();
         }
         cx.notify();
     }
@@ -183,17 +184,18 @@ impl Chatters {
         .detach();
     }
 
-    fn render_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (position, chatter) = self.menu.as_ref()?;
+    fn render_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let ((position, chatter), phase) = self.menu.visible(window, cx)?;
         let weak = cx.weak_entity();
         let owner = self.owner.clone();
         let token = format!("@{}", mention_token(chatter));
         let menu = Menu::new("chatter-menu", move |_, cx| {
             let _ = weak.update(cx, |view, cx| {
-                view.menu = None;
+                view.menu.close(cx);
                 cx.notify();
             });
         })
+        .phase(phase)
         .width(px(208.))
         .entry(
             MenuItem::new("Mention user", move |_, cx| {
@@ -269,7 +271,7 @@ impl Chatters {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |view, event: &gpui_kit::MouseDownEvent, _, cx| {
-                            view.menu = Some((event.position, chatter.clone()));
+                            view.menu.open((event.position, chatter.clone()));
                             cx.notify();
                         }),
                     )
@@ -280,7 +282,7 @@ impl Chatters {
 }
 
 impl Render for Chatters {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         let loading = self.room.read(cx).recent_loading;
         let empty = if loading {
@@ -370,7 +372,7 @@ impl Render for Chatters {
                 cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
-                        if view.menu.take().is_some() {
+                        if view.menu.close(cx) {
                             cx.notify();
                         } else {
                             window.remove_window();
@@ -392,7 +394,10 @@ impl Render for Chatters {
                 )
             })
             .child(body)
-            .children(self.render_menu(cx))
+            .when(!self.rows.is_empty(), |el| {
+                el.child(vertical_scrollbar("chatters-scrollbar", &self.list))
+            })
+            .children(self.render_menu(window, cx))
     }
 }
 

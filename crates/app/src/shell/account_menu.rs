@@ -12,7 +12,7 @@ use crate::session::AuthState;
 use crate::settings::SettingsPage;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, Phase, capture_bounds, popup_at};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 const AVATAR_BUTTON: Pixels = px(28.);
@@ -33,7 +33,7 @@ impl Workspace {
         };
         let busy = matches!(session.auth(), AuthState::Validating);
         let expired = matches!(session.auth(), AuthState::Expired);
-        let open = matches!(self.menu, Some(WorkspaceMenu::Account));
+        let open = matches!(self.menu.get(), Some(WorkspaceMenu::Account));
         surface("account-menu-button")
             .colors(
                 if open {
@@ -61,7 +61,7 @@ impl Workspace {
                 "Switch accounts"
             }))
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                if matches!(workspace.menu, Some(WorkspaceMenu::Account)) {
+                if matches!(workspace.menu.get(), Some(WorkspaceMenu::Account)) {
                     workspace.close_menu(cx);
                 } else {
                     workspace.set_menu(Some(WorkspaceMenu::Account), cx);
@@ -94,7 +94,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn render_account_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_account_menu(
+        &self,
+        phase: Phase,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let palette = *cx.palette();
         let anchor = self.account_bounds.get()?;
         let session = self.session.read(cx);
@@ -108,6 +112,7 @@ impl Workspace {
             }
         };
         let mut menu = Menu::new("account-menu", dismiss)
+            .phase(phase)
             .width(px(256.))
             .trigger(anchor)
             .entry(MenuEntry::Label("Switch accounts".into()));

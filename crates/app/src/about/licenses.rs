@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ListAlignment,
-    ListState, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, list,
-    prelude::FluentBuilder, px,
+    ListState, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div,
+    list, prelude::FluentBuilder, px,
 };
 use serde::Deserialize;
 
@@ -133,6 +133,10 @@ pub(super) fn render_list(state: &ListState, cx: &mut Context<About>) -> AnyElem
             .min_h_0()
             .w_full(),
         )
+        .child(crate::ui::scroll::vertical_scrollbar(
+            "licenses-scrollbar",
+            state,
+        ))
         .into_any_element()
 }
 
@@ -192,7 +196,11 @@ fn render_row(index: usize, cx: &mut Context<About>) -> AnyElement {
     }
 }
 
-pub(super) fn render_license(component: &'static Component, cx: &App) -> AnyElement {
+pub(super) fn render_license(
+    component: &'static Component,
+    scroll: &ScrollHandle,
+    cx: &App,
+) -> AnyElement {
     let p = *cx.palette();
     let version = component
         .version
@@ -221,6 +229,7 @@ pub(super) fn render_license(component: &'static Component, cx: &App) -> AnyElem
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(scroll)
         .p_4()
         .flex()
         .flex_col()
@@ -259,6 +268,10 @@ pub(super) fn render_license(component: &'static Component, cx: &App) -> AnyElem
                 .text_color(p.muted_foreground)
                 .children(texts),
         )
+        .child(crate::ui::scroll::vertical_scrollbar(
+            "license-scrollbar",
+            scroll,
+        ))
         .into_any_element()
 }
 

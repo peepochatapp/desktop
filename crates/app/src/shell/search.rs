@@ -214,9 +214,7 @@ pub(super) struct Search {
     raw: String,
     query: Rc<Query>,
     oldest_first: bool,
-    timeout: Option<result::Timeout>,
-    emote_menu: Option<crate::chat::emote_card::EmoteMenu>,
-    link_menu: Option<crate::chat::link_menu::LinkMenu>,
+    menu: crate::ui::menu::Dismissible<result::ResultMenu>,
     env_key: Option<GlobalEnvKey>,
     environments: HashMap<String, CachedEnv>,
     bodies: HashMap<SharedString, CachedBody>,
@@ -331,9 +329,7 @@ impl Search {
             raw: String::new(),
             query: Rc::default(),
             oldest_first: false,
-            timeout: None,
-            emote_menu: None,
-            link_menu: None,
+            menu: Default::default(),
             env_key: None,
             environments: HashMap::new(),
             bodies: HashMap::new(),
@@ -406,9 +402,7 @@ impl Search {
         };
         let reset = changed || prefs_changed || self.scope != scope;
         if reset {
-            self.timeout = None;
-            self.emote_menu = None;
-            self.link_menu = None;
+            self.menu.clear();
             self.bodies.clear();
             self.scope = scope;
             if prefs_changed {
@@ -706,7 +700,11 @@ impl Search {
                                     view.complete(index, window, cx);
                                 }),
                             )
-                    })),
+                    }))
+                    .child(crate::ui::scroll::vertical_scrollbar(
+                        "suggestion-scrollbar",
+                        &self.suggestion_scroll,
+                    )),
             )
             .child(
                 div()
@@ -955,6 +953,10 @@ impl Render for Search {
                     )
                     .size_full(),
                 )
+                .child(crate::ui::scroll::vertical_scrollbar(
+                    "search-scrollbar",
+                    &self.list,
+                ))
                 .into_any_element()
         };
 
@@ -1052,6 +1054,6 @@ impl Render for Search {
                         el.child(self.suggestion_menu(window, cx))
                     }),
             )
-            .children(self.result_menu(cx))
+            .children(self.result_menu(window, cx))
     }
 }

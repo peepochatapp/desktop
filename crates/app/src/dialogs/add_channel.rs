@@ -607,7 +607,15 @@ impl Render for AddChannelDialog {
             .capture_key_down(cx.listener(Self::on_key_down))
             .child(search)
             .children(notice)
-            .child(div().relative().flex_1().min_h_0().child(body))
+            .child(div().relative().flex_1().min_h_0().child(body).when(
+                !self.rows.is_empty(),
+                |el| {
+                    el.child(crate::ui::scroll::vertical_scrollbar(
+                        "add-channel-scrollbar",
+                        &self.list,
+                    ))
+                },
+            ))
     }
 }
 

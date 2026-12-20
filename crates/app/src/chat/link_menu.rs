@@ -3,7 +3,7 @@ use gpui_kit::{Anchor, AnyElement, App, Entity, Pixels, Point, Window};
 use super::pane::copy_text;
 use crate::link_previews;
 use crate::session::{NoticeLevel, Session};
-use crate::ui::menu::{Menu, MenuItem, popup_at};
+use crate::ui::menu::{Menu, MenuItem, Phase, popup_at};
 
 pub type LinkHandler = Box<dyn Fn(LinkMenu, &mut Window, &mut App)>;
 
@@ -17,12 +17,14 @@ impl LinkMenu {
     pub fn render(
         &self,
         session: &Entity<Session>,
+        phase: Phase,
         dismiss: impl Fn(&mut Window, &mut App) + 'static,
         cx: &App,
     ) -> AnyElement {
         let open = self.url.clone();
         let copy = self.url.clone();
         let mut menu = Menu::new("link-menu", dismiss)
+            .phase(phase)
             .entry(
                 MenuItem::new("Open link", move |_, cx| cx.open_url(&open)).icon("external-link"),
             )

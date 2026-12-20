@@ -7,6 +7,7 @@ mod sidebar;
 mod split;
 mod title_bar;
 
+use crate::ui::menu::Dismissible;
 use crate::ui::tooltip::TooltipLayer;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -103,7 +104,7 @@ pub struct Workspace {
     panes: HashMap<String, Entity<ChatPane>>,
     visible_panes: Vec<String>,
     sidebar_visible: bool,
-    menu: Option<WorkspaceMenu>,
+    menu: Dismissible<WorkspaceMenu>,
     dialog: Option<Entity<LoginDialog>>,
     search: Option<search::SearchWindow>,
     settings: Option<SettingsWindow>,
@@ -185,7 +186,7 @@ impl Workspace {
             panes: HashMap::new(),
             visible_panes: Vec::new(),
             sidebar_visible,
-            menu: None,
+            menu: Dismissible::default(),
             dialog: None,
             search: None,
             settings: None,
@@ -224,13 +225,20 @@ impl Workspace {
 
     pub(crate) fn set_menu(&mut self, menu: Option<WorkspaceMenu>, cx: &mut Context<Self>) {
         let notifications = matches!(menu, Some(WorkspaceMenu::Notifications));
-        if notifications != matches!(self.menu, Some(WorkspaceMenu::Notifications)) {
+        let was_notifications = matches!(self.menu.get(), Some(WorkspaceMenu::Notifications));
+        if notifications != was_notifications {
             self.selection = None;
             self.session.update(cx, |session, cx| {
                 session.set_notifications_open(notifications, cx)
             });
         }
-        self.menu = menu;
+        match menu {
+            Some(menu) => self.menu.open(menu),
+            None if was_notifications => self.menu.clear(),
+            None => {
+                self.menu.close(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -775,6 +783,13 @@ impl Render for Workspace {
         self.geometry.borrow_mut().panes.clear();
         self.geometry.borrow_mut().containers.clear();
         let full_notifications = self.notifications_fill_window(window);
+        let reveal = motion::value(
+            "workspace-main-reveal",
+            if full_notifications { 0. } else { 1. },
+            motion::animate(motion::POPOVER_DURATION),
+            window,
+            cx,
+        );
         let main = if full_notifications {
             self.sync_visible_rooms(&[], cx);
             if !self.focus.is_focused(window) {
@@ -798,6 +813,7 @@ impl Render for Workspace {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .opacity(reveal)
                 .children(sidebar)
                 .child(
                     div()
@@ -860,6 +876,7 @@ impl Render for Workspace {
             .when_some(cursor, |this, cursor| this.cursor(cursor))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(crate::ui::scroll::smooth_wheel())
             .child(title_bar)
             .children(chat)
             .children(dialog.map(|dialog| deferred(dialog).with_priority(layers::DIALOG)))

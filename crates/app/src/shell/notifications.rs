@@ -147,7 +147,7 @@ impl Workspace {
     }
 
     pub(super) fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.menu, Some(WorkspaceMenu::Notifications)) {
+        if matches!(self.menu.get(), Some(WorkspaceMenu::Notifications)) {
             self.close_menu(cx);
         } else {
             self.live_tab = false;
@@ -160,7 +160,7 @@ impl Workspace {
     }
 
     pub(super) fn notifications_fill_window(&self, window: &Window) -> bool {
-        matches!(self.menu, Some(WorkspaceMenu::Notifications))
+        matches!(self.menu.get(), Some(WorkspaceMenu::Notifications))
             && window.viewport_size().width < px(640.)
     }
 
@@ -426,10 +426,20 @@ impl Workspace {
             let controls = self.history_controls(history, live, cx);
             let entries = history.rows.clone();
             let more = history.more;
+            let scroll = crate::ui::scroll::scroll_handle(
+                if live {
+                    "live-list-scroll"
+                } else {
+                    "ping-list-scroll"
+                },
+                window,
+                cx,
+            );
             let rows = div()
                 .id(if live { "live-list" } else { "ping-list" })
                 .size_full()
                 .overflow_y_scroll()
+                .track_scroll(&scroll)
                 .children(
                     entries
                         .iter()
@@ -451,12 +461,34 @@ impl Workspace {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(rows.child(div().h(px(60.)).flex_shrink_0()))
+                    .child(rows.child(div().h(px(60.)).flex_shrink_0()).child(
+                        crate::ui::scroll::vertical_scrollbar("notification-scrollbar", &scroll),
+                    ))
                     .children(controls),
             );
         }
+        let entrance = motion::Entrance::new(
+            motion::presence_progress(motion::presence(
+                "notification-center-fill",
+                true,
+                motion::animate(motion::POPOVER_DURATION),
+                window,
+                cx,
+            )),
+            Some(motion::SlideFrom::Top),
+            motion::SLIDE_DISTANCE,
+        );
         if self.notifications_fill_window(window) {
-            return Some(panel.flex_1().min_h_0().w_full().into_any_element());
+            return Some(
+                panel
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .top(entrance.offset_y)
+                    .opacity(entrance.opacity)
+                    .into_any_element(),
+            );
         }
         let mut anchor = self.bell_bounds.get()?;
         anchor.origin.x += size.width;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use peepochat_twitch::commands::completion::{
 };
 
 use super::notice_banner::{
-    BANNER_OFFSET, BannerKind, BannerProps, BannerTick, BannerTimer, render_banner,
+    BANNER_DURATION, BANNER_OFFSET, BannerKind, BannerProps, BannerTick, BannerTimer, render_banner,
 };
 use super::row::{UserTarget, lucide};
 use super::sent_history::SentHistory;
@@ -51,6 +52,7 @@ const HINT_DURATION: Duration = Duration::from_secs(3);
 const TAB_MATCH_LIMIT: usize = 50;
 const SUGGESTIONS_MAX_HEIGHT: f32 = 224.;
 
+#[derive(Clone)]
 struct Notice {
     level: Option<NoticeLevel>,
     message: String,
@@ -83,9 +85,11 @@ pub struct Composer {
     input: Entity<TextareaState>,
     reply: Option<ChatReply>,
     notice: Option<Notice>,
+    notice_ghost: Option<Notice>,
     notice_task: Option<Task<()>>,
     banner_timer: Option<BannerTimer>,
     banner_hovered: bool,
+    banner_ghost: Option<BannerGhost>,
     modes: modes::ModesMenu,
     pub(super) hint_keys: crate::shell::hints::HintKeys,
     emote_trigger: TriggerBounds,
@@ -172,9 +176,11 @@ impl Composer {
             input,
             reply: None,
             notice: None,
+            notice_ghost: None,
             notice_task: None,
             banner_timer: None,
             banner_hovered: false,
+            banner_ghost: None,
             modes: modes::ModesMenu::default(),
             hint_keys: Default::default(),
             emote_trigger: TriggerBounds::default(),
@@ -1094,7 +1100,11 @@ fn suggestion_list(
             .flex_col()
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .children(rows),
+            .children(rows)
+            .child(crate::ui::scroll::vertical_scrollbar(
+                SharedString::from(format!("{id}-scrollbar")),
+                scroll,
+            )),
     )
 }
 
@@ -1197,7 +1207,11 @@ impl Composer {
             .into_any_element()
     }
 
-    fn render_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn current_banner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, BannerKind, BannerDismiss, SharedString)> {
         if let Some(upload) = &self.upload {
             let message = upload.message();
             let progress = motion::value(
@@ -1209,14 +1223,14 @@ impl Composer {
             );
             let cancel = motion::hover("composer-upload-cancel", motion::colors(), window, cx);
             let weak = cx.weak_entity();
-            return Some(self.render_banner_kind(
+            let dismiss: BannerDismiss = Rc::new(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.cancel_upload(window, cx));
+            });
+            return Some((
                 message,
                 BannerKind::Upload { progress, cancel },
-                move |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.cancel_upload(window, cx));
-                },
-                window,
-                cx,
+                dismiss,
+                "upload".into(),
             ));
         }
         let room = self.room.read(cx);
@@ -1242,29 +1256,104 @@ impl Composer {
         };
         let weak = cx.weak_entity();
         let id = notice.id;
-        Some(self.render_banner_kind(
-            notice.message,
-            kind,
-            move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| this.dismiss_banner(&id, cx));
-            },
+        let key = SharedString::from(format!("notice-{id}"));
+        let dismiss: BannerDismiss = Rc::new(move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.dismiss_banner(&id, cx));
+        });
+        Some((notice.message, kind, dismiss, key))
+    }
+
+    fn render_banner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<AnyElement>, f32) {
+        let current = self.current_banner(window, cx);
+        let sample = motion::presence(
+            "composer-banner",
+            current.is_some(),
+            motion::animate(BANNER_DURATION),
             window,
             cx,
-        ))
+        );
+        let presence = motion::presence_progress(sample);
+        if let Some((message, kind, dismiss, key)) = current {
+            self.banner_ghost = Some(BannerGhost {
+                message: message.clone(),
+                kind: GhostKind::of(&kind),
+            });
+            let reveal = motion::presence_progress(motion::presence(
+                gpui_kit::ElementId::Name(format!("composer-banner-{key}").into()),
+                true,
+                motion::animate(BANNER_DURATION),
+                window,
+                cx,
+            ));
+            let element = self.render_banner_kind(
+                (message, kind),
+                BannerMotion {
+                    presence,
+                    reveal,
+                    interactive: true,
+                },
+                move |event, window, cx| dismiss(event, window, cx),
+                window,
+                cx,
+            );
+            return (Some(element), presence);
+        }
+        if !sample.should_render() {
+            self.banner_ghost = None;
+            return (None, 0.);
+        }
+        let Some(ghost) = self.banner_ghost.as_ref() else {
+            return (None, presence);
+        };
+        let message = ghost.message.clone();
+        let kind = match ghost.kind {
+            GhostKind::Notice {
+                queue_count,
+                elapsed,
+            } => BannerKind::Notice {
+                queue_count,
+                elapsed,
+            },
+            GhostKind::Upload { progress } => BannerKind::Upload {
+                progress,
+                cancel: motion::hover("composer-upload-cancel", motion::colors(), window, cx),
+            },
+        };
+        let element = self.render_banner_kind(
+            (message, kind),
+            BannerMotion {
+                presence,
+                reveal: 1.,
+                interactive: false,
+            },
+            |_, _, _| {},
+            window,
+            cx,
+        );
+        (Some(element), presence)
     }
 
     fn render_banner_kind(
         &self,
-        message: String,
-        kind: BannerKind,
+        (message, kind): (String, BannerKind),
+        BannerMotion {
+            presence,
+            reveal,
+            interactive,
+        }: BannerMotion,
         on_dismiss: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
+        let hovered = interactive && self.banner_hovered;
         let lift = motion::value(
             "composer-notice-lift",
-            if self.banner_hovered { 1. } else { 0. },
+            if hovered { 1. } else { 0. },
             motion::colors(),
             window,
             cx,
@@ -1274,11 +1363,16 @@ impl Composer {
             BannerProps {
                 message,
                 kind,
-                hovered: self.banner_hovered,
+                hovered,
                 lift,
+                presence,
+                reveal,
             },
             &palette,
             move |hovered, _, cx| {
+                if !interactive {
+                    return;
+                }
                 let hovered = *hovered;
                 let _ = weak.update(cx, |this, cx| {
                     if this.banner_hovered != hovered {
@@ -1292,6 +1386,42 @@ impl Composer {
     }
 }
 
+type BannerDismiss = Rc<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
+struct BannerMotion {
+    presence: f32,
+    reveal: f32,
+    interactive: bool,
+}
+
+struct BannerGhost {
+    message: String,
+    kind: GhostKind,
+}
+
+#[derive(Clone, Copy)]
+enum GhostKind {
+    Notice { queue_count: usize, elapsed: f32 },
+    Upload { progress: f32 },
+}
+
+impl GhostKind {
+    fn of(kind: &BannerKind) -> Self {
+        match kind {
+            BannerKind::Notice {
+                queue_count,
+                elapsed,
+            } => Self::Notice {
+                queue_count: *queue_count,
+                elapsed: *elapsed,
+            },
+            BannerKind::Upload { progress, .. } => Self::Upload {
+                progress: *progress,
+            },
+        }
+    }
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
@@ -1301,32 +1431,50 @@ impl Render for Composer {
         let can_send = session.can_send() && self.ban_block(cx).is_none();
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let suggestions = self.render_suggestions(window.scale_factor(), cx);
-        let banner = self.render_banner(window, cx);
+        let (banner, banner_presence) = self.render_banner(window, cx);
         let modes_popover = self.render_modes_popover(cx);
-        let modes_select = self.render_modes_select(cx);
+        let modes_select = self.render_modes_select(window, cx);
 
-        let notice = self.notice.as_ref().map(|notice| {
-            let color = match notice.level {
-                Some(NoticeLevel::Error) => palette.destructive,
-                Some(NoticeLevel::Success) | None => palette.muted_foreground,
-            };
-            div()
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .mb_1p5()
-                .w_full()
-                .px_2p5()
-                .py_2()
-                .tw_rounded_lg()
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.popover)
-                .shadow_md()
-                .tw_text_xs()
-                .text_color(color)
-                .child(notice.message.clone())
-        });
+        let notice_sample = motion::presence(
+            "composer-hint",
+            self.notice.is_some(),
+            motion::animate(motion::POPOVER_DURATION),
+            window,
+            cx,
+        );
+        if self.notice.is_some() {
+            self.notice_ghost.clone_from(&self.notice);
+        } else if !notice_sample.should_render() {
+            self.notice_ghost = None;
+        }
+        let notice_progress = motion::presence_progress(notice_sample);
+        let notice = self
+            .notice
+            .as_ref()
+            .or(self.notice_ghost.as_ref())
+            .map(|notice| {
+                let color = match notice.level {
+                    Some(NoticeLevel::Error) => palette.destructive,
+                    Some(NoticeLevel::Success) | None => palette.muted_foreground,
+                };
+                div()
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .mb(px(6. - 4. * (1. - notice_progress)))
+                    .opacity(notice_progress)
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .tw_rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.popover)
+                    .shadow_md()
+                    .tw_text_xs()
+                    .text_color(color)
+                    .child(notice.message.clone())
+            });
 
         div()
             .flex_shrink_0()
@@ -1351,7 +1499,7 @@ impl Render for Composer {
                             .child(
                                 div()
                                     .relative()
-                                    .when(banner.is_some(), |this| this.mt(px(BANNER_OFFSET)))
+                                    .mt(px(BANNER_OFFSET * banner_presence))
                                     .children(banner)
                                     .child(self.render_input_box(can_send, &palette, cx)),
                             ),

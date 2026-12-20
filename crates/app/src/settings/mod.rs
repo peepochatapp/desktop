@@ -34,6 +34,7 @@ use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
 use crate::ui::motion;
+use crate::ui::scroll::vertical_scrollbar;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::toast::ToastLayer;
 use crate::ui_state::UiPrefs;
@@ -173,7 +174,8 @@ pub struct Settings {
     category: SettingsPage,
     recording: Option<keybindings::Recording>,
     scroll: ScrollHandle,
-    select: Option<OpenSelect>,
+    nav_scroll: ScrollHandle,
+    select: crate::ui::menu::Dismissible<OpenSelect>,
     select_triggers: HashMap<SelectKind, TriggerBounds>,
     font_family: Entity<InputState>,
     max_messages: Entity<SliderState>,
@@ -413,7 +415,8 @@ impl Settings {
             category: page,
             recording: None,
             scroll: ScrollHandle::new(),
-            select: None,
+            nav_scroll: ScrollHandle::new(),
+            select: Default::default(),
             select_triggers: HashMap::new(),
             font_family,
             max_messages,
@@ -521,7 +524,7 @@ impl Settings {
         }
         self.category = category;
         self.recording = None;
-        self.select = None;
+        self.select.clear();
         self.nickname_edit = None;
         self.link_site_edit = None;
         self.confirming_delete = false;
@@ -551,7 +554,7 @@ impl Settings {
             self.close_login(cx);
             return;
         }
-        if self.select.take().is_some() {
+        if self.select.close(cx) {
             cx.notify();
             return;
         }
@@ -648,10 +651,15 @@ impl Settings {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.nav_scroll)
                     .px_2()
                     .pt_3()
                     .pb_1()
-                    .child(rows),
+                    .child(rows)
+                    .child(vertical_scrollbar(
+                        "settings-nav-scrollbar",
+                        &self.nav_scroll,
+                    )),
             )
             .into_any_element()
     }
@@ -677,7 +685,7 @@ impl Render for Settings {
         let palette = *cx.palette();
         let category = self.category;
         let tab = self.render_tab(window, cx);
-        let select = self.render_select(cx);
+        let select = self.render_select(window, cx);
         let login = self.render_login(window, cx);
         let entrance = motion::Entrance::new(
             motion::presence_progress(motion::presence(
@@ -756,7 +764,8 @@ impl Render for Settings {
                                             .top(entrance.offset_y)
                                             .opacity(entrance.opacity)
                                             .child(tab),
-                                    ),
+                                    )
+                                    .child(vertical_scrollbar("settings-scrollbar", &self.scroll)),
                             ),
                     ),
             )

@@ -17,7 +17,8 @@ use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, Palette};
 use crate::ui::button::surface;
 use crate::ui::menu::{
-    self, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at, popup_at,
+    self, Dismissible, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at,
+    popup_at,
 };
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
@@ -57,7 +58,7 @@ pub(super) struct ModesMenu {
     pending: bool,
     preferred_followers: u64,
     preferred_slow: u64,
-    select: Option<OpenSelect>,
+    select: Dismissible<OpenSelect>,
     trigger: TriggerBounds,
     followers_trigger: TriggerBounds,
     slow_trigger: TriggerBounds,
@@ -71,7 +72,7 @@ impl Default for ModesMenu {
             pending: false,
             preferred_followers: DEFAULT_FOLLOWERS_ONLY_MINUTES,
             preferred_slow: DEFAULT_SLOW_MODE_SECONDS,
-            select: None,
+            select: Dismissible::default(),
             trigger: TriggerBounds::default(),
             followers_trigger: TriggerBounds::default(),
             slow_trigger: TriggerBounds::default(),
@@ -83,7 +84,7 @@ impl Default for ModesMenu {
 impl ModesMenu {
     pub(super) fn close(&mut self) {
         self.open = false;
-        self.select = None;
+        self.select.clear();
     }
 
     fn select_trigger(&self, kind: DurationKind) -> &TriggerBounds {
@@ -355,7 +356,7 @@ impl Composer {
             .shadow_md()
             .on_mouse_down_out(
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    if this.modes.select.is_some() || menu::contains(&trigger, event.position) {
+                    if this.modes.select.is_open() || menu::contains(&trigger, event.position) {
                         return;
                     }
                     this.modes.close();
@@ -417,7 +418,7 @@ impl Composer {
         let open = self
             .modes
             .select
-            .as_ref()
+            .get()
             .is_some_and(|select| select.kind == kind);
         let trigger = surface(SharedString::from(format!("chat-modes-duration-{kind:?}")))
             .map(|this| {
@@ -452,19 +453,19 @@ impl Composer {
             .when(!disabled, |this| {
                 this.cursor_pointer().on_click(cx.listener(
                     move |this, event: &ClickEvent, _, cx| {
-                        this.modes.select = if this
+                        if this
                             .modes
                             .select
-                            .as_ref()
+                            .get()
                             .is_some_and(|select| select.kind == kind)
                         {
-                            None
+                            this.modes.select.close(cx);
                         } else {
-                            Some(OpenSelect {
+                            this.modes.select.open(OpenSelect {
                                 kind,
                                 position: event.position(),
-                            })
-                        };
+                            });
+                        }
                         cx.notify();
                     },
                 ))
@@ -490,11 +491,15 @@ impl Composer {
             .into_any_element()
     }
 
-    pub(super) fn render_modes_select(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_modes_select(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.modes.open {
             return None;
         }
-        let select = self.modes.select.as_ref()?;
+        let (select, phase) = self.modes.select.visible(window, cx)?;
         let kind = select.kind;
         let modes = self.room.read(cx).modes;
         let (current, options) = match kind {
@@ -526,12 +531,13 @@ impl Composer {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.modes.select = None;
+                    this.modes.select.close(cx);
                     cx.notify();
                 });
             }
         };
         let mut menu = Menu::new("chat-modes-select", dismiss)
+            .phase(phase)
             .width(px(PANEL_WIDTH - 20.))
             .trigger(self.modes.select_trigger(kind).get());
         for option in options {

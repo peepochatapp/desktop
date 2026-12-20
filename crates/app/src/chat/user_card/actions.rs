@@ -104,16 +104,14 @@ impl UserCard {
             .unwrap_or((false, false))
     }
 
-    pub(super) fn render_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.menu_open {
-            return None;
-        }
+    pub(super) fn render_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let ((), phase) = self.menu.visible(window, cx)?;
         let bounds = self.menu_trigger.get()?;
         let login = &self.target.login;
         let weak = cx.weak_entity();
         let dismiss = move |_: &mut Window, cx: &mut App| {
             let _ = weak.update(cx, |card, cx| {
-                card.menu_open = false;
+                card.menu.close(cx);
                 cx.notify();
             });
         };
@@ -127,6 +125,7 @@ impl UserCard {
         let user_id = self.display_id();
         let menu = user_links(
             Menu::new("card-actions", dismiss)
+                .phase(phase)
                 .trigger(bounds)
                 .width(px(224.)),
             &self.channel,

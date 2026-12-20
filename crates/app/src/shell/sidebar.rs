@@ -775,6 +775,7 @@ impl Workspace {
             )
             .child(lucide("plus").size(px(20.)).text_color(palette.foreground));
 
+        let scroll = crate::ui::scroll::scroll_handle("sidebar-scroll", window, cx);
         div()
             .w(SIDEBAR_WIDTH)
             .h_full()
@@ -787,17 +788,24 @@ impl Workspace {
             .text_color(palette.sidebar_foreground)
             .child(
                 div()
-                    .id("sidebar-list")
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .py(px(LIST_PADDING))
-                    .flex()
-                    .flex_col()
-                    .gap(ROW_GAP)
-                    .children(rows)
-                    .children(dragged_row),
+                    .child(
+                        div()
+                            .id("sidebar-list")
+                            .relative()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .py(px(LIST_PADDING))
+                            .flex()
+                            .flex_col()
+                            .gap(ROW_GAP)
+                            .children(rows)
+                            .children(dragged_row),
+                    )
+                    .child(crate::ui::scroll::edge_fade(&scroll, palette.sidebar)),
             )
             .child(
                 div()
@@ -897,7 +905,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let menu = self.menu.as_ref()?;
+        let (menu, phase) = self.menu.visible(window, cx)?;
         let weak = cx.weak_entity();
         let dismiss = {
             let weak = weak.clone();
@@ -915,9 +923,12 @@ impl Workspace {
             })
         };
         match menu {
-            WorkspaceMenu::Notifications => self.render_notifications(window, cx),
-            WorkspaceMenu::Account => self.render_account_menu(cx),
-            WorkspaceMenu::App => self.render_app_menu(cx),
+            WorkspaceMenu::Notifications if phase.is_open() => {
+                self.render_notifications(window, cx)
+            }
+            WorkspaceMenu::Notifications => None,
+            WorkspaceMenu::Account => self.render_account_menu(phase, cx),
+            WorkspaceMenu::App => self.render_app_menu(phase, cx),
             WorkspaceMenu::Channel { login, position } => {
                 let channel = config
                     .twitch
@@ -1010,6 +1021,7 @@ impl Workspace {
                     }
                 };
                 let mut menu = Menu::new("channel-menu", dismiss)
+                    .phase(phase)
                     .entry(
                         MenuItem::new("Mark as read", mark)
                             .icon("check-check")
@@ -1142,6 +1154,7 @@ impl Workspace {
                     }
                 };
                 let menu = Menu::new("split-menu", dismiss)
+                    .phase(phase)
                     .entry(
                         MenuItem::new("Mark as read", mark)
                             .icon("check-check")

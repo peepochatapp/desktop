@@ -160,13 +160,14 @@ fn is_visible(requirement: Requirement, can_delete: bool, can_moderate: bool) ->
 
 impl Settings {
     fn open_select(&mut self, kind: SelectKind, event: &ClickEvent, cx: &mut Context<Self>) {
-        self.select = match &self.select {
-            Some(open) if open.kind == kind => None,
-            _ => Some(OpenSelect {
+        if self.select.get().is_some_and(|open| open.kind == kind) {
+            self.select.close(cx);
+        } else {
+            self.select.open(OpenSelect {
                 kind,
                 position: event.position(),
-            }),
-        };
+            });
+        }
         cx.notify();
     }
 
@@ -184,15 +185,19 @@ impl Settings {
             .on_click(cx.listener(move |dialog, event, _, cx| dialog.open_select(kind, event, cx)))
     }
 
-    pub(super) fn render_select(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let select = self.select.as_ref()?;
+    pub(super) fn render_select(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (select, phase) = self.select.visible(window, cx)?;
         let config = self.config(cx);
         let weak = cx.weak_entity();
         let dismiss = {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut gpui_kit::App| {
                 let _ = weak.update(cx, |dialog, cx| {
-                    dialog.select = None;
+                    dialog.select.close(cx);
                     cx.notify();
                 });
             }
@@ -202,6 +207,7 @@ impl Settings {
             .get(&select.kind)
             .and_then(|bounds| bounds.get());
         let mut menu = Menu::new("settings-select", dismiss)
+            .phase(phase)
             .width(px(240.))
             .trigger(trigger);
         match select.kind {

@@ -1,10 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use gpui_kit::base::ScrollbarHandle;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, FollowMode, FontWeight, InteractiveElement, IntoElement,
@@ -35,8 +36,11 @@ use crate::images::{ImageStore, remote_image};
 use crate::session::{ModerationAction, NoticeLevel, Room, RoomStatus, Session, SessionEvent};
 use crate::theme::{ActivePalette, Palette, resolve_font_family};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popup_at};
+use crate::ui::menu::{
+    Dismissible, Menu, MenuEntry, MenuItem, Phase, TriggerBounds, capture_bounds, popup_at,
+};
 use crate::ui::motion;
+use crate::ui::scroll::vertical_scrollbar;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
@@ -385,11 +389,13 @@ pub struct ChatPane {
     image_generation: u64,
     stream_info_expanded: bool,
     removable: bool,
-    menu: Option<PaneMenu>,
-    emote_picker: Option<Entity<EmotePicker>>,
+    menu: Dismissible<PaneMenu>,
+    emote_picker: Dismissible<Entity<EmotePicker>>,
     reply_tray: Option<ReplyTray>,
+    reply_scroll: gpui_kit::ScrollHandle,
     following: bool,
     resume: Option<ResumeScroll>,
+    scrollbar_moved: Rc<Cell<bool>>,
     uptime_task: Option<Task<()>>,
     selection: SelectionController,
     row_ids: Vec<SharedString>,
@@ -475,13 +481,15 @@ impl ChatPane {
             image_generation: ImageStore::generation(),
             stream_info_expanded: false,
             removable,
-            menu: None,
+            menu: Dismissible::default(),
             hint_keys: Default::default(),
             chatters_window: None,
-            emote_picker: None,
+            emote_picker: Dismissible::default(),
             reply_tray: None,
+            reply_scroll: gpui_kit::ScrollHandle::new(),
             following: true,
             resume: None,
+            scrollbar_moved: Rc::default(),
             uptime_task: None,
             selection: SelectionController::new(selection, cx),
             row_ids: Vec::new(),
@@ -545,7 +553,12 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.emote_picker.take().is_some() {
+        if let Some(picker) = self.emote_picker.get() {
+            if picker.focus_handle(cx).contains_focused(window, cx) {
+                self.composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
+            }
+            self.emote_picker.close(cx);
             cx.notify();
             return false;
         }
@@ -556,18 +569,19 @@ impl ChatPane {
         cx.subscribe_in(
             &picker,
             window,
-            |pane, _, event: &EmotePickerEvent, window, cx| match event {
+            |pane, picker, event: &EmotePickerEvent, window, cx| match event {
+                _ if pane.emote_picker.get() != Some(picker) => {}
                 EmotePickerEvent::Pick(code) => {
                     let code = code.clone();
                     pane.composer
                         .update(cx, |composer, cx| composer.append_token(&code, window, cx));
                 }
                 EmotePickerEvent::Menu(menu) => {
-                    pane.menu = Some(PaneMenu::Emote(menu.clone()));
+                    pane.menu.open(PaneMenu::Emote(menu.clone()));
                     cx.notify();
                 }
                 EmotePickerEvent::Dismiss => {
-                    pane.emote_picker = None;
+                    pane.emote_picker.close(cx);
                     pane.composer
                         .update(cx, |composer, cx| composer.focus(window, cx));
                     cx.notify();
@@ -575,7 +589,7 @@ impl ChatPane {
             },
         )
         .detach();
-        self.emote_picker = Some(picker);
+        self.emote_picker.open(picker);
         cx.notify();
         true
     }
@@ -613,14 +627,17 @@ impl ChatPane {
                   cx: &mut App| {
                 let _ = weak.update(cx, |pane, cx| {
                     let open = matches!(
-                        &pane.menu,
+                        pane.menu.get(),
                         Some(PaneMenu::Timeout { message: current, .. }) if current.id == message.id
                     );
-                    pane.menu = (!open).then_some(PaneMenu::Timeout {
-                        message,
-                        position,
-                        trigger,
-                    });
+                    pane.menu.set(
+                        (!open).then_some(PaneMenu::Timeout {
+                            message,
+                            position,
+                            trigger,
+                        }),
+                        cx,
+                    );
                     cx.notify();
                 });
             }
@@ -629,7 +646,7 @@ impl ChatPane {
             let weak = weak.clone();
             Box::new(move |menu, _, cx| {
                 let _ = weak.update(cx, |pane, cx| {
-                    pane.menu = Some(PaneMenu::Link(menu));
+                    pane.menu.open(PaneMenu::Link(menu));
                     cx.notify();
                 });
             })
@@ -637,9 +654,9 @@ impl ChatPane {
         let emote: EmoteHandler = Box::new(move |menu, button, window, cx| {
             let _ = weak.update(cx, |pane, cx| {
                 if button == gpui_kit::MouseButton::Right {
-                    pane.menu = Some(PaneMenu::Emote(menu));
+                    pane.menu.open(PaneMenu::Emote(menu));
                 } else {
-                    pane.menu = None;
+                    pane.menu.close(cx);
                     menu.open(&pane.session, window, cx);
                 }
                 cx.notify();
@@ -1003,7 +1020,7 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menu = None;
+        self.menu.close(cx);
         cx.notify();
         let options = windows::floating_options(
             window,
@@ -1050,7 +1067,7 @@ impl ChatPane {
                 .update(cx, |composer, cx| composer.replace_reply(None, cx));
             return None;
         }
-        let element = tray.render(&self.env, &self.composer);
+        let element = tray.render(&self.env, &self.composer, &self.reply_scroll);
         self.reply_tray = Some(tray);
         Some(element)
     }
@@ -1389,10 +1406,11 @@ impl ChatPane {
                             .relative()
                             .child(capture_bounds(self.options_trigger.clone()))
                             .on_click(cx.listener(|pane, event: &gpui_kit::ClickEvent, _, cx| {
-                                pane.menu = match pane.menu {
-                                    Some(PaneMenu::Options(_)) => None,
-                                    _ => Some(PaneMenu::Options(event.position())),
-                                };
+                                if matches!(pane.menu.get(), Some(PaneMenu::Options(_))) {
+                                    pane.menu.close(cx);
+                                } else {
+                                    pane.menu.open(PaneMenu::Options(event.position()));
+                                }
                                 cx.notify();
                             })),
                     )
@@ -1495,21 +1513,21 @@ impl ChatPane {
         )
     }
 
-    fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.menu.as_ref()?;
+    fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (menu, phase) = self.menu.visible(window, cx)?;
         let weak = cx.weak_entity();
         let dismiss = {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |pane, cx| {
-                    pane.menu = None;
+                    pane.menu.close(cx);
                     cx.notify();
                 });
             }
         };
         match menu {
-            PaneMenu::Emote(menu) => Some(menu.render(&self.session, dismiss, cx)),
-            PaneMenu::Link(menu) => Some(menu.render(&self.session, dismiss, cx)),
+            PaneMenu::Emote(menu) => Some(menu.render(&self.session, phase, dismiss, cx)),
+            PaneMenu::Link(menu) => Some(menu.render(&self.session, phase, dismiss, cx)),
             PaneMenu::Options(position) => {
                 let login = self.login.clone();
                 let session = self.session.downgrade();
@@ -1527,6 +1545,7 @@ impl ChatPane {
                     self.hint_keys.menu_item(item, action, cx)
                 };
                 let menu = Menu::new("pane-options-menu", dismiss)
+                    .phase(phase)
                     .trigger(self.options_trigger.get())
                     .entry(with_hint(
                         MenuItem::new("Reload emotes", reload).icon("refresh-ccw"),
@@ -1556,7 +1575,7 @@ impl ChatPane {
                 message,
                 *position,
                 *trigger,
-                dismiss,
+                Menu::new("timeout-menu", dismiss).phase(phase),
                 cx,
             )),
         }
@@ -1568,10 +1587,10 @@ impl ChatPane {
         message: &Arc<ChatMessage>,
         position: Point<Pixels>,
         trigger: Option<Bounds<Pixels>>,
-        dismiss: impl Fn(&mut Window, &mut App) + 'static,
+        menu: Menu,
         cx: &App,
     ) -> AnyElement {
-        let mut menu = Menu::new("timeout-menu", dismiss)
+        let mut menu = menu
             .trigger(trigger)
             .width(px(160.))
             .entry(MenuEntry::Label("Timeout".into()));
@@ -1670,6 +1689,11 @@ impl Render for ChatPane {
         self.refresh_env(window, cx);
         self.sync_entries(cx);
         self.selection.begin_frame(&self.list, window, cx);
+        if self.scrollbar_moved.take() {
+            self.resume = None;
+            self.following = self.list.is_following_tail()
+                || self.scroll_top() >= self.list.max_offset_for_scrollbar().y - px(1.);
+        }
         if self.following && self.resume.is_none() && !self.list.is_following_tail() {
             self.list.set_follow_mode(FollowMode::Tail);
         }
@@ -1693,6 +1717,10 @@ impl Render for ChatPane {
         };
 
         let can_attach = self.composer.read(cx).can_attach(cx);
+        let picker = self
+            .emote_picker
+            .visible(window, cx)
+            .map(|(picker, phase)| (picker.clone(), phase));
 
         div()
             .id(SharedString::from(format!("pane-{}", self.login)))
@@ -1732,6 +1760,15 @@ impl Render for ChatPane {
                     .overflow_hidden()
                     .child(self.selection.listener(|pane| &mut pane.selection, cx))
                     .child(messages)
+                    .when(has_entries, |this| {
+                        this.child(vertical_scrollbar(
+                            "chat-scrollbar",
+                            &PaneScroll {
+                                list: self.list.clone(),
+                                moved: self.scrollbar_moved.clone(),
+                            },
+                        ))
+                    })
                     .when(paused, |this| {
                         this.child(
                             div()
@@ -1763,15 +1800,19 @@ impl Render for ChatPane {
             )
             .children(self.render_reply_tray(cx))
             .child(self.composer.clone())
-            .children(self.emote_picker.clone().map(|picker| {
-                let entrance = motion::Entrance::new(
-                    motion::presence_progress(motion::presence(
+            .children(picker.map(|(picker, phase)| {
+                let progress = match phase {
+                    Phase::Open => motion::presence_progress(motion::presence(
                         "emote-picker",
                         true,
                         motion::animate(motion::POPOVER_DURATION),
                         window,
                         cx,
                     )),
+                    Phase::Closing(opacity) => opacity,
+                };
+                let entrance = motion::Entrance::new(
+                    progress,
                     Some(motion::SlideFrom::Bottom),
                     motion::SLIDE_DISTANCE,
                 );
@@ -1782,8 +1823,11 @@ impl Render for ChatPane {
                     .opacity(entrance.opacity)
                     .max_w(gpui_kit::relative(1.))
                     .child(picker)
+                    .when(!phase.is_open(), |this| {
+                        this.child(div().absolute().inset_0().occlude())
+                    })
             }))
-            .children(self.render_menu(cx))
+            .children(self.render_menu(window, cx))
             .when(can_attach, |this| this.child(render_drop_overlay(&palette)))
     }
 }
@@ -1832,6 +1876,40 @@ fn track_follow_state<V: 'static>(
             }
         });
     });
+}
+
+#[derive(Clone)]
+struct PaneScroll {
+    list: ListState,
+    moved: Rc<Cell<bool>>,
+}
+
+impl ScrollbarHandle for PaneScroll {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.list.scroll_px_offset_for_scrollbar()
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.list.set_offset_from_scrollbar(offset);
+        self.moved.set(true);
+    }
+
+    fn content_size(&self) -> gpui_kit::Size<Pixels> {
+        self.list.viewport_bounds().size + self.list.max_offset_for_scrollbar().into()
+    }
+
+    fn start_drag(&self) {
+        self.list.scrollbar_drag_started();
+    }
+
+    fn end_drag(&self) {
+        self.list.scrollbar_drag_ended();
+        self.moved.set(true);
+    }
 }
 
 #[derive(Clone, Copy)]
