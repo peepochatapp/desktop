@@ -160,7 +160,7 @@ impl MpvPlayer {
         let surface = Arc::new(SoftwareSurface::default());
         let stats = Arc::new(Mutex::new(PlayerStats {
             muted: config.initial_muted,
-            volume: config.initial_volume.clamp(0.0, 150.0),
+            volume: config.initial_volume.clamp(0.0, 100.0),
             speed: 1.0,
             core_idle: true,
             ..Default::default()
@@ -240,7 +240,7 @@ impl MpvPlayer {
 
     pub fn set_volume(&self, volume: f64) {
         self.wake
-            .push_command(Command::SetVolume(volume.clamp(0.0, 150.0)));
+            .push_command(Command::SetVolume(volume.clamp(0.0, 100.0)));
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -592,7 +592,7 @@ fn configure_mpv(
         let _ = set_option_str(lib, mpv, "ao", "null");
     }
 
-    let vol = format!("{:.0}", config.initial_volume.clamp(0.0, 150.0));
+    let vol = format!("{:.0}", config.initial_volume.clamp(0.0, 100.0));
     let _ = set_option_str(lib, mpv, "volume", &vol);
 
     if config.loudness_normalization {

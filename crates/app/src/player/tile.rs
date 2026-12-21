@@ -130,7 +130,7 @@ impl PlayerTile {
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
-                .max(150.0)
+                .max(100.0)
                 .step(1.0)
                 .default_value(initial_volume as f32)
         });
@@ -284,7 +284,7 @@ impl PlayerTile {
     }
 
     pub fn set_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
-        let clamped = volume.clamp(0.0, 150.0).round();
+        let clamped = volume.clamp(0.0, 100.0).round();
         self.stats.volume = clamped;
         if let Some(ref mpv) = self.mpv {
             mpv.set_volume(clamped);
@@ -301,7 +301,7 @@ impl PlayerTile {
     }
 
     pub fn adjust_volume(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
-        let next = (self.stats.volume + delta).clamp(0.0, 150.0).round();
+        let next = (self.stats.volume + delta).clamp(0.0, 100.0).round();
         self.volume_slider.update(cx, |slider, cx| {
             slider.set_value(SliderValue::Single(next as f32), window, cx);
         });

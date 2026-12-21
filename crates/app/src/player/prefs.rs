@@ -69,11 +69,11 @@ impl PlayerPrefs {
             .get(login)
             .copied()
             .unwrap_or(self.default_volume)
-            .clamp(0.0, 150.0)
+            .clamp(0.0, 100.0)
     }
 
     pub fn set_volume_for(&mut self, login: &str, volume: f64) {
-        let clamped = volume.clamp(0.0, 150.0).round();
+        let clamped = volume.clamp(0.0, 100.0).round();
         self.default_volume = clamped;
         self.channel_volumes.insert(login.to_owned(), clamped);
     }
