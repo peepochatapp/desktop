@@ -59,6 +59,7 @@ pub struct MediaSegment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefetchSegment {
+    pub sequence: u64,
     pub url: String,
     pub map_uri: Option<String>,
 }
@@ -267,11 +268,13 @@ pub fn parse_media_playlist(
                 && let Ok(url) = resolve_url(trimmed, base_url)
             {
                 playlist.prefetch_segments.push(PrefetchSegment {
+                    sequence: next_sequence,
                     url,
                     map_uri: last_live_map_uri
                         .clone()
                         .or_else(|| current_map_uri.clone()),
                 });
+                next_sequence = next_sequence.saturating_add(1);
             }
             continue;
         }
@@ -542,6 +545,8 @@ seg502.ts
         assert!(playlist.segments[1].is_ad);
         assert!(!playlist.segments[2].is_ad);
         assert_eq!(playlist.prefetch_segments.len(), 2);
+        assert_eq!(playlist.prefetch_segments[0].sequence, 503);
+        assert_eq!(playlist.prefetch_segments[1].sequence, 504);
         assert_eq!(
             playlist.prefetch_segments[0].url,
             "https://video-edge.ttvnw.net/v1/segment/prefetch503.ts"
