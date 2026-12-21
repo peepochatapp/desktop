@@ -178,8 +178,9 @@ impl StreamHandle {
         self.ring.lock().save_clip_to_path(path, seconds)
     }
 
-    pub fn export_clip_bytes(&self, seconds: f64) -> Vec<u8> {
-        self.ring.lock().export_last_seconds(seconds)
+    pub fn export_clip_bytes(&self, seconds: f64) -> (Vec<u8>, bool) {
+        let guard = self.ring.lock();
+        (guard.export_last_seconds(seconds), guard.is_fmp4())
     }
 }
 
@@ -327,6 +328,7 @@ async fn run_fetcher(
         let mut primary_url = selected.url.clone();
         let mut active_quality_label = selected.display_label();
         let mut backup_url: Option<String> = None;
+        let mut sent_init_uri: Option<String> = None;
         let mut seen = SeenSet::new();
         let mut backup_seen = SeenSet::new();
         let mut initialized = false;
@@ -356,6 +358,7 @@ async fn run_fetcher(
                                 primary_url = next_q.url.clone();
                                 active_quality_label = next_label.clone();
                                 backup_url = None;
+                                sent_init_uri = None;
                                 seen.clear();
                                 backup_seen.clear();
                                 initialized = false;
@@ -426,14 +429,16 @@ async fn run_fetcher(
 
             let mut pushed_any = false;
 
-            if ads_blocking_primary {
-                for seg in &primary_playlist.segments {
-                    if seg.is_ad && !seen.contains(&seg.url) {
-                        seen.insert(seg.url.clone());
-                        telemetry_tx.send_modify(|t| {
-                            t.ad_segments_skipped += 1;
-                            t.state = StreamState::AdSkipped;
-                        });
+            if ads_blocking_primary || backup_url.is_some() {
+                if ads_blocking_primary {
+                    for seg in &primary_playlist.segments {
+                        if seg.is_ad && !seen.contains(&seg.url) {
+                            seen.insert(seg.url.clone());
+                            telemetry_tx.send_modify(|t| {
+                                t.ad_segments_skipped += 1;
+                                t.state = StreamState::AdSkipped;
+                            });
+                        }
                     }
                 }
 
@@ -446,7 +451,7 @@ async fn run_fetcher(
 
                 if let Some(ref b_url) = backup_url {
                     match fetch_media_playlist(&clients.direct, b_url).await {
-                        Ok(backup_pl) => {
+                        Ok(backup_pl) if !backup_pl.is_endlist => {
                             if !backup_initialized {
                                 seed_initial_seen(&backup_pl, &mut backup_seen, config.low_latency);
                                 backup_initialized = true;
@@ -455,6 +460,7 @@ async fn run_fetcher(
                                 &clients.direct,
                                 &backup_pl,
                                 &mut backup_seen,
+                                &mut sent_init_uri,
                                 config.low_latency,
                                 true,
                                 &sink,
@@ -480,23 +486,20 @@ async fn run_fetcher(
                                 SegmentBatchOutcome::SinkClosed => break 'outer,
                             }
                         }
-                        Err(_) => {
+                        _ => {
                             backup_url = None;
+                            backup_seen.clear();
+                            backup_initialized = false;
+                            telemetry_tx.send_modify(|t| t.using_backup_stream = false);
                         }
                     }
                 }
             } else {
-                if backup_url.is_some() {
-                    backup_url = None;
-                    backup_seen.clear();
-                    backup_initialized = false;
-                    telemetry_tx.send_modify(|t| t.using_backup_stream = false);
-                }
-
                 match stream_playlist_segments(
                     &clients.direct,
                     &primary_playlist,
                     &mut seen,
+                    &mut sent_init_uri,
                     config.low_latency,
                     config.ad_filtering_enabled,
                     &sink,
@@ -545,6 +548,7 @@ async fn run_fetcher(
                                 primary_url = next_q.url.clone();
                                 active_quality_label = next_label.clone();
                                 backup_url = None;
+                                sent_init_uri = None;
                                 seen.clear();
                                 backup_seen.clear();
                                 initialized = false;
@@ -626,6 +630,7 @@ async fn stream_playlist_segments(
     client: &reqwest::Client,
     playlist: &MediaPlaylist,
     seen: &mut SeenSet,
+    sent_init_uri: &mut Option<String>,
     low_latency: bool,
     filter_ads: bool,
     sink: &Arc<dyn StreamSink>,
@@ -649,6 +654,16 @@ async fn stream_playlist_segments(
                 });
             }
             continue;
+        }
+        if let Some(ref map_uri) = seg.map_uri {
+            match ensure_init_segment(client, map_uri, sent_init_uri, sink, ring).await {
+                DownloadOutcome::Ok => {}
+                DownloadOutcome::Failed => {
+                    seen.remove(&seg.url);
+                    continue;
+                }
+                DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
+            }
         }
         if let Some(pdt) = seg.program_date_time {
             let latency_ms = (Utc::now() - pdt).num_milliseconds().max(0) as u32;
@@ -678,6 +693,19 @@ async fn stream_playlist_segments(
             .iter()
             .find(|p| !seen.contains(&p.url))
     {
+        if let Some(ref map_uri) = prefetch.map_uri {
+            match ensure_init_segment(client, map_uri, sent_init_uri, sink, ring).await {
+                DownloadOutcome::Ok => {}
+                DownloadOutcome::Failed => {
+                    return if pushed {
+                        SegmentBatchOutcome::Pushed
+                    } else {
+                        SegmentBatchOutcome::NoNewSegments
+                    };
+                }
+                DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
+            }
+        }
         seen.insert(prefetch.url.clone());
         match download_segment_to_sink(
             client,
@@ -701,6 +729,39 @@ async fn stream_playlist_segments(
     } else {
         SegmentBatchOutcome::NoNewSegments
     }
+}
+
+async fn ensure_init_segment(
+    client: &reqwest::Client,
+    map_uri: &str,
+    sent_init_uri: &mut Option<String>,
+    sink: &Arc<dyn StreamSink>,
+    ring: &Arc<Mutex<SegmentRingBuffer>>,
+) -> DownloadOutcome {
+    if sent_init_uri.as_deref() == Some(map_uri) {
+        return DownloadOutcome::Ok;
+    }
+    let response = match client.get(map_uri).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            tracing::debug!(status = %resp.status(), map_uri, "init segment returned non-200");
+            return DownloadOutcome::Failed;
+        }
+        Err(err) => {
+            tracing::debug!(%err, map_uri, "init segment download failed");
+            return DownloadOutcome::Failed;
+        }
+    };
+    let bytes = match response.bytes().await {
+        Ok(b) if !b.is_empty() => b,
+        _ => return DownloadOutcome::Failed,
+    };
+    if !sink.push_bytes(&bytes) {
+        return DownloadOutcome::SinkClosed;
+    }
+    ring.lock().set_init_segment(Some(bytes.to_vec()));
+    *sent_init_uri = Some(map_uri.to_owned());
+    DownloadOutcome::Ok
 }
 
 enum DownloadOutcome {
@@ -1017,6 +1078,115 @@ mod tests {
         let telemetry = handle.telemetry();
         assert!(telemetry.ad_segments_skipped >= 1);
         assert_eq!(telemetry.qualities.len(), 1);
+
+        handle.stop();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prepends_ext_x_map_init_segment_for_fmp4_live_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server_base = base.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..20 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let server_base = server_base.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = if path == "/gql" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"data":{"streamPlaybackAccessToken":{"value":"tok","signature":"sig"}}}"#
+                                .to_vec(),
+                        )
+                    } else if path.starts_with("/usher/") {
+                        (
+                            "200 OK",
+                            "application/vnd.apple.mpegurl",
+                            format!(
+                                "#EXTM3U\n\
+                                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"chunked\",NAME=\"1080p60\"\n\
+                                #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60.000,VIDEO=\"chunked\"\n\
+                                {server_base}/variant.m3u8\n"
+                            )
+                            .into_bytes(),
+                        )
+                    } else if path == "/variant.m3u8" {
+                        (
+                            "200 OK",
+                            "application/vnd.apple.mpegurl",
+                            format!(
+                                "#EXTM3U\n\
+                                #EXT-X-TARGETDURATION:2\n\
+                                #EXT-X-MEDIA-SEQUENCE:20\n\
+                                #EXT-X-MAP:URI=\"{server_base}/init.mp4\"\n\
+                                #EXTINF:2.000,live\n\
+                                {server_base}/frag20.mp4\n"
+                            )
+                            .into_bytes(),
+                        )
+                    } else if path == "/init.mp4" {
+                        ("200 OK", "video/mp4", b"FTYP_MOOV:".to_vec())
+                    } else if path == "/frag20.mp4" {
+                        ("200 OK", "video/mp4", b"MOOF_MDAT_20".to_vec())
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let sink = Arc::new(VecSink {
+            data: Mutex::new(Vec::new()),
+        });
+        let mut cfg = StreamConfig::new("fmp4channel");
+        cfg.gql_endpoint = Some(format!("{base}/gql"));
+        cfg.usher_base = Some(format!("{base}/usher"));
+
+        let handle = StreamHandle::spawn(&tokio::runtime::Handle::current(), cfg, sink.clone())
+            .expect("spawn stream");
+
+        let mut rx = handle.subscribe_telemetry();
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                res = rx.changed() => {
+                    if res.is_err() { break; }
+                    if sink.data.lock().len() >= b"FTYP_MOOV:MOOF_MDAT_20".len() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let received = String::from_utf8_lossy(&sink.data.lock()).into_owned();
+        assert!(received.starts_with("FTYP_MOOV:MOOF_MDAT_20"));
+        let (clip, is_fmp4) = handle.export_clip_bytes(10.0);
+        assert!(is_fmp4);
+        assert_eq!(clip, b"FTYP_MOOV:MOOF_MDAT_20");
 
         handle.stop();
         server.abort();

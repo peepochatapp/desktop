@@ -54,11 +54,13 @@ pub struct MediaSegment {
     pub title: String,
     pub is_ad: bool,
     pub program_date_time: Option<DateTime<Utc>>,
+    pub map_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefetchSegment {
     pub url: String,
+    pub map_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -200,6 +202,8 @@ pub fn parse_media_playlist(
     let mut next_sequence: u64 = 0;
     let mut pending_extinf: Option<(f64, String)> = None;
     let mut pending_pdt: Option<DateTime<Utc>> = None;
+    let mut current_map_uri: Option<String> = None;
+    let mut last_live_map_uri: Option<String> = None;
     let mut active_ad_daterange = false;
 
     for raw_line in body.lines() {
@@ -248,12 +252,26 @@ pub fn parse_media_playlist(
             }
             continue;
         }
+        if let Some(attrs_raw) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = parse_attributes(attrs_raw);
+            if let Some(uri) = attrs.get("URI")
+                && let Ok(resolved) = resolve_url(uri, base_url)
+            {
+                current_map_uri = Some(resolved);
+            }
+            continue;
+        }
         if let Some(val) = line.strip_prefix("#EXT-X-TWITCH-PREFETCH:") {
             let trimmed = val.trim();
             if !trimmed.is_empty()
                 && let Ok(url) = resolve_url(trimmed, base_url)
             {
-                playlist.prefetch_segments.push(PrefetchSegment { url });
+                playlist.prefetch_segments.push(PrefetchSegment {
+                    url,
+                    map_uri: last_live_map_uri
+                        .clone()
+                        .or_else(|| current_map_uri.clone()),
+                });
             }
             continue;
         }
@@ -276,6 +294,9 @@ pub fn parse_media_playlist(
             if !is_ad && title.eq_ignore_ascii_case("live") {
                 active_ad_daterange = false;
             }
+            if !is_ad && current_map_uri.is_some() {
+                last_live_map_uri = current_map_uri.clone();
+            }
             playlist.segments.push(MediaSegment {
                 sequence: next_sequence,
                 duration,
@@ -283,6 +304,7 @@ pub fn parse_media_playlist(
                 title,
                 is_ad,
                 program_date_time: pending_pdt.take(),
+                map_uri: current_map_uri.clone(),
             });
             next_sequence = next_sequence.saturating_add(1);
         }
@@ -523,6 +545,38 @@ seg502.ts
         assert_eq!(
             playlist.prefetch_segments[0].url,
             "https://video-edge.ttvnw.net/v1/segment/prefetch503.ts"
+        );
+    }
+
+    #[test]
+    fn parses_ext_x_map_init_segments_for_fmp4_playlists() {
+        let raw = r#"#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:100
+#EXT-X-MAP:URI="init-ad.mp4"
+#EXTINF:2.000,Amazon|ad
+ad100.mp4
+#EXT-X-MAP:URI="init-live.mp4"
+#EXTINF:2.000,live
+live101.mp4
+#EXT-X-TWITCH-PREFETCH:prefetch102.mp4
+"#;
+        let base = Url::parse("https://cdn.example.com/v1/").unwrap();
+        let playlist = parse_media_playlist(raw, Some(&base)).unwrap();
+        assert_eq!(playlist.segments.len(), 2);
+        assert!(playlist.segments[0].is_ad);
+        assert_eq!(
+            playlist.segments[0].map_uri.as_deref(),
+            Some("https://cdn.example.com/v1/init-ad.mp4")
+        );
+        assert!(!playlist.segments[1].is_ad);
+        assert_eq!(
+            playlist.segments[1].map_uri.as_deref(),
+            Some("https://cdn.example.com/v1/init-live.mp4")
+        );
+        assert_eq!(
+            playlist.prefetch_segments[0].map_uri.as_deref(),
+            Some("https://cdn.example.com/v1/init-live.mp4")
         );
     }
 }

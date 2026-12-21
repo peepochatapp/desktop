@@ -16,6 +16,7 @@ pub struct BufferedSegment {
 
 #[derive(Debug)]
 pub struct SegmentRingBuffer {
+    init_segment: Option<Vec<u8>>,
     segments: VecDeque<BufferedSegment>,
     total_duration_secs: f64,
     total_bytes: usize,
@@ -32,12 +33,21 @@ impl Default for SegmentRingBuffer {
 impl SegmentRingBuffer {
     pub fn new(max_duration_secs: f64, max_bytes: usize) -> Self {
         Self {
+            init_segment: None,
             segments: VecDeque::new(),
             total_duration_secs: 0.0,
             total_bytes: 0,
             max_duration_secs: max_duration_secs.max(2.0),
             max_bytes: max_bytes.max(1024 * 1024),
         }
+    }
+
+    pub fn set_init_segment(&mut self, bytes: Option<Vec<u8>>) {
+        self.init_segment = bytes;
+    }
+
+    pub fn is_fmp4(&self) -> bool {
+        self.init_segment.is_some()
     }
 
     pub fn push(&mut self, duration_secs: f64, bytes: Vec<u8>) {
@@ -70,6 +80,7 @@ impl SegmentRingBuffer {
     }
 
     pub fn clear(&mut self) {
+        self.init_segment = None;
         self.segments.clear();
         self.total_duration_secs = 0.0;
         self.total_bytes = 0;
@@ -97,8 +108,12 @@ impl SegmentRingBuffer {
             }
         }
         selected.reverse();
-        let cap: usize = selected.iter().map(|s| s.bytes.len()).sum();
+        let init_len = self.init_segment.as_ref().map_or(0, Vec::len);
+        let cap: usize = init_len + selected.iter().map(|s| s.bytes.len()).sum::<usize>();
         let mut out = Vec::with_capacity(cap);
+        if let Some(ref init) = self.init_segment {
+            out.extend_from_slice(init);
+        }
         for seg in selected {
             out.extend_from_slice(&seg.bytes);
         }

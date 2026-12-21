@@ -330,13 +330,10 @@ impl PlayerTile {
         if preference == "auto" {
             self.quality_override = None;
         } else {
-            self.quality_override = Some(preference.clone());
-        }
-        if let Some(ref stream) = self.stream {
-            stream.set_quality(preference);
+            self.quality_override = Some(preference);
         }
         self.menu.close(cx);
-        cx.notify();
+        self.reload_stream(cx);
     }
 
     pub fn save_instant_clip(&mut self, cx: &mut Context<Self>) {
@@ -347,7 +344,7 @@ impl PlayerTile {
             ));
             return;
         };
-        let bytes = stream.export_clip_bytes(CLIP_SECONDS);
+        let (bytes, is_fmp4) = stream.export_clip_bytes(CLIP_SECONDS);
         if bytes.is_empty() {
             cx.emit(PlayerTileEvent::Toast(
                 NoticeLevel::Error,
@@ -360,7 +357,8 @@ impl PlayerTile {
             .unwrap_or_else(std::env::temp_dir)
             .join("Peepochat");
         let stamp = Local::now().format("%Y%m%d-%H%M%S");
-        let path: PathBuf = dir.join(format!("{}-{stamp}.ts", self.login));
+        let ext = if is_fmp4 { "mp4" } else { "ts" };
+        let path: PathBuf = dir.join(format!("{}-{stamp}.{ext}", self.login));
         let path_display = path.display().to_string();
 
         cx.spawn(async move |this, cx| {

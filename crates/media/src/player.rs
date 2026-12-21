@@ -398,7 +398,7 @@ fn run_player_thread(
                     stream_started_at = Instant::now();
                     catching_up = false;
                     let _ = set_property_double(&lib, mpv, "speed", manual_speed);
-                    let _ = set_property_str(&lib, mpv, "demuxer-lavf-format", "mpegts");
+                    let _ = set_property_str(&lib, mpv, "demuxer-lavf-format", "");
                     let _ = run_command(&lib, mpv, &["loadfile", "peepochat://live", "replace"]);
                 }
                 Command::LoadUrl(url) => {
