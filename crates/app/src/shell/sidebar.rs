@@ -27,7 +27,7 @@ use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
-const SIDEBAR_WIDTH: Pixels = px(70.);
+pub(super) const SIDEBAR_WIDTH: Pixels = px(70.);
 const TILE: Pixels = px(44.);
 const TILE_DURATION: Duration = Duration::from_millis(200);
 const INDICATOR_DURATION: Duration = Duration::from_millis(200);
@@ -967,6 +967,7 @@ impl Workspace {
                         });
                     }
                 };
+                let player_active = self.watch.view_active && !self.watch.is_empty();
                 let split_view = is_split_view_active(&config);
                 let active_login = active_channel_login(&config);
                 let in_active_split = peepochat_config::active_split(&config)
@@ -974,6 +975,7 @@ impl Workspace {
                 let can_add_to_split = split_view && !in_active_split;
                 let can_split = can_add_to_split
                     || (!split_view && !active_login.is_empty() && &active_login != login);
+                let split_disabled = player_active;
 
                 let mark = {
                     let weak = weak.clone();
@@ -1039,44 +1041,39 @@ impl Workspace {
                     }
                 };
                 let watching = self.watch.is_watching(login);
-                let mut menu = Menu::new("channel-menu", dismiss)
-                    .phase(phase)
-                    .entry(
+                let mut actions = Vec::new();
+                if can_split || split_disabled {
+                    actions.push(
                         MenuItem::new(
-                            if watching {
-                                "Show stream"
+                            if can_add_to_split {
+                                "Add to Split"
                             } else {
-                                "Watch stream"
+                                "Split"
                             },
-                            watch,
+                            split,
                         )
-                        .icon("tv"),
-                    )
+                        .icon(if can_add_to_split {
+                            "circle-plus"
+                        } else {
+                            "columns-2"
+                        })
+                        .disabled(split_disabled),
+                    );
+                }
+                actions.push(
+                    MenuItem::new(if watching { "Go to stream" } else { "Watch" }, watch)
+                        .icon("play"),
+                );
+                let menu = Menu::new("channel-menu", dismiss)
+                    .phase(phase)
                     .entry(
                         MenuItem::new("Mark as read", mark)
                             .icon("check-check")
                             .disabled(!has_news(login)),
                     )
+                    .separator()
+                    .entry(MenuEntry::Actions(actions))
                     .separator();
-                if can_split {
-                    menu = menu
-                        .entry(
-                            MenuItem::new(
-                                if can_add_to_split {
-                                    "Add to Split"
-                                } else {
-                                    "Split"
-                                },
-                                split,
-                            )
-                            .icon(if can_add_to_split {
-                                "circle-plus"
-                            } else {
-                                "columns-2"
-                            }),
-                        )
-                        .separator();
-                }
                 let mut remove = MenuItem::new(format!("Remove {label}"), remove)
                     .icon("trash")
                     .destructive();
@@ -1195,7 +1192,7 @@ impl Workspace {
                 };
                 let menu = Menu::new("split-menu", dismiss)
                     .phase(phase)
-                    .entry(MenuItem::new("Watch all streams", watch_all).icon("tv"))
+                    .entry(MenuItem::new("Watch all streams", watch_all).icon("play"))
                     .entry(
                         MenuItem::new("Mark as read", mark)
                             .icon("check-check")
@@ -1419,7 +1416,7 @@ impl Workspace {
             .render(&palette);
         let click_login = login.clone();
         let menu_login = login;
-        let tv_badge = div()
+        let play_badge = div()
             .absolute()
             .right(px(-2.))
             .bottom(px(-2.))
@@ -1432,7 +1429,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .child(
-                lucide("tv")
+                lucide("play")
                     .size(px(10.))
                     .text_color(palette.primary_foreground),
             );
@@ -1473,7 +1470,7 @@ impl Workspace {
                     .rounded(radius)
                     .bg(palette.secondary)
                     .child(tile_content(avatars, radius, &palette))
-                    .child(tv_badge),
+                    .child(play_badge),
             )
             .into_any_element()
     }

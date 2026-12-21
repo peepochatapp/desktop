@@ -70,6 +70,16 @@ pub enum PaneEvent {
     RemoveFromSplit(String),
     HeaderPressed(Point<Pixels>),
     WatchStream(String),
+    SwitchChat(String),
+    ClosePlayer,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlayerPaneHeader {
+    pub chat_switcher: Vec<String>,
+    pub can_watch: bool,
+    pub is_watching: bool,
+    pub close_player: bool,
 }
 
 type ConfigSnapshot = (
@@ -343,6 +353,7 @@ enum PaneMenu {
     Emote(EmoteMenu),
     Link(LinkMenu),
     Options(Point<Pixels>),
+    ChatSwitcher(Point<Pixels>),
     Timeout {
         message: Arc<ChatMessage>,
         position: Point<Pixels>,
@@ -390,6 +401,7 @@ pub struct ChatPane {
     image_generation: u64,
     stream_info_expanded: bool,
     removable: bool,
+    player_header: PlayerPaneHeader,
     menu: Dismissible<PaneMenu>,
     emote_picker: Dismissible<Entity<EmotePicker>>,
     reply_tray: Option<ReplyTray>,
@@ -401,6 +413,7 @@ pub struct ChatPane {
     selection: SelectionController,
     row_ids: Vec<SharedString>,
     options_trigger: TriggerBounds,
+    switcher_trigger: TriggerBounds,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -482,6 +495,10 @@ impl ChatPane {
             image_generation: ImageStore::generation(),
             stream_info_expanded: false,
             removable,
+            player_header: PlayerPaneHeader {
+                can_watch: true,
+                ..Default::default()
+            },
             menu: Dismissible::default(),
             hint_keys: Default::default(),
             chatters_window: None,
@@ -495,6 +512,7 @@ impl ChatPane {
             selection: SelectionController::new(selection, cx),
             row_ids: Vec::new(),
             options_trigger: TriggerBounds::default(),
+            switcher_trigger: TriggerBounds::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -523,6 +541,18 @@ impl ChatPane {
     pub fn set_removable(&mut self, removable: bool, cx: &mut Context<Self>) {
         if self.removable != removable {
             self.removable = removable;
+            cx.notify();
+        }
+    }
+
+    pub fn set_player_header(&mut self, header: PlayerPaneHeader, cx: &mut Context<Self>) {
+        if self.player_header != header {
+            self.player_header = header;
+            if self.player_header.chat_switcher.len() < 2
+                && matches!(self.menu.get(), Some(PaneMenu::ChatSwitcher(_)))
+            {
+                self.menu.close(cx);
+            }
             cx.notify();
         }
     }
@@ -1390,25 +1420,55 @@ impl ChatPane {
                                 .child("Connecting…"),
                         )
                     })
-                    .child(
-                        icon_button("pane-watch", "tv")
-                            .app_tooltip(Tooltip::text("Watch stream"))
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                cx.emit(PaneEvent::WatchStream(pane.login.clone()));
-                            })),
-                    )
-                    .child(
-                        icon_button("pane-chatters", "users")
-                            .relative()
-                            .children(
-                                self.hint_keys
-                                    .badge(&crate::shell::hotkeys::OpenChatters, cx),
-                            )
-                            .app_tooltip(Tooltip::text("Chatters"))
-                            .on_click(cx.listener(move |pane, _, window, cx| {
-                                pane.open_chatters(window, cx)
-                            })),
-                    )
+                    .when(self.player_header.chat_switcher.len() >= 2, |this| {
+                        let switcher_open =
+                            matches!(self.menu.get(), Some(PaneMenu::ChatSwitcher(_)));
+                        this.child(
+                            surface("pane-chat-switcher")
+                                .colors(
+                                    if switcher_open {
+                                        palette.foreground.opacity(0.1)
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    },
+                                    palette.accent,
+                                )
+                                .foreground(
+                                    if switcher_open {
+                                        palette.foreground
+                                    } else {
+                                        palette.muted_foreground
+                                    },
+                                    palette.foreground,
+                                )
+                                .relative()
+                                .h(px(24.))
+                                .px_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .tw_rounded_md()
+                                .cursor_pointer()
+                                .app_tooltip(Tooltip::text("Switch chat"))
+                                .child(capture_bounds(self.switcher_trigger.clone()))
+                                .child(lucide("messages-square").size(px(14.)))
+                                .child(lucide("chevron-down").size(px(12.)))
+                                .on_click(cx.listener(
+                                    |pane, event: &gpui_kit::ClickEvent, _, cx| {
+                                        if matches!(
+                                            pane.menu.get(),
+                                            Some(PaneMenu::ChatSwitcher(_))
+                                        ) {
+                                            pane.menu.close(cx);
+                                        } else {
+                                            pane.menu
+                                                .open(PaneMenu::ChatSwitcher(event.position()));
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         icon_button("pane-options", "ellipsis")
                             .relative()
@@ -1428,6 +1488,15 @@ impl ChatPane {
                                 cx.emit(PaneEvent::RemoveFromSplit(pane.login.clone()));
                             },
                         )))
+                    })
+                    .when(self.player_header.close_player, |this| {
+                        this.child(
+                            icon_button("pane-close-player", "x")
+                                .app_tooltip(Tooltip::text("Close player"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(PaneEvent::ClosePlayer);
+                                })),
+                        )
                     }),
             )
     }
@@ -1539,6 +1608,32 @@ impl ChatPane {
             PaneMenu::Options(position) => {
                 let login = self.login.clone();
                 let session = self.session.downgrade();
+                let open_chatters = {
+                    let weak = weak.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |pane, cx| pane.open_chatters(window, cx));
+                    }
+                };
+                let mut actions = vec![MenuItem::new("Chatters", open_chatters).icon("users")];
+                if self.player_header.can_watch {
+                    let watch_weak = weak.clone();
+                    let watch_login = login.clone();
+                    actions.push(
+                        MenuItem::new(
+                            if self.player_header.is_watching {
+                                "Go to stream"
+                            } else {
+                                "Watch"
+                            },
+                            move |_, cx| {
+                                let _ = watch_weak.update(cx, |_, cx| {
+                                    cx.emit(PaneEvent::WatchStream(watch_login.clone()));
+                                });
+                            },
+                        )
+                        .icon("play"),
+                    );
+                }
                 let reload = {
                     let login = login.clone();
                     move |_: &mut Window, cx: &mut App| {
@@ -1555,6 +1650,8 @@ impl ChatPane {
                 let menu = Menu::new("pane-options-menu", dismiss)
                     .phase(phase)
                     .trigger(self.options_trigger.get())
+                    .entry(MenuEntry::Actions(actions))
+                    .separator()
                     .entry(with_hint(
                         MenuItem::new("Reload emotes", reload).icon("refresh-ccw"),
                         &hotkeys::ReloadEmotes,
@@ -1571,7 +1668,58 @@ impl ChatPane {
                         &hotkeys::OpenChatlogs,
                     ))
                     .render(cx);
-                Some(popup_at(*position, Anchor::TopRight, menu))
+                let anchor = self.options_trigger.get().map_or(*position, |bounds| {
+                    gpui_kit::point(bounds.right(), bounds.bottom() + px(2.))
+                });
+                Some(popup_at(anchor, Anchor::TopRight, menu))
+            }
+            PaneMenu::ChatSwitcher(position) => {
+                let palette = *cx.palette();
+                let session = self.session.read(cx);
+                let config = session.config();
+                let mut menu = Menu::new("pane-chat-switcher-menu", dismiss)
+                    .phase(phase)
+                    .width(px(224.))
+                    .trigger(self.switcher_trigger.get())
+                    .entry(MenuEntry::Label("Show chat for".into()));
+                for login in &self.player_header.chat_switcher {
+                    let channel = config.twitch.channels.iter().find(|c| &c.login == login);
+                    let label = channel
+                        .and_then(|c| c.display_name.clone())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| login.clone());
+                    let profile = channel.and_then(|c| c.profile_image_url.clone());
+                    let viewers = session
+                        .room(login)
+                        .and_then(|room| room.read(cx).stream.as_ref().map(|s| s.viewer_count));
+                    let target = login.clone();
+                    let switch_weak = weak.clone();
+                    let mut item = MenuItem::new(label, move |_, cx| {
+                        let _ = switch_weak.update(cx, |_, cx| {
+                            cx.emit(PaneEvent::SwitchChat(target.clone()));
+                        });
+                    })
+                    .leading(channel_avatar(
+                        login,
+                        profile.as_deref(),
+                        px(18.),
+                        cx,
+                    ));
+                    if let Some(count) = viewers {
+                        item = item.trailing(
+                            div()
+                                .flex_shrink_0()
+                                .tw_text_xs()
+                                .text_color(palette.live)
+                                .child(format_viewer_count(count)),
+                        );
+                    }
+                    menu = menu.entry(MenuEntry::Radio(item, login == &self.login));
+                }
+                let anchor = self.switcher_trigger.get().map_or(*position, |bounds| {
+                    gpui_kit::point(bounds.right(), bounds.bottom() + px(2.))
+                });
+                Some(popup_at(anchor, Anchor::TopRight, menu.render(cx)))
             }
             PaneMenu::Timeout {
                 message,

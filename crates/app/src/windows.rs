@@ -1000,7 +1000,9 @@ pub(crate) mod tests {
         main_view.simulate_keystrokes("ctrl-u");
         cx.run_until_parked();
         let handle = secondary(cx, main);
-        click(&mut main_view, "pane-chatters");
+        click(&mut main_view, "pane-options");
+        cx.run_until_parked();
+        click(&mut main_view, "pane-options-menu-0-0");
         cx.run_until_parked();
         assert_eq!(secondary(cx, main), handle);
         let mut view = VisualTestContext::from_window(handle, cx);

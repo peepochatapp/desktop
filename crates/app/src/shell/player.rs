@@ -1,6 +1,6 @@
 use gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, ElementId, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
+    AnyElement, App, AppContext, Bounds, Context, ElementId, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, prelude::FluentBuilder, px,
     relative,
 };
@@ -8,10 +8,12 @@ use peepochat_config::split_layout::{
     ChatSplitLayoutNode, MIN_CHILD_SIZE, SplitLayoutDirection, SplitLayoutEdge,
     clamp_adjacent_split_sizes, normalize_split_layout,
 };
-use peepochat_config::{PLAYER_DESKTOP_SIZE_MAX, PLAYER_DESKTOP_SIZE_MIN, PlayerMode};
+use peepochat_config::{
+    PLAYER_CHAT_MIN_WIDTH_PX, PLAYER_DESKTOP_SIZE_MAX, PLAYER_DESKTOP_SIZE_MIN, PlayerMode,
+};
 use peepochat_model::normalize_login;
 
-use crate::chat::pane::channel_avatar;
+use crate::chat::pane::PlayerPaneHeader;
 use crate::chat::row::lucide;
 use crate::player::{
     PlayerTile, PlayerTileEvent, PopoutPlayerWindow, WatchAction, render_player_details,
@@ -20,13 +22,51 @@ use crate::player::{
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::text::{ShadcnRadius, TailwindText};
-use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::windows;
 
-use super::Workspace;
+use super::{Workspace, sidebar::SIDEBAR_WIDTH};
 
 const DIVIDER_HIT_AREA: Pixels = px(11.);
 const DRAG_ACTIVATION_DISTANCE: f32 = 8.;
+const PLAYER_VERTICAL_BREAKPOINT_PX: f64 = 700.0;
+const PLAYER_MIN_VERTICAL_HEIGHT_PX: f32 = 180.0;
+const PLAYER_MAX_VERTICAL_HEIGHT_RATIO: f32 = 0.55;
+const MULTI_HEADER_HEIGHT_PX: f32 = 36.0;
+
+pub(crate) fn get_player_max_percent(container_width: f64) -> f64 {
+    if !container_width.is_finite() || container_width <= 0.0 {
+        return PLAYER_DESKTOP_SIZE_MAX;
+    }
+    (((container_width - f64::from(PLAYER_CHAT_MIN_WIDTH_PX)) / container_width) * 100.0)
+        .clamp(0.0, PLAYER_DESKTOP_SIZE_MAX)
+}
+
+pub(crate) fn clamp_player_percent(percent: f64, container_width: f64) -> f64 {
+    let normalized = if percent.is_finite() {
+        percent
+    } else {
+        PLAYER_DESKTOP_SIZE_MIN
+    };
+    normalized.clamp(0.0, get_player_max_percent(container_width))
+}
+
+pub(crate) fn get_persisted_player_percent(percent: f64, container_width: f64) -> Option<f64> {
+    let max = get_player_max_percent(container_width).floor();
+    if max < PLAYER_DESKTOP_SIZE_MIN {
+        return None;
+    }
+    Some(
+        percent
+            .round()
+            .clamp(PLAYER_DESKTOP_SIZE_MIN, PLAYER_DESKTOP_SIZE_MAX.min(max)),
+    )
+}
+
+pub(crate) fn should_use_vertical_layout(container_width: f64) -> bool {
+    container_width.is_finite()
+        && container_width > 0.0
+        && container_width < PLAYER_VERTICAL_BREAKPOINT_PX
+}
 
 pub(super) struct PlayerSplitResize {
     pub(super) start_x: Pixels,
@@ -367,6 +407,16 @@ impl Workspace {
         }
     }
 
+    pub fn switch_player_chat(&mut self, login: &str, cx: &mut Context<Self>) {
+        self.watch = watch_reduce(
+            &self.watch,
+            WatchAction::SetChat {
+                login: normalize_login(login),
+            },
+        );
+        cx.notify();
+    }
+
     pub(super) fn render_player_workspace(
         &mut self,
         window: &mut Window,
@@ -392,15 +442,23 @@ impl Workspace {
         }
         self.sync_visible_rooms(std::slice::from_ref(&chat_login), cx);
 
-        let player_cfg = self.config(cx).player.clone();
-        let percent = self
-            .player_split_drag
-            .as_ref()
-            .map_or(player_cfg.desktop_size_percent, |drag| drag.preview_percent)
-            .clamp(PLAYER_DESKTOP_SIZE_MIN, PLAYER_DESKTOP_SIZE_MAX);
+        let viewport = window.viewport_size();
+        let sidebar_width = if self.sidebar_visible {
+            f32::from(SIDEBAR_WIDTH)
+        } else {
+            0.0
+        };
+        let available_width = (f32::from(viewport.width) - sidebar_width).max(0.0);
+        let available_height = (f32::from(viewport.height) - 36.0).max(0.0);
+        let vertical = should_use_vertical_layout(f64::from(available_width));
+        if vertical && self.player_split_drag.is_some() {
+            self.player_split_drag = None;
+        }
 
+        let player_cfg = self.config(cx).player.clone();
         let single_stream = logins.len() == 1;
-        let show_details = !player_cfg.hide_stream_info_enabled
+        let show_details = !vertical
+            && !player_cfg.hide_stream_info_enabled
             && (player_cfg.mode != PlayerMode::Multi || single_stream);
 
         let video_section = if player_cfg.mode == PlayerMode::Multi {
@@ -452,84 +510,144 @@ impl Workspace {
                 .into_any_element()
         };
 
-        let chat_switcher =
-            (logins.len() > 1).then(|| self.render_chat_switcher(&logins, &chat_login, cx));
-        let chat_pane = self.pane(&chat_login, false, window, cx);
-        let chat_section = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .children(chat_switcher)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .children(chat_pane),
-            );
+        let player_header = PlayerPaneHeader {
+            chat_switcher: if player_cfg.mode == PlayerMode::Multi && logins.len() >= 2 {
+                logins.clone()
+            } else {
+                Vec::new()
+            },
+            can_watch: false,
+            is_watching: true,
+            close_player: player_cfg.mode != PlayerMode::Multi || single_stream,
+        };
+        let chat_pane = self.pane_with_header(&chat_login, false, player_header, window, cx);
 
         let area_bounds = self.player_area_bounds.clone();
+        if vertical {
+            let header_extra = if player_cfg.mode == PlayerMode::Multi && logins.len() > 1 {
+                MULTI_HEADER_HEIGHT_PX
+            } else {
+                0.0
+            };
+            let max_height = (available_height * PLAYER_MAX_VERTICAL_HEIGHT_RATIO)
+                .max(PLAYER_MIN_VERTICAL_HEIGHT_PX);
+            let player_height = ((available_width * 9.0 / 16.0) + header_extra)
+                .clamp(PLAYER_MIN_VERTICAL_HEIGHT_PX, max_height);
+            return div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        move |bounds, _, _| area_bounds.set(Some(bounds)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(player_height))
+                        .flex_shrink_0()
+                        .flex()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(video_section),
+                )
+                .child(div().h_px().w_full().flex_shrink_0().bg(palette.border))
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .children(chat_pane),
+                )
+                .into_any_element();
+        }
+
+        let container_width = f64::from(available_width);
+        let raw_percent = self
+            .player_split_drag
+            .as_ref()
+            .map_or(player_cfg.desktop_size_percent, |drag| drag.preview_percent);
+        let percent = clamp_player_percent(raw_percent, container_width);
+        let can_resize = get_player_max_percent(container_width).floor() >= PLAYER_DESKTOP_SIZE_MIN;
+
         let active_drag = self.player_split_drag.is_some();
         let half = (DIVIDER_HIT_AREA - px(1.)) / 2.;
-        let divider = div()
-            .relative()
-            .flex_shrink_0()
-            .w_px()
-            .h_full()
-            .bg(palette.border)
-            .child(deferred(
-                div()
-                    .id("player-chat-divider")
-                    .group("player-chat-divider-group")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(-half)
-                    .w(DIVIDER_HIT_AREA)
-                    .cursor_col_resize()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .block_mouse_except_scroll()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if event.click_count >= 2 {
-                                workspace.update_config(cx, |config| {
-                                    let mut next = config.clone();
-                                    next.player.desktop_size_percent =
-                                        peepochat_config::PLAYER_DESKTOP_SIZE_DEFAULT;
-                                    next
+        let divider = can_resize.then(|| {
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w_px()
+                .h_full()
+                .bg(palette.border)
+                .child(deferred(
+                    div()
+                        .id("player-chat-divider")
+                        .group("player-chat-divider-group")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(-half)
+                        .w(DIVIDER_HIT_AREA)
+                        .cursor_col_resize()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .block_mouse_except_scroll()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if event.click_count >= 2 {
+                                    let width = workspace
+                                        .player_area_bounds
+                                        .get()
+                                        .map_or(container_width, |b| f64::from(b.size.width));
+                                    if let Some(next_pct) =
+                                        get_persisted_player_percent(PLAYER_DESKTOP_SIZE_MAX, width)
+                                    {
+                                        workspace.update_config(cx, |config| {
+                                            let mut next = config.clone();
+                                            next.player.desktop_size_percent = next_pct;
+                                            next
+                                        });
+                                    }
+                                    return;
+                                }
+                                workspace.player_split_drag = Some(PlayerSplitResize {
+                                    start_x: event.position.x,
+                                    start_percent: percent,
+                                    preview_percent: percent,
                                 });
-                                return;
-                            }
-                            workspace.player_split_drag = Some(PlayerSplitResize {
-                                start_x: event.position.x,
-                                start_percent: percent,
-                                preview_percent: percent,
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w_px()
-                            .h_full()
-                            .bg(if active_drag {
-                                palette.primary.opacity(0.6)
-                            } else {
-                                palette.border
-                            })
-                            .group_hover("player-chat-divider-group", move |style| {
-                                style.bg(palette.primary.opacity(0.6))
+                                cx.notify();
                             }),
-                    ),
-            ));
+                        )
+                        .child(
+                            div()
+                                .w_px()
+                                .h_full()
+                                .bg(if active_drag {
+                                    palette.primary.opacity(0.6)
+                                } else {
+                                    palette.border
+                                })
+                                .group_hover("player-chat-divider-group", move |style| {
+                                    style.bg(palette.primary.opacity(0.6))
+                                }),
+                        ),
+                ))
+        });
 
         div()
             .relative()
@@ -558,122 +676,17 @@ impl Workspace {
                     .flex_shrink(1.)
                     .child(video_section),
             )
-            .child(divider)
+            .children(divider)
             .child(
                 div()
                     .flex()
-                    .min_w_0()
+                    .min_w(px(PLAYER_CHAT_MIN_WIDTH_PX as f32))
                     .min_h_0()
                     .overflow_hidden()
                     .flex_basis(relative(((100.0 - percent) / 100.0) as f32))
                     .flex_grow((100.0 - percent) as f32)
                     .flex_shrink(1.)
-                    .child(chat_section),
-            )
-            .into_any_element()
-    }
-
-    fn render_chat_switcher(
-        &self,
-        logins: &[String],
-        selected: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = *cx.palette();
-        let config = self.config(cx);
-
-        let chips: Vec<AnyElement> = logins
-            .iter()
-            .map(|login| {
-                let is_selected = login == selected;
-                let channel = config.twitch.channels.iter().find(|c| &c.login == login);
-                let label = channel
-                    .and_then(|c| c.display_name.clone())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| login.clone());
-                let profile = channel.and_then(|c| c.profile_image_url.clone());
-                let target = login.clone();
-                surface(ElementId::Name(format!("player-chat-tab-{login}").into()))
-                    .colors(
-                        if is_selected {
-                            palette.primary.opacity(0.18)
-                        } else {
-                            gpui_kit::transparent_black()
-                        },
-                        palette.accent,
-                    )
-                    .foreground(
-                        if is_selected {
-                            palette.foreground
-                        } else {
-                            palette.muted_foreground
-                        },
-                        palette.foreground,
-                    )
-                    .h(px(26.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .tw_rounded_md()
-                    .cursor_pointer()
-                    .tw_text_xs()
-                    .font_weight(if is_selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .on_click(cx.listener(move |workspace, _, _, cx| {
-                        workspace.watch = watch_reduce(
-                            &workspace.watch,
-                            WatchAction::SetChat {
-                                login: target.clone(),
-                            },
-                        );
-                        cx.notify();
-                    }))
-                    .child(channel_avatar(login, profile.as_deref(), px(16.), cx))
-                    .child(div().max_w(px(96.)).truncate().child(label))
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .h(px(36.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_1()
-            .px_2()
-            .border_b_1()
-            .border_color(palette.border)
-            .bg(palette.sidebar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .children(chips),
-            )
-            .child(
-                surface("player-close-all")
-                    .colors(gpui_kit::transparent_black(), palette.accent)
-                    .foreground(palette.muted_foreground, palette.foreground)
-                    .size(px(24.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .tw_rounded_md()
-                    .cursor_pointer()
-                    .app_tooltip(Tooltip::text("Close all streams"))
-                    .on_click(cx.listener(|workspace, _, _, cx| {
-                        workspace.close_all_players(cx);
-                    }))
-                    .child(lucide("x").size(px(14.))),
+                    .children(chat_pane),
             )
             .into_any_element()
     }
@@ -960,9 +973,9 @@ impl Workspace {
             if let Some(bounds) = self.player_area_bounds.get()
                 && bounds.size.width > px(0.)
             {
+                let width = f64::from(bounds.size.width);
                 let delta = f64::from((position.x - resize.start_x) / bounds.size.width) * 100.0;
-                let next = (resize.start_percent + delta)
-                    .clamp(PLAYER_DESKTOP_SIZE_MIN, PLAYER_DESKTOP_SIZE_MAX);
+                let next = clamp_player_percent(resize.start_percent + delta, width);
                 if (next - resize.preview_percent).abs() > 0.05 {
                     resize.preview_percent = next;
                     cx.notify();
@@ -1031,12 +1044,17 @@ impl Workspace {
     pub(super) fn finish_player_interactions(&mut self, cx: &mut Context<Self>) {
         if let Some(resize) = self.player_split_drag.take() {
             if (resize.preview_percent - resize.start_percent).abs() > 0.05 {
-                let percent = (resize.preview_percent * 10.0).round() / 10.0;
-                self.update_config(cx, |config| {
-                    let mut next = config.clone();
-                    next.player.desktop_size_percent = percent;
-                    next
-                });
+                let width = self
+                    .player_area_bounds
+                    .get()
+                    .map_or(0.0, |b| f64::from(b.size.width));
+                if let Some(percent) = get_persisted_player_percent(resize.preview_percent, width) {
+                    self.update_config(cx, |config| {
+                        let mut next = config.clone();
+                        next.player.desktop_size_percent = percent;
+                        next
+                    });
+                }
             }
             cx.notify();
         }
@@ -1090,5 +1108,34 @@ impl Workspace {
         self.player_split_drag.is_some()
             || self.player_tile_resize.is_some()
             || self.player_tile_drag.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_max_percent_preserves_chat_minimum_width() {
+        assert!((get_player_max_percent(1000.0) - 66.0).abs() < 0.01);
+        assert_eq!(get_player_max_percent(340.0), 0.0);
+        assert_eq!(get_player_max_percent(200.0), 0.0);
+        assert_eq!(get_player_max_percent(0.0), PLAYER_DESKTOP_SIZE_MAX);
+    }
+
+    #[test]
+    fn clamp_and_persist_respect_chat_min_width() {
+        assert!((clamp_player_percent(99.0, 1000.0) - 66.0).abs() < 0.01);
+        assert_eq!(get_persisted_player_percent(99.0, 1000.0), Some(66.0));
+        assert_eq!(get_persisted_player_percent(50.4, 1000.0), Some(50.0));
+        assert_eq!(get_persisted_player_percent(50.0, 340.0), None);
+    }
+
+    #[test]
+    fn switches_to_vertical_layout_when_too_narrow_for_player_and_chat() {
+        assert!(should_use_vertical_layout(699.0));
+        assert!(should_use_vertical_layout(500.0));
+        assert!(!should_use_vertical_layout(700.0));
+        assert!(!should_use_vertical_layout(1200.0));
     }
 }

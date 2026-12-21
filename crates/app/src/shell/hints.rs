@@ -184,7 +184,6 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(350));
         view.run_until_parked();
         let controls = [
-            hotkeys::OpenChatters.name(),
             hotkeys::ToggleEmotePicker.name(),
             hotkeys::ToggleChatModes.name(),
         ];

@@ -186,8 +186,10 @@ impl MenuItem {
 
 pub enum MenuEntry {
     Item(MenuItem),
+    Actions(Vec<MenuItem>),
     Label(SharedString),
     Checkbox(MenuItem, bool),
+    Radio(MenuItem, bool),
     Separator,
 }
 
@@ -280,6 +282,13 @@ impl Menu {
                 MenuEntry::Item(item) => {
                     panel.child(render_item(id, item, open, &self.on_dismiss, cx))
                 }
+                MenuEntry::Actions(actions) => {
+                    if let Some(element) = render_actions(id, actions, open, &self.on_dismiss, cx) {
+                        panel.child(element)
+                    } else {
+                        panel
+                    }
+                }
                 MenuEntry::Label(label) => panel.child(
                     div()
                         .px_1p5()
@@ -297,6 +306,9 @@ impl Menu {
                     &self.on_dismiss,
                     cx,
                 )),
+                MenuEntry::Radio(item, selected) => {
+                    panel.child(render_radio(id, item, selected, open, &self.on_dismiss, cx))
+                }
                 MenuEntry::Separator => {
                     panel.child(div().mx_neg_1().my_1().h_px().bg(palette.border))
                 }
@@ -418,6 +430,135 @@ fn render_checkbox(
         .child(check)
         .child(div().min_w_0().truncate().child(item.label))
         .into_any_element()
+}
+
+fn render_actions(
+    id: SharedString,
+    mut actions: Vec<MenuItem>,
+    open: bool,
+    dismiss: &MenuAction,
+    cx: &App,
+) -> Option<AnyElement> {
+    if actions.is_empty() {
+        return None;
+    }
+    if actions.len() == 1 {
+        return Some(render_item(id, actions.remove(0), open, dismiss, cx));
+    }
+    let palette = *cx.palette();
+    let mut row = div().flex().items_stretch().gap_1();
+    for (index, item) in actions.into_iter().enumerate() {
+        if index > 0 {
+            row = row.child(div().my_neg_1().w_px().flex_shrink_0().bg(palette.border));
+        }
+        let tile_id = SharedString::from(format!("{id}-{index}"));
+        let color = if item.destructive {
+            palette.destructive
+        } else if item.disabled {
+            palette.muted_foreground
+        } else {
+            palette.popover_foreground
+        };
+        let hover = if item.destructive {
+            palette
+                .destructive
+                .opacity(if palette.is_dark { 0.2 } else { 0.1 })
+        } else {
+            palette.foreground.opacity(0.1)
+        };
+        let on_select = item.on_select.clone();
+        let dismiss = dismiss.clone();
+        let tile = div()
+            .id(tile_id)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .py_2p5()
+            .px_1p5()
+            .tw_rounded_md()
+            .tw_text_xs()
+            .text_color(color)
+            .when(item.disabled, |this| this.opacity(0.5))
+            .when(!item.disabled, |this| {
+                this.cursor_pointer().hover(move |style| style.bg(hover))
+            })
+            .when(open && !item.disabled, |this| {
+                this.on_click(move |_, window, cx| {
+                    dismiss(window, cx);
+                    on_select(window, cx);
+                })
+            })
+            .when_some(item.icon, |this, icon| {
+                this.child(lucide(icon).size(px(20.)).flex_shrink_0().text_color(color))
+            })
+            .child(div().max_w_full().truncate().child(item.label));
+        row = row.child(if open {
+            tile.test_support().into_any_element()
+        } else {
+            tile.into_any_element()
+        });
+    }
+    Some(row.into_any_element())
+}
+
+fn render_radio(
+    id: SharedString,
+    item: MenuItem,
+    selected: bool,
+    open: bool,
+    dismiss: &MenuAction,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    let hover = palette.foreground.opacity(0.1);
+    let on_select = item.on_select.clone();
+    let dismiss = dismiss.clone();
+    let indicator = div()
+        .size(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(selected, |this| {
+            this.child(
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(palette.popover_foreground),
+            )
+        });
+    let row = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .py_1()
+        .tw_rounded_md()
+        .tw_text_sm()
+        .text_color(palette.popover_foreground)
+        .when(!item.disabled, |this| {
+            this.cursor_pointer().hover(move |style| style.bg(hover))
+        })
+        .when(open && !item.disabled, |this| {
+            this.on_click(move |_, window, cx| {
+                dismiss(window, cx);
+                on_select(window, cx);
+            })
+        })
+        .child(indicator)
+        .children(item.leading)
+        .child(div().flex_1().min_w_0().truncate().child(item.label))
+        .children(item.trailing);
+    if open {
+        row.test_support().into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 pub fn popup_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {

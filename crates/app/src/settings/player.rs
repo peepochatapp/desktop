@@ -165,7 +165,7 @@ impl Settings {
             .px_4()
             .py_3()
             .child(
-                lucide(if mpv.available { "tv" } else { "shield-alert" })
+                lucide(if mpv.available { "play" } else { "shield-alert" })
                     .size(px(18.))
                     .text_color(if mpv.available {
                         palette.primary

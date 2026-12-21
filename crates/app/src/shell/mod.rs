@@ -24,7 +24,7 @@ use gpui_kit::{
 use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
 
-use crate::chat::pane::{ChatPane, PaneEvent};
+use crate::chat::pane::{ChatPane, PaneEvent, PlayerPaneHeader};
 use crate::dialogs::add_channel::AddChannelDialog;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
@@ -355,15 +355,36 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ChatPane>> {
+        let default_header = PlayerPaneHeader {
+            chat_switcher: Vec::new(),
+            can_watch: true,
+            is_watching: self.watch.is_watching(login),
+            close_player: false,
+        };
+        self.pane_with_header(login, removable, default_header, window, cx)
+    }
+
+    pub(super) fn pane_with_header(
+        &mut self,
+        login: &str,
+        removable: bool,
+        player_header: PlayerPaneHeader,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatPane>> {
         if let Some(pane) = self.panes.get(login) {
             let pane = pane.clone();
-            pane.update(cx, |pane, cx| pane.set_removable(removable, cx));
+            pane.update(cx, |pane, cx| {
+                pane.set_removable(removable, cx);
+                pane.set_player_header(player_header, cx);
+            });
             return Some(pane);
         }
         let room = self.session.read(cx).room(login)?;
         let session = self.session.clone();
         let login_owned = login.to_owned();
         let pane = cx.new(|cx| ChatPane::new(login_owned, session, room, removable, window, cx));
+        pane.update(cx, |pane, cx| pane.set_player_header(player_header, cx));
         cx.subscribe_in(
             &pane,
             window,
@@ -393,6 +414,13 @@ impl Workspace {
                 }
                 PaneEvent::WatchStream(login) => {
                     workspace.open_player(login, window, cx);
+                }
+                PaneEvent::SwitchChat(login) => {
+                    workspace.switch_player_chat(login, cx);
+                }
+                PaneEvent::ClosePlayer => {
+                    let login = pane.read(cx).login().to_owned();
+                    workspace.close_player(&login, cx);
                 }
             },
         )

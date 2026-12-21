@@ -106,7 +106,7 @@ impl SettingsPage {
             SettingsPage::Accounts => "user-cog",
             SettingsPage::Appearance => "paintbrush",
             SettingsPage::Chat => "message-square",
-            SettingsPage::Player => "tv",
+            SettingsPage::Player => "play",
             SettingsPage::Users => "users",
             SettingsPage::Notifications => "bell",
             SettingsPage::LinkPreviews => "link-2",
