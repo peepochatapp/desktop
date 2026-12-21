@@ -6102,6 +6102,7 @@ dependencies = [
  "libloading",
  "parking_lot 0.13.0",
  "pretty_assertions",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

@@ -83,9 +83,14 @@ icons = [
     "packaging/icons/icon.ico",
     "packaging/icons/512x512.png",
 ]
+resources = [
+    "packaging/libmpv/libmpv-2.dll",
+    "packaging/libmpv/libmpv.so.2",
+]
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+frameworks = ["packaging/libmpv/libmpv.2.dylib"]
 
 [package.metadata.packager.nsis]
 installer-icon = "packaging/icons/icon.ico"

@@ -1,7 +1,7 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
@@ -100,6 +100,7 @@ pub type MpvStreamCbOpenRoFn = unsafe extern "C" fn(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MpvAvailability {
     pub available: bool,
+    pub bundled: bool,
     pub api_version: Option<(u32, u32)>,
     pub source: Option<String>,
     pub error: Option<String>,
@@ -108,6 +109,7 @@ pub struct MpvAvailability {
 pub struct MpvLibrary {
     _lib: Library,
     source: String,
+    bundled: bool,
     api_version: (u32, u32),
     pub mpv_error_string: unsafe extern "C" fn(error: c_int) -> *const c_char,
     pub mpv_free: unsafe extern "C" fn(data: *mut c_void),
@@ -191,12 +193,14 @@ pub fn availability() -> MpvAvailability {
     match load() {
         Ok(lib) => MpvAvailability {
             available: true,
+            bundled: lib.bundled,
             api_version: Some(lib.api_version),
             source: Some(lib.source.clone()),
             error: None,
         },
         Err(err) => MpvAvailability {
             available: false,
+            bundled: false,
             api_version: None,
             source: None,
             error: Some(err.to_string()),
@@ -228,15 +232,34 @@ impl MpvLibrary {
     }
 }
 
-fn candidate_paths() -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Ok(custom) = std::env::var("PEEPOCHAT_LIBMPV_PATH")
-        && !custom.trim().is_empty()
-    {
-        candidates.push(custom);
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    path: String,
+    bundled: bool,
+}
 
-    let names: &[&str] = if cfg!(target_os = "windows") {
+fn bundled_relative_dirs() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &[""]
+    } else if cfg!(target_os = "macos") {
+        &["../Frameworks", "../Resources", ""]
+    } else {
+        &["../lib/peepochat", "../lib", ""]
+    }
+}
+
+fn library_names() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &["libmpv-2.dll", "mpv-2.dll", "libmpv.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libmpv.2.dylib", "libmpv.dylib"]
+    } else {
+        &["libmpv.so.2", "libmpv.so"]
+    }
+}
+
+fn system_paths() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
         &["libmpv-2.dll", "mpv-2.dll", "libmpv.dll"]
     } else if cfg!(target_os = "macos") {
         &[
@@ -247,42 +270,77 @@ fn candidate_paths() -> Vec<String> {
         ]
     } else {
         &["libmpv.so.2", "libmpv.so"]
-    };
+    }
+}
 
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+fn candidate_paths_with(custom_env: Option<&str>, exe_dir: Option<&Path>) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    if let Some(custom) = custom_env
+        && !custom.trim().is_empty()
     {
-        for name in names {
-            if !name.starts_with('/') {
-                let candidate: PathBuf = dir.join(name);
-                if candidate.exists() {
-                    candidates.push(candidate.to_string_lossy().into_owned());
+        candidates.push(Candidate {
+            path: custom.to_owned(),
+            bundled: false,
+        });
+    }
+
+    if let Some(dir) = exe_dir {
+        for rel in bundled_relative_dirs() {
+            let base = if rel.is_empty() {
+                dir.to_path_buf()
+            } else {
+                dir.join(rel)
+            };
+            for name in library_names() {
+                let candidate = base.join(name);
+                if candidate.is_file() {
+                    let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    let path = resolved.to_string_lossy().into_owned();
+                    if !candidates.iter().any(|existing| existing.path == path) {
+                        candidates.push(Candidate {
+                            path,
+                            bundled: true,
+                        });
+                    }
                 }
             }
         }
     }
 
-    for name in names {
-        candidates.push((*name).to_owned());
+    for name in system_paths() {
+        candidates.push(Candidate {
+            path: (*name).to_owned(),
+            bundled: false,
+        });
     }
     candidates
+}
+
+fn candidate_paths() -> Vec<Candidate> {
+    let custom = std::env::var("PEEPOCHAT_LIBMPV_PATH").ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    candidate_paths_with(custom.as_deref(), exe_dir.as_deref())
 }
 
 fn load_inner() -> Result<Arc<MpvLibrary>, String> {
     let mut last_err = String::from("no candidate library found");
     for candidate in candidate_paths() {
-        let lib = match unsafe { Library::new(&candidate) } {
+        let lib = match unsafe { Library::new(&candidate.path) } {
             Ok(lib) => lib,
             Err(err) => {
-                last_err = format!("{candidate}: {err}");
+                last_err = format!("{}: {err}", candidate.path);
                 continue;
             }
         };
 
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
-                let loaded: libloading::Symbol<'_, $ty> = unsafe { lib.get($name) }
-                    .map_err(|err| format!("{candidate}: missing symbol {:?}: {err}", $name))?;
+                let loaded: libloading::Symbol<'_, $ty> =
+                    unsafe { lib.get($name) }.map_err(|err| {
+                        format!("{}: missing symbol {:?}: {err}", candidate.path, $name)
+                    })?;
                 *loaded
             }};
         }
@@ -298,7 +356,8 @@ fn load_inner() -> Result<Arc<MpvLibrary>, String> {
         );
 
         let loaded = MpvLibrary {
-            source: candidate.clone(),
+            source: candidate.path.clone(),
+            bundled: candidate.bundled,
             api_version,
             mpv_error_string: sym!(
                 b"mpv_error_string\0",
@@ -394,4 +453,56 @@ fn load_inner() -> Result<Arc<MpvLibrary>, String> {
 
 pub fn cstring(value: &str) -> Result<CString, MediaError> {
     CString::new(value).map_err(|_| MediaError::InvalidString)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_env_takes_precedence_over_bundled_and_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let bundled_rel = bundled_relative_dirs()[0];
+        let bundled_dir = if bundled_rel.is_empty() {
+            exe_dir.clone()
+        } else {
+            exe_dir.join(bundled_rel)
+        };
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        let bundled_file = bundled_dir.join(library_names()[0]);
+        std::fs::write(&bundled_file, b"").unwrap();
+        let expected_bundled = std::fs::canonicalize(&bundled_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let candidates = candidate_paths_with(Some("/custom/libmpv"), Some(&exe_dir));
+        assert_eq!(
+            candidates[0],
+            Candidate {
+                path: "/custom/libmpv".to_owned(),
+                bundled: false,
+            }
+        );
+        assert_eq!(
+            candidates[1],
+            Candidate {
+                path: expected_bundled,
+                bundled: true,
+            }
+        );
+        assert!(candidates.iter().skip(2).all(|c| !c.bundled));
+        assert_eq!(candidates[2].path, system_paths()[0]);
+    }
+
+    #[test]
+    fn missing_bundled_files_fall_back_to_system_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidates = candidate_paths_with(None, Some(dir.path()));
+        assert_eq!(candidates.len(), system_paths().len());
+        assert!(candidates.iter().all(|c| !c.bundled));
+    }
 }

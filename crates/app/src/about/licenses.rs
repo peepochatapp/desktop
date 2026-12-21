@@ -66,6 +66,8 @@ fn continues_paragraph(line: &str) -> bool {
 #[derive(Default, Deserialize)]
 struct Catalog {
     assets: Vec<Component>,
+    #[serde(default)]
+    media: Vec<Component>,
     crates: Vec<Component>,
     texts: Vec<SharedString>,
 }
@@ -87,20 +89,41 @@ enum Row {
 
 impl Catalog {
     fn row(&'static self, index: usize) -> Option<Row> {
-        let crates = self.assets.len() + 1;
-        if index == 0 {
-            Some(Row::Header("Fonts and icons"))
-        } else if index < crates {
-            self.assets.get(index - 1).map(Row::Component)
-        } else if index == crates {
+        let mut cursor = index;
+        if cursor == 0 {
+            return Some(Row::Header("Fonts and icons"));
+        }
+        cursor -= 1;
+        if cursor < self.assets.len() {
+            return self.assets.get(cursor).map(Row::Component);
+        }
+        cursor -= self.assets.len();
+
+        if !self.media.is_empty() {
+            if cursor == 0 {
+                return Some(Row::Header("Media libraries"));
+            }
+            cursor -= 1;
+            if cursor < self.media.len() {
+                return self.media.get(cursor).map(Row::Component);
+            }
+            cursor -= self.media.len();
+        }
+
+        if cursor == 0 {
             Some(Row::Header("Libraries"))
         } else {
-            self.crates.get(index - crates - 1).map(Row::Component)
+            self.crates.get(cursor - 1).map(Row::Component)
         }
     }
 
     fn row_count(&self) -> usize {
-        self.assets.len() + self.crates.len() + 2
+        let media_rows = if self.media.is_empty() {
+            0
+        } else {
+            self.media.len() + 1
+        };
+        self.assets.len() + media_rows + self.crates.len() + 2
     }
 }
 
@@ -207,7 +230,7 @@ pub(super) fn render_license(
         .as_ref()
         .map(|version| format!("{version} · "))
         .unwrap_or_default();
-    let link = if component.version.is_some() {
+    let link = if component.url.starts_with("https://crates.io/") {
         "crates.io"
     } else {
         "Website"
@@ -295,8 +318,21 @@ mod tests {
                 }
             }
         }
+        for component in &CATALOG.media {
+            let name = &component.name;
+            assert!(!component.licenses.is_empty(), "{name}");
+            assert!(!component.texts.is_empty(), "{name}");
+            assert!(component.url.starts_with("https://"), "{name}");
+            for index in &component.texts {
+                let text = &CATALOG.texts[*index];
+                assert!(text.len() > 80, "{name}");
+            }
+        }
         for name in ["Lucide", "Outfit"] {
             assert!(CATALOG.assets.iter().any(|asset| asset.name == name));
+        }
+        for name in ["mpv", "ffmpeg", "libplacebo", "libass", "dav1d"] {
+            assert!(CATALOG.media.iter().any(|media| media.name == name));
         }
     }
 

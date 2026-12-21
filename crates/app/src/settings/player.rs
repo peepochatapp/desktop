@@ -187,7 +187,8 @@ impl Settings {
                                     .api_version
                                     .map(|(maj, min)| format!(" (API {maj}.{min})"))
                                     .unwrap_or_default();
-                                format!("Native libmpv engine ready{ver}")
+                                let kind = if mpv.bundled { "Bundled" } else { "System" };
+                                format!("{kind} libmpv engine ready{ver}")
                             } else {
                                 "libmpv library not found".to_owned()
                             }),
