@@ -7,7 +7,7 @@ mod picker;
 pub mod pings;
 mod room;
 mod roster;
-mod secrets;
+pub(crate) mod secrets;
 mod seventv;
 
 use std::collections::{HashMap, HashSet};

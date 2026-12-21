@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::link_previews::LinkPreviewSettings;
+use crate::player::PlayerPrefs;
 use crate::session::write_private_atomic;
 use crate::spellcheck::SpellcheckSettings;
 use crate::theme::{ColorScheme, ThemeMode};
@@ -42,6 +43,7 @@ pub struct UiState {
     pub link_previews: LinkPreviewSettings,
     pub file_uploader: UploaderSettings,
     pub spellcheck: SpellcheckSettings,
+    pub player: PlayerPrefs,
 }
 
 fn deserialize_keybindings<'de, D: serde::Deserializer<'de>>(
@@ -83,6 +85,7 @@ impl Default for UiState {
             link_previews: LinkPreviewSettings::default(),
             file_uploader: UploaderSettings::default(),
             spellcheck: SpellcheckSettings::default(),
+            player: PlayerPrefs::default(),
         }
     }
 }
@@ -225,6 +228,7 @@ mod tests {
                 enabled: false,
                 words: ["zorp".to_owned()].into(),
             },
+            player: PlayerPrefs::default(),
         };
         store.save(&state).expect("save");
         assert_eq!(store.load(), state);
@@ -250,5 +254,6 @@ mod tests {
         assert!(!partial.link_previews.enabled);
         assert_eq!(partial.file_uploader, UploaderSettings::default());
         assert_eq!(partial.spellcheck, SpellcheckSettings::default());
+        assert_eq!(partial.player, PlayerPrefs::default());
     }
 }

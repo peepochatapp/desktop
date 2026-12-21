@@ -69,6 +69,7 @@ pub enum PaneEvent {
     Mention(String),
     RemoveFromSplit(String),
     HeaderPressed(Point<Pixels>),
+    WatchStream(String),
 }
 
 type ConfigSnapshot = (
@@ -1389,6 +1390,13 @@ impl ChatPane {
                                 .child("Connecting…"),
                         )
                     })
+                    .child(
+                        icon_button("pane-watch", "tv")
+                            .app_tooltip(Tooltip::text("Watch stream"))
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                cx.emit(PaneEvent::WatchStream(pane.login.clone()));
+                            })),
+                    )
                     .child(
                         icon_button("pane-chatters", "users")
                             .relative()

@@ -9,6 +9,7 @@ mod dialogs;
 mod download;
 mod images;
 mod link_previews;
+mod player;
 mod runtime;
 #[cfg(test)]
 mod screenshots;

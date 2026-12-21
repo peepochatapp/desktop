@@ -2,6 +2,7 @@ mod account_menu;
 pub(crate) mod hints;
 pub mod hotkeys;
 mod notifications;
+mod player;
 mod search;
 mod sidebar;
 mod split;
@@ -44,6 +45,10 @@ pub enum WorkspaceMenu {
     },
     Split {
         split_id: String,
+        position: Point<Pixels>,
+    },
+    Player {
+        login: Option<String>,
         position: Point<Pixels>,
     },
     Account,
@@ -121,6 +126,14 @@ pub struct Workspace {
     sidebar_generation: u64,
     watched_rooms: HashMap<String, sidebar::WatchedRoom>,
     geometry: Rc<RefCell<Geometry>>,
+    watch: crate::player::WatchState,
+    player_tiles: HashMap<String, Entity<crate::player::PlayerTile>>,
+    popout_windows: HashMap<String, AnyWindowHandle>,
+    player_split_drag: Option<player::PlayerSplitResize>,
+    player_area_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    player_tile_resize: Option<player::PlayerTileResize>,
+    player_tile_drag: Option<player::PlayerTileDrag>,
+    player_geometry: Rc<RefCell<Geometry>>,
     toasts: Entity<ToastLayer>,
     hints: hints::ShortcutHints,
     bounds_task: Option<Task<()>>,
@@ -165,6 +178,7 @@ impl Workspace {
                     }
                     SessionEvent::ConfigChanged => {
                         workspace.prune_panes(cx);
+                        workspace.sync_player_visibility(cx);
                         cx.notify();
                     }
                     SessionEvent::AuthChanged => cx.notify(),
@@ -203,6 +217,14 @@ impl Workspace {
             sidebar_generation: 0,
             watched_rooms: HashMap::new(),
             geometry: Rc::default(),
+            watch: crate::player::WatchState::default(),
+            player_tiles: HashMap::new(),
+            popout_windows: HashMap::new(),
+            player_split_drag: None,
+            player_area_bounds: Rc::default(),
+            player_tile_resize: None,
+            player_tile_drag: None,
+            player_geometry: Rc::default(),
             toasts: cx.new(ToastLayer::workspace),
             hints: Default::default(),
             bounds_task: None,
@@ -279,6 +301,7 @@ impl Workspace {
     }
 
     fn show_channel(&mut self, channel: &str, cx: &mut Context<Self>) {
+        self.hide_player(cx);
         self.update_config(cx, |config| {
             if let Some(split) =
                 peepochat_config::find_split_containing_channel(&config.layout.splits, channel)
@@ -368,6 +391,9 @@ impl Workspace {
                     let login = pane.read(cx).login().to_owned();
                     workspace.begin_pane_drag(login, *position, cx);
                 }
+                PaneEvent::WatchStream(login) => {
+                    workspace.open_player(login, window, cx);
+                }
             },
         )
         .detach();
@@ -395,9 +421,16 @@ impl Workspace {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            if self.resize.is_some() || self.pane_drag.is_some() || self.sidebar_drag.is_some() {
+            if self.resize.is_some()
+                || self.pane_drag.is_some()
+                || self.sidebar_drag.is_some()
+                || self.has_active_player_interaction()
+            {
                 self.finish_interaction(cx);
             }
+            return;
+        }
+        if self.update_player_interactions(event.position, cx) {
             return;
         }
         if self.resize.is_some() {
@@ -417,6 +450,7 @@ impl Workspace {
     }
 
     fn finish_interaction(&mut self, cx: &mut Context<Self>) {
+        self.finish_player_interactions(cx);
         self.finish_sidebar_drag(cx);
         if let Some(resize) = self.resize.take() {
             if resize.preview != resize.start_sizes {
@@ -634,6 +668,9 @@ impl Workspace {
     }
 
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.watch.view_active && !self.watch.is_empty() {
+            return self.render_player_workspace(window, cx);
+        }
         let palette = *cx.palette();
         enum MainTarget {
             Empty,
@@ -832,7 +869,9 @@ impl Render for Workspace {
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(window, cx);
         let chip = self.render_drag_chip(cx);
-        let cursor = if let Some(resize) = &self.resize {
+        let cursor = if let Some(cursor) = self.active_player_cursor() {
+            Some(cursor)
+        } else if let Some(resize) = &self.resize {
             Some(if resize.row {
                 gpui_kit::CursorStyle::ResizeLeftRight
             } else {
