@@ -59,6 +59,7 @@ pub enum PlayerTileEvent {
     MutedChanged(String, bool),
     Toast(NoticeLevel, String),
     HeaderPressed(String, Point<Pixels>),
+    ToggleTheater,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub struct PlayerTile {
     stats_visible: bool,
     show_header: bool,
     is_popout: bool,
+    theater_mode: bool,
     visible: bool,
     auto_paused_hidden: bool,
     focused_tile: bool,
@@ -169,6 +171,7 @@ impl PlayerTile {
             stats_visible: prefs.show_stats_overlay,
             show_header,
             is_popout: false,
+            theater_mode: false,
             visible: true,
             auto_paused_hidden: false,
             focused_tile: true,
@@ -188,6 +191,13 @@ impl PlayerTile {
     pub fn set_show_header(&mut self, show: bool, cx: &mut Context<Self>) {
         if self.show_header != show {
             self.show_header = show;
+            cx.notify();
+        }
+    }
+
+    pub fn set_theater_mode(&mut self, theater: bool, cx: &mut Context<Self>) {
+        if self.theater_mode != theater {
+            self.theater_mode = theater;
             cx.notify();
         }
     }
@@ -623,6 +633,10 @@ impl PlayerTile {
             }
             "c" => {
                 self.save_instant_clip(cx);
+                cx.stop_propagation();
+            }
+            "t" if !self.is_popout => {
+                cx.emit(PlayerTileEvent::ToggleTheater);
                 cx.stop_propagation();
             }
             _ => {}
@@ -1163,7 +1177,28 @@ impl PlayerTile {
                             }
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .when(!self.is_popout, |this| {
+                        this.child(
+                            ctrl_btn(
+                                format!("player-theater-{}", self.login),
+                                if self.theater_mode {
+                                    "minimize-2"
+                                } else {
+                                    "maximize-2"
+                                },
+                                self.theater_mode,
+                            )
+                            .app_tooltip(Tooltip::text(if self.theater_mode {
+                                "Exit theater mode (T)"
+                            } else {
+                                "Theater mode (T)"
+                            }))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(PlayerTileEvent::ToggleTheater);
+                            })),
+                        )
+                    }),
             );
 
         div()

@@ -327,19 +327,6 @@ impl Settings {
                     },
                     cx,
                 ),
-                SwitchRow::new(
-                    "settings-player-hide-details",
-                    "Hide stream info card",
-                    player_cfg.hide_stream_info_enabled,
-                )
-                .description("Hides the stream title and viewer card below the player so only the video remains.")
-                .icon("eye-off")
-                .render(
-                    toggle(&self.session, |config, v| {
-                        config.player.hide_stream_info_enabled = v
-                    }),
-                    cx,
-                ),
             ],
             cx,
         );

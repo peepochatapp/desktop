@@ -210,6 +210,9 @@ impl Workspace {
                 login: login.clone(),
             },
         );
+        if self.watch.is_empty() {
+            self.theater_mode = false;
+        }
         if let Some(tile) = self.player_tiles.remove(&login) {
             tile.update(cx, |tile, cx| tile.shutdown(cx));
         }
@@ -222,6 +225,7 @@ impl Workspace {
 
     pub fn close_all_players(&mut self, cx: &mut Context<Self>) {
         self.watch = watch_reduce(&self.watch, WatchAction::CloseAll);
+        self.theater_mode = false;
         for (_, tile) in self.player_tiles.drain() {
             tile.update(cx, |tile, cx| tile.shutdown(cx));
         }
@@ -229,6 +233,19 @@ impl Workspace {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         cx.notify();
+    }
+
+    pub fn toggle_theater_mode(&mut self, cx: &mut Context<Self>) {
+        if self.watch.is_empty() {
+            return;
+        }
+        self.theater_mode = !self.theater_mode;
+        self.sync_player_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn is_theater_active(&self) -> bool {
+        self.theater_mode && self.watch.view_active && !self.watch.is_empty()
     }
 
     pub fn popout_player(&mut self, login: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -328,6 +345,9 @@ impl Workspace {
                     PlayerTileEvent::HeaderPressed(login, position) => {
                         workspace.begin_player_tile_drag(login.clone(), *position);
                     }
+                    PlayerTileEvent::ToggleTheater => {
+                        workspace.toggle_theater_mode(cx);
+                    }
                 },
             )
             .detach();
@@ -396,8 +416,10 @@ impl Workspace {
             let is_focused = popped || focused.as_deref() == Some(login.as_str());
             let should_pause_hidden = !visible && !player_cfg.background_playback_enabled;
 
+            let theater_mode = self.theater_mode;
             tile.update(cx, |tile, cx| {
                 tile.set_popout(popped, cx);
+                tile.set_theater_mode(theater_mode, cx);
                 tile.set_show_header(show_headers && !popped, cx);
                 tile.set_visible(visible, cx);
                 tile.set_focused_tile(is_focused, cx);
@@ -443,7 +465,7 @@ impl Workspace {
         self.sync_visible_rooms(std::slice::from_ref(&chat_login), cx);
 
         let viewport = window.viewport_size();
-        let sidebar_width = if self.sidebar_visible {
+        let sidebar_width = if self.sidebar_visible && !self.is_theater_active() {
             f32::from(SIDEBAR_WIDTH)
         } else {
             0.0
@@ -458,7 +480,7 @@ impl Workspace {
         let player_cfg = self.config(cx).player.clone();
         let single_stream = logins.len() == 1;
         let show_details = !vertical
-            && !player_cfg.hide_stream_info_enabled
+            && !self.theater_mode
             && (player_cfg.mode != PlayerMode::Multi || single_stream);
 
         let video_section = if player_cfg.mode == PlayerMode::Multi {

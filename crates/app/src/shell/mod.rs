@@ -127,6 +127,7 @@ pub struct Workspace {
     watched_rooms: HashMap<String, sidebar::WatchedRoom>,
     geometry: Rc<RefCell<Geometry>>,
     watch: crate::player::WatchState,
+    theater_mode: bool,
     player_tiles: HashMap<String, Entity<crate::player::PlayerTile>>,
     popout_windows: HashMap<String, AnyWindowHandle>,
     player_split_drag: Option<player::PlayerSplitResize>,
@@ -218,6 +219,7 @@ impl Workspace {
             watched_rooms: HashMap::new(),
             geometry: Rc::default(),
             watch: crate::player::WatchState::default(),
+            theater_mode: false,
             player_tiles: HashMap::new(),
             popout_windows: HashMap::new(),
             player_split_drag: None,
@@ -869,8 +871,7 @@ impl Render for Workspace {
         let chat = main.map(|main| {
             self.apply_pending_focus(window, cx);
             self.track_focused_pane(window, cx);
-            let sidebar = self
-                .sidebar_visible
+            let sidebar = (self.sidebar_visible && !self.is_theater_active())
                 .then(|| self.render_sidebar(window, cx));
             div()
                 .flex()
