@@ -7,7 +7,6 @@ use gpui_kit::{
 };
 
 use super::{Workspace, WorkspaceMenu};
-use crate::alerts::{self, Alert};
 use crate::chat::{pane::channel_avatar, row::lucide};
 use crate::session::pings::{Action, History, Ping, Selection};
 use crate::theme::ActivePalette;
@@ -27,111 +26,7 @@ fn relative_time(at: DateTime<Utc>) -> String {
 }
 
 impl Workspace {
-    pub(super) fn register_desktop_notifications(window: &Window, cx: &mut Context<Self>) {
-        let weak = cx.weak_entity();
-        let handle = window.window_handle();
-        cx.on_system_notification_response(move |response, cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = weak.update(cx, |workspace, cx| {
-                    workspace.activate_alert(&response.tag, window, cx)
-                });
-            });
-        });
-    }
-
-    fn activate_alert(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((owner, login)) = tag.split_once(':') else {
-            return;
-        };
-        let (login, message) = login
-            .split_once(':')
-            .map_or((login, None), |(login, id)| (login, Some(id)));
-        let session = self.session.read(cx);
-        if session.active_account_id().unwrap_or_default() != owner || session.room(login).is_none()
-        {
-            return;
-        }
-        cx.activate(true);
-        window.activate_window();
-        self.open_notification(login, message, window, cx);
-    }
-
-    pub(super) fn deliver_alert(&self, alert: &Alert, window: &Window, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let config = &session.config().highlights;
-        let (desktop, sound) = alert.delivery(config, window.is_window_active());
-        if sound {
-            drop(alerts::play(alert.kind, config));
-        }
-        if !desktop {
-            return;
-        }
-        let owner = session.active_account_id().unwrap_or_default().to_owned();
-        let notification = alert.notification(&owner);
-        let cached = session.ping_avatar(&alert.sender).map(str::to_owned);
-        let lookup = cached.is_none().then(|| {
-            self.session
-                .update(cx, |session, cx| session.fetch_user(&alert.sender, cx))
-        });
-        let deadline = cx
-            .background_executor()
-            .timer(std::time::Duration::from_millis(1500));
-        cx.spawn_in(window, async move |this, cx| {
-            let load = async move {
-                let url = match cached {
-                    Some(url) => url,
-                    None => lookup?.await?.profile_image_url.clone(),
-                };
-                if url.is_empty() {
-                    return None;
-                }
-                crate::runtime::spawn(async move { crate::images::notification_icon(&url).await })
-                    .await
-                    .ok()?
-                    .ok()
-            };
-            let icon = match futures::future::select(Box::pin(load), deadline).await {
-                futures::future::Either::Left((result, _)) => result,
-                futures::future::Either::Right(_) => None,
-            };
-            let deliver = |workspace: &Self, cx: &App| {
-                let session = workspace.session.read(cx);
-                session.active_account_id().unwrap_or_default() == owner
-                    && !session.config().highlights.do_not_disturb_enabled
-            };
-            let allowed = this
-                .update(cx, |workspace, cx| deliver(workspace, cx))
-                .unwrap_or(false);
-            if !allowed {
-                return;
-            }
-            if let Some(path) = icon {
-                let (clicked, response) = async_channel::bounded(1);
-                let native = notification.clone();
-                let result = crate::runtime::spawn(async move {
-                    alerts::desktop::show(&native, &path, clicked).await
-                })
-                .await;
-                if matches!(result, Ok(Ok(()))) {
-                    if response.recv().await.is_ok() {
-                        let _ = this.update_in(cx, |workspace, window, cx| {
-                            workspace.activate_alert(&notification.tag, window, cx)
-                        });
-                    }
-                    return;
-                }
-                tracing::debug!(?result, "Could not show notification with profile image");
-            }
-            let _ = this.update(cx, |workspace, cx| {
-                if deliver(workspace, cx) {
-                    cx.show_system_notification(notification);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn open_notification(
+    pub(crate) fn open_notification(
         &mut self,
         channel: &str,
         message: Option<&str>,

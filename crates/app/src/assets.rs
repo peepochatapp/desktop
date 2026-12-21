@@ -16,6 +16,7 @@ const EMBEDDED: &[(&str, &[u8])] = embedded![
     "brand/ffz.svg",
     "brand/twitch.svg",
     "brand/icon.svg",
+    "brand/icon-ping.svg",
     "brand/appicon.png",
     "brand/owo-logo.png",
     "brand/owo-supporter.png",
@@ -29,6 +30,7 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         Archive,
+        AppWindow,
         ArrowDownAZ,
         ArrowRightLeft,
         AtSign,
@@ -74,6 +76,7 @@ gpui_kit::assets::icon_assets!(
         Paperclip,
         Pencil,
         PinOff,
+        Power,
         Radio,
         RefreshCcw,
         Reply,

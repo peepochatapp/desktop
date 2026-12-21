@@ -3,16 +3,18 @@ use std::sync::LazyLock;
 
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, div, px,
+    AnyElement, App, Context, Div, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::Settings;
-use super::widgets::{SwitchRow, group, pagination, row_text, section, tab};
+use super::widgets::{SwitchRow, group, pagination, row_text, section, segmented, tab};
+use crate::autostart::Autostart;
 use crate::chat::row::lucide;
 use crate::session::NoticeLevel;
 use crate::spellcheck::{Language, LanguageStatus, Spellcheck};
 use crate::theme::ActivePalette;
+use crate::tray::{Tray, TrayIconStyle};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, icon_button};
 use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
@@ -65,7 +67,15 @@ impl Settings {
             ],
             cx,
         );
-        let mut sections = vec![section("Spell checking", None, spelling, cx)];
+        let mut sections = vec![
+            section(
+                "Startup and background",
+                None,
+                self.render_background(cx),
+                cx,
+            ),
+            section("Spell checking", None, spelling, cx),
+        ];
         if spellcheck.enabled {
             sections.push(self.render_languages(cx));
             if !spellcheck.words.is_empty() {
@@ -78,6 +88,83 @@ impl Settings {
             }
         }
         tab(sections)
+    }
+
+    fn render_background(&self, cx: &mut Context<Self>) -> Div {
+        let state = UiPrefs::state(cx);
+        let (close_to_tray, tray_icon) = (state.close_to_tray, state.tray_icon);
+        let weak = cx.weak_entity();
+        let mut rows = vec![
+            SwitchRow::new("settings-autostart", "Run on startup", Autostart::enabled(cx))
+                .description("Open Peepochat when you sign in to your computer.")
+                .icon("power")
+                .render(
+                    move |checked, _, cx| {
+                        let Err(error) = Autostart::set(checked, cx) else {
+                            return;
+                        };
+                        tracing::error!(%error, "failed to change the startup entry");
+                        let _ = weak.update(cx, |dialog, cx| {
+                            dialog.notice(
+                                NoticeLevel::Error,
+                                "Couldn't change whether Peepochat runs on startup.".to_owned(),
+                                cx,
+                            )
+                        });
+                    },
+                    cx,
+                ),
+            SwitchRow::new("settings-close-to-tray", "Close to tray icon", close_to_tray)
+                .description(if close_to_tray && Tray::missing(cx) {
+                    "No system tray was found, so closing the window still exits Peepochat."
+                } else {
+                    "Keep Peepochat running when you close the window, so chats stay connected and mentions still reach you."
+                })
+                .icon("app-window")
+                .render(
+                    |checked, _, cx| UiPrefs::update(cx, |state| state.close_to_tray = checked),
+                    cx,
+                ),
+        ];
+        if close_to_tray {
+            let options = TrayIconStyle::ALL
+                .iter()
+                .map(|style| (*style, None, style.label().to_owned()))
+                .collect();
+            let styles = segmented(
+                "settings-tray-icon",
+                tray_icon,
+                options,
+                false,
+                false,
+                |style, _, cx| UiPrefs::update(cx, |state| state.tray_icon = style),
+                cx,
+            );
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2p5()
+                    .child(
+                        lucide("paintbrush")
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .self_start()
+                            .mt(px(2.))
+                            .text_color(cx.palette().muted_foreground),
+                    )
+                    .child(row_text(
+                        "Tray icon appearance",
+                        Some("Auto follows your system theme. Light shows best on a dark tray, and dark on a light one."),
+                        cx,
+                    ))
+                    .child(div().flex_shrink_0().child(styles))
+                    .into_any_element(),
+            );
+        }
+        group(rows, cx)
     }
 
     fn render_languages(&mut self, cx: &mut Context<Self>) -> AnyElement {

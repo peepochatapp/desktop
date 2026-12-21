@@ -214,6 +214,14 @@ impl Center {
         if live { &self.live } else { &self.history }
     }
 
+    pub fn unread(&self) -> usize {
+        self.history
+            .unread
+            .values()
+            .chain(self.live.unread.values())
+            .sum()
+    }
+
     pub fn edit(&self, action: Action) {
         let _ = self.tx.try_send(Command::Edit(action));
     }

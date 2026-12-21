@@ -3,11 +3,14 @@
 mod about;
 mod alerts;
 mod assets;
+mod autostart;
+mod background;
 mod backup_extras;
 mod chat;
 mod dialogs;
 mod download;
 mod images;
+mod instance;
 mod link_previews;
 mod runtime;
 #[cfg(test)]
@@ -17,17 +20,17 @@ mod settings;
 mod shell;
 mod spellcheck;
 mod theme;
+mod tray;
 mod ui;
 mod ui_state;
 mod updates;
 mod uploads;
 mod windows;
 
-use gpui_kit::*;
-
 use crate::assets::AppAssets;
+use crate::autostart::Autostart;
+use crate::instance::Instance;
 use crate::session::Session;
-use crate::shell::Workspace;
 use crate::ui_state::{UiPrefs, UiStateStore};
 
 fn main() -> anyhow::Result<()> {
@@ -38,45 +41,34 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
     runtime::init()?;
-    gpui_kit::application().with_assets(AppAssets).run(|cx| {
+    let Instance::Primary { _lock, launches } = instance::claim(&runtime::config_dir()) else {
+        return Ok(());
+    };
+    let app = gpui_kit::application().with_assets(AppAssets);
+    app.on_reopen(|cx| {
+        cx.spawn(async |cx| cx.update(background::show)).detach();
+    });
+    app.run(|cx| {
         gpui_kit::init(cx);
         cx.set_app_identity("lol.rcw.peepochat", "Peepochat");
         if let Err(error) = cx.text_system().add_fonts(AppAssets::fonts()) {
             tracing::error!(%error, "failed to load bundled fonts");
         }
-        let ui_state = UiPrefs::init(UiStateStore::new(runtime::config_dir()), cx);
+        UiPrefs::init(UiStateStore::new(runtime::config_dir()), cx);
         spellcheck::init(runtime::config_dir().join("dictionaries"), cx);
         shell::hotkeys::bind_keys(cx);
         updates::init(cx);
-        theme::apply_theme(
-            ui_state.theme_mode,
-            ui_state.color_scheme,
-            cx.window_appearance(),
-            None,
-            cx,
-        );
         images::ImageStore::init(cx);
         let session = Session::init(cx);
-        let window_bounds = match ui_state.window {
-            Some(geometry) if geometry.width >= 480. && geometry.height >= 360. => {
-                let bounds = Bounds::new(
-                    point(px(geometry.x), px(geometry.y)),
-                    size(px(geometry.width), px(geometry.height)),
-                );
-                if geometry.maximized {
-                    WindowBounds::Maximized(bounds)
-                } else {
-                    WindowBounds::Windowed(bounds)
-                }
+        Autostart::init(cx);
+        background::init(session, cx);
+        background::show(cx);
+        cx.spawn(async move |cx| {
+            while launches.recv().await.is_ok() {
+                cx.update(background::show);
             }
-            _ => WindowBounds::centered(None, size(px(1280.), px(800.)), cx),
-        };
-        let sidebar_visible = ui_state.sidebar_visible;
-        let options = windows::options(window_bounds, size(px(480.), px(360.)));
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Workspace::new(session, sidebar_visible, window, cx))
         })
-        .detach_and_log_err(cx);
+        .detach();
     });
     Ok(())
 }

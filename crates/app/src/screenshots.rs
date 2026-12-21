@@ -19,6 +19,7 @@ use crate::session::Session;
 use crate::settings::Settings;
 use crate::shell::Workspace;
 use crate::theme::{ColorScheme, ThemeMode, apply_theme};
+use crate::tray::Tray;
 use crate::ui_state::{UiPrefs, UiStateStore};
 use crate::uploads::UploaderSettings;
 use crate::{images, runtime};
@@ -954,6 +955,16 @@ fn render_screenshots() {
         })
         .expect("select settings tab");
         capture(&mut cx, settings, &output, &format!("settings-{name}"));
+        if *name == "system" {
+            cx.update(|cx| {
+                Tray::init(session.clone(), cx);
+                UiPrefs::update(cx, |state| state.close_to_tray = true);
+            });
+            cx.update(|cx| Tray::set_available(false, cx));
+            capture(&mut cx, settings, &output, "settings-system-no-tray");
+            cx.update(|cx| Tray::set_available(true, cx));
+            capture(&mut cx, settings, &output, "settings-system-tray");
+        }
         if *name == "notifications" {
             let set_defaults = |cx: &mut HeadlessAppContext, enabled| {
                 cx.update(|cx| {

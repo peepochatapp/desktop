@@ -25,12 +25,14 @@ use peepochat_config::{
     LIVE_MESSAGES_PER_CHANNEL_MAX, LIVE_MESSAGES_PER_CHANNEL_MIN,
 };
 
+use crate::autostart::Autostart;
 use crate::chat::row::lucide;
 use crate::dialogs::login::LoginDialog;
 use crate::session::{NoticeLevel, Session};
 use crate::shell::{Workspace, hotkeys::ToggleSettings};
 use crate::spellcheck::Spellcheck;
 use crate::theme::ActivePalette;
+use crate::tray::Tray;
 use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
 use crate::ui::motion;
@@ -387,6 +389,8 @@ impl Settings {
                 },
             ),
             cx.observe_global::<Spellcheck>(|_, cx| cx.notify()),
+            cx.observe_global::<Tray>(|_, cx| cx.notify()),
+            cx.observe_global::<Autostart>(|_, cx| cx.notify()),
             cx.subscribe_in(
                 &new_ping,
                 window,
