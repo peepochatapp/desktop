@@ -63,6 +63,7 @@ pub enum PlayerTileEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TileMenu {
+    Settings,
     Quality,
 }
 
@@ -92,7 +93,7 @@ pub struct PlayerTile {
     muted: bool,
     quality_override: Option<String>,
     menu: Dismissible<TileMenu>,
-    quality_trigger: TriggerBounds,
+    settings_trigger: TriggerBounds,
     _frame_task: Option<Task<()>>,
     _telemetry_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -174,7 +175,7 @@ impl PlayerTile {
             muted: initial_muted,
             quality_override: None,
             menu: Dismissible::default(),
-            quality_trigger: TriggerBounds::default(),
+            settings_trigger: TriggerBounds::default(),
             _frame_task: None,
             _telemetry_task: None,
             _subscriptions: vec![vol_sub],
@@ -313,6 +314,15 @@ impl PlayerTile {
         let visible = self.stats_visible;
         UiPrefs::update(cx, |state| state.player.show_stats_overlay = visible);
         cx.notify();
+    }
+
+    pub fn toggle_low_latency(&mut self, cx: &mut Context<Self>) {
+        let next = !UiPrefs::state(cx).player.low_latency;
+        UiPrefs::update(cx, |state| state.player.low_latency = next);
+        if let Some(ref mpv) = self.mpv {
+            mpv.set_low_latency_catchup(next);
+        }
+        self.reload_stream(cx);
     }
 
     pub fn reload_stream(&mut self, cx: &mut Context<Self>) {
@@ -857,13 +867,14 @@ impl PlayerTile {
             .into_any_element()
     }
 
-    fn render_quality_menu(
+    fn render_settings_menu(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (_, phase) = self.menu.visible(window, cx)?;
-        let anchor = self.quality_trigger.get()?;
+        let (kind, phase) = self.menu.visible(window, cx)?;
+        let anchor = self.settings_trigger.get()?;
+        let palette = *cx.palette();
         let weak = cx.weak_entity();
         let dismiss = {
             let weak = weak.clone();
@@ -875,46 +886,119 @@ impl PlayerTile {
             }
         };
 
-        let is_auto = self.quality_override.is_none();
-        let active_label = self.telemetry.active_quality.as_deref();
-
-        let mut menu = Menu::new(
-            SharedString::from(format!("player-quality-menu-{}", self.login)),
-            dismiss,
-        )
-        .phase(phase)
-        .width(px(184.))
-        .trigger(anchor);
-
-        let auto_weak = weak.clone();
-        menu = menu.entry(MenuEntry::Checkbox(
-            MenuItem::new("Auto (Source)", move |_, cx| {
-                let _ = auto_weak.update(cx, |tile, cx| tile.select_quality("auto".into(), cx));
-            }),
-            is_auto,
-        ));
-
-        if !self.telemetry.qualities.is_empty() {
-            menu = menu.separator();
-            for q in &self.telemetry.qualities {
-                let label = q.display_label();
-                let pref = q.group_id.clone();
-                let selected = !is_auto && active_label == Some(label.as_str());
-                let q_weak = weak.clone();
-                menu = menu.entry(MenuEntry::Checkbox(
-                    MenuItem::new(label, move |_, cx| {
-                        let _ = q_weak.update(cx, |tile, cx| tile.select_quality(pref.clone(), cx));
-                    }),
-                    selected,
-                ));
+        let menu = match kind {
+            TileMenu::Settings => {
+                let quality_label = self
+                    .telemetry
+                    .active_quality
+                    .clone()
+                    .unwrap_or_else(|| "Auto".to_owned());
+                let low_latency = UiPrefs::state(cx).player.low_latency;
+                let open_quality = {
+                    let weak = weak.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |tile, cx| {
+                            tile.menu.open(TileMenu::Quality);
+                            cx.notify();
+                        });
+                    }
+                };
+                let toggle_ll = {
+                    let weak = weak.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |tile, cx| tile.toggle_low_latency(cx));
+                    }
+                };
+                let toggle_stats = {
+                    let weak = weak.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |tile, cx| tile.toggle_stats(cx));
+                    }
+                };
+                Menu::new(
+                    SharedString::from(format!("player-settings-menu-{}", self.login)),
+                    dismiss,
+                )
+                .phase(phase)
+                .width(px(228.))
+                .trigger(anchor)
+                .entry(
+                    MenuItem::new("Quality", open_quality)
+                        .icon("sliders-horizontal")
+                        .trailing(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .tw_text_xs()
+                                .text_color(palette.muted_foreground)
+                                .child(quality_label)
+                                .child(lucide("chevron-right").size(px(12.))),
+                        ),
+                )
+                .separator()
+                .entry(MenuEntry::Checkbox(
+                    MenuItem::new("Low latency", toggle_ll),
+                    low_latency,
+                ))
+                .entry(MenuEntry::Checkbox(
+                    MenuItem::new("Stats for nerds", toggle_stats),
+                    self.stats_visible,
+                ))
+                .render(cx)
             }
-        }
+            TileMenu::Quality => {
+                let is_auto = self.quality_override.is_none();
+                let active_label = self.telemetry.active_quality.as_deref();
+                let back = {
+                    let weak = weak.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |tile, cx| {
+                            tile.menu.open(TileMenu::Settings);
+                            cx.notify();
+                        });
+                    }
+                };
+                let mut menu = Menu::new(
+                    SharedString::from(format!("player-quality-menu-{}", self.login)),
+                    dismiss,
+                )
+                .phase(phase)
+                .width(px(210.))
+                .trigger(anchor)
+                .entry(MenuItem::new("Quality", back).icon("chevron-left"))
+                .separator();
 
-        let rendered = menu.render(cx);
+                let auto_weak = weak.clone();
+                menu = menu.entry(MenuEntry::Radio(
+                    MenuItem::new("Auto (Source)", move |_, cx| {
+                        let _ =
+                            auto_weak.update(cx, |tile, cx| tile.select_quality("auto".into(), cx));
+                    }),
+                    is_auto,
+                ));
+
+                for q in &self.telemetry.qualities {
+                    let label = q.display_label();
+                    let pref = q.group_id.clone();
+                    let selected = !is_auto && active_label == Some(label.as_str());
+                    let q_weak = weak.clone();
+                    menu = menu.entry(MenuEntry::Radio(
+                        MenuItem::new(label, move |_, cx| {
+                            let _ =
+                                q_weak.update(cx, |tile, cx| tile.select_quality(pref.clone(), cx));
+                        }),
+                        selected,
+                    ));
+                }
+                menu.render(cx)
+            }
+        };
+
         Some(popup_at(
             point(anchor.right(), anchor.top() - px(4.)),
             Anchor::BottomRight,
-            rendered,
+            menu,
         ))
     }
 
@@ -947,12 +1031,6 @@ impl PlayerTile {
         } else {
             "volume-2"
         };
-
-        let quality_label = self
-            .telemetry
-            .active_quality
-            .clone()
-            .unwrap_or_else(|| "Auto".to_owned());
 
         let top_bar = div()
             .w_full()
@@ -1061,15 +1139,6 @@ impl PlayerTile {
                     )
                     .child(
                         ctrl_btn(
-                            format!("player-stats-{}", self.login),
-                            "activity",
-                            self.stats_visible,
-                        )
-                        .app_tooltip(Tooltip::text("Stats for nerds (S)"))
-                        .on_click(cx.listener(|tile, _, _, cx| tile.toggle_stats(cx))),
-                    )
-                    .child(
-                        ctrl_btn(
                             format!("player-reload-{}", self.login),
                             "refresh-ccw",
                             false,
@@ -1078,35 +1147,19 @@ impl PlayerTile {
                         .on_click(cx.listener(|tile, _, _, cx| tile.reload_stream(cx))),
                     )
                     .child(
-                        surface(ElementId::Name(
-                            format!("player-quality-{}", self.login).into(),
-                        ))
-                        .colors(
-                            if self.menu.get().is_some() {
-                                white().opacity(0.24)
-                            } else {
-                                white().opacity(0.12)
-                            },
-                            white().opacity(0.22),
+                        ctrl_btn(
+                            format!("player-settings-{}", self.login),
+                            "settings",
+                            self.menu.get().is_some(),
                         )
-                        .foreground(white(), white())
                         .relative()
-                        .h(px(26.))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .tw_rounded_md()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(capture_bounds(self.quality_trigger.clone()))
-                        .child(quality_label)
+                        .child(capture_bounds(self.settings_trigger.clone()))
+                        .app_tooltip(Tooltip::text("Player settings"))
                         .on_click(cx.listener(|tile, _, _, cx| {
                             if tile.menu.get().is_some() {
                                 tile.menu.close(cx);
                             } else {
-                                tile.menu.open(TileMenu::Quality);
+                                tile.menu.open(TileMenu::Settings);
                             }
                             cx.notify();
                         })),
@@ -1242,7 +1295,7 @@ impl Render for PlayerTile {
         .size_full();
 
         let show_controls = self.controls_visible || self.stats.paused || self.menu.get().is_some();
-        let quality_menu = self.render_quality_menu(window, cx);
+        let settings_menu = self.render_settings_menu(window, cx);
 
         let video_area = div()
             .id(SharedString::from(format!("player-video-{}", self.login)))
@@ -1299,7 +1352,7 @@ impl Render for PlayerTile {
             .when(show_controls, |this| {
                 this.child(self.render_controls_overlay(cx))
             })
-            .children(quality_menu.map(|m| deferred(m).with_priority(layers::POPUP)));
+            .children(settings_menu.map(|m| deferred(m).with_priority(layers::POPUP)));
 
         div()
             .size_full()
