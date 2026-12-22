@@ -140,7 +140,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::register_desktop_notifications(window, cx);
         let subscriptions = vec![
             cx.observe_window_activation(window, |workspace, window, cx| {
                 if !window.is_window_active() {
@@ -158,8 +157,7 @@ impl Workspace {
             cx.subscribe_in(
                 &session,
                 window,
-                |workspace, _, event: &SessionEvent, window, cx| match event {
-                    SessionEvent::Alert(alert) => workspace.deliver_alert(alert, window, cx),
+                |workspace, _, event: &SessionEvent, _, cx| match event {
                     SessionEvent::Notice { level, message } => {
                         workspace.push_toast(*level, message.clone(), cx)
                     }
@@ -168,6 +166,7 @@ impl Workspace {
                         cx.notify();
                     }
                     SessionEvent::AuthChanged => cx.notify(),
+                    SessionEvent::Alert(_) => {}
                 },
             ),
             cx.observe_window_appearance(window, |_, window, cx| {

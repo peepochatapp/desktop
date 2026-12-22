@@ -165,13 +165,7 @@ impl Workspace {
             })
             .child(self.render_logo_button(cx));
 
-        let center = &self.session.read(cx).pings;
-        let count: usize = center
-            .history
-            .unread
-            .values()
-            .chain(center.live.unread.values())
-            .sum();
+        let count = self.session.read(cx).pings.unread();
         let bell_bounds = self.bell_bounds.clone();
         let bell = icon_button(
             "notifications",

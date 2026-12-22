@@ -152,6 +152,7 @@ pub(crate) mod tests {
     };
     use peepochat_config::{AppConfig, ops};
 
+    use crate::background;
     use crate::chat::composer::{Composer, ComposerEvent};
     use crate::chat::row::UserTarget;
     use crate::runtime;
@@ -183,7 +184,9 @@ pub(crate) mod tests {
                 None,
                 cx,
             );
-            Session::offline(dir.path().into(), config, cx)
+            let session = Session::offline(dir.path().into(), config, cx);
+            background::init(session.clone(), cx);
+            session
         });
         (dir, session)
     }
@@ -198,8 +201,12 @@ pub(crate) mod tests {
     ) {
         let (dir, session) = offline_session(default_config(), cx);
         let handle = cx.add_window(|window, cx| Workspace::new(session.clone(), true, window, cx));
+        let root = handle.root(cx).unwrap();
+        AnyWindowHandle::from(handle)
+            .update(cx, |_, window, cx| background::attach(&root, window, cx))
+            .unwrap();
         cx.run_until_parked();
-        (dir, handle.into(), handle.root(cx).unwrap(), session)
+        (dir, handle.into(), root, session)
     }
 
     pub(crate) struct CountedWorkspace {

@@ -48,6 +48,18 @@ pub struct Alert {
     pub desktop: bool,
 }
 
+pub fn target<'a>(tag: &'a str, account: Option<&str>) -> Option<(&'a str, Option<&'a str>)> {
+    let (owner, target) = tag.split_once(':')?;
+    if owner != account.unwrap_or_default() {
+        return None;
+    }
+    Some(
+        target
+            .split_once(':')
+            .map_or((target, None), |(login, id)| (login, Some(id))),
+    )
+}
+
 impl Alert {
     pub fn notification(&self, owner: &str) -> gpui_kit::SystemNotification {
         let body = if cfg!(target_os = "linux") {
