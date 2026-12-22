@@ -962,6 +962,7 @@ impl RowEnv {
         let can_reply = self.quick_actions.reply_enabled && message.deleted_at.is_none();
         div()
             .id(SharedString::from(format!("reply-{}", message.id)))
+            .test_support()
             .mb_0p5()
             .flex()
             .items_start()

@@ -1787,6 +1787,7 @@ impl Render for ChatPane {
                                         cx,
                                     )
                                     .shadow_md()
+                                    .block_mouse_except_scroll()
                                     .on_click(cx.listener(|pane, _, _, cx| pane.resume_scroll(cx)))
                                     .relative()
                                     .child("Scrolling Paused")
@@ -2253,6 +2254,59 @@ mod scroll_tests {
         cx.dispatch_action(main, hotkeys::ToggleScrolling);
         cx.dispatch_action(main, hotkeys::ToggleScrolling);
         assert!(pane.read_with(cx, |pane, _| pane.following));
+    }
+
+    #[gpui_kit::test]
+    fn resume_button_does_not_click_the_reply_underneath(cx: &mut TestAppContext) {
+        use crate::shell::hotkeys;
+        use crate::windows::tests::{click, counted_workspace, push_chat};
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::base::test_support::find;
+        let config = peepochat_config::ops::set_active_channel(&Default::default(), "channel");
+        let app = counted_workspace(config, cx);
+        let main = cx.windows()[0];
+        let pane = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.pane_for("channel").unwrap());
+        push_chat(&app.session, "channel", 0..50, cx);
+        let body = "word\\s".repeat(60);
+        let messages = peepochat_irc::recent::parse_recent_chat_messages(
+            &[format!(
+                "@id=answer;reply-parent-msg-id=channel-1;reply-parent-user-login=bob;reply-parent-display-name=Bob;reply-parent-msg-body={body} :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :@Bob hi"
+            )],
+            chrono::Utc::now(),
+        );
+        app.session.update(cx, |session, cx| {
+            session.handle_read_events(
+                messages
+                    .into_iter()
+                    .map(|message| peepochat_model::ChatEvent::Message(Box::new(message)))
+                    .collect(),
+                cx,
+            )
+        });
+        push_chat(&app.session, "channel", 50..60, cx);
+        cx.dispatch_action(main, hotkeys::ToggleScrolling);
+        let mut view = VisualTestContext::from_window(main, cx);
+        view.run_until_parked();
+        let bounds = |view: &mut VisualTestContext, id: &'static str| {
+            view.update(|window, _| find(window, &[], &id.into()).unwrap().bounds())
+        };
+        let button = bounds(&mut view, "resume-scroll");
+        let reply = bounds(&mut view, "reply-answer");
+        pane.update(&mut view, |pane, cx| {
+            let top = pane.scroll_top() + reply.center().y - button.center().y;
+            pane.list.set_offset_from_scrollbar(point(px(0.), -top));
+            cx.notify();
+        });
+        view.run_until_parked();
+        assert!(bounds(&mut view, "reply-answer").contains(&button.center()));
+        click(&mut view, "resume-scroll");
+        view.run_until_parked();
+        pane.read_with(&view, |pane, cx| {
+            assert!(pane.following);
+            assert!(pane.composer.read(cx).reply().is_none());
+        });
     }
 
     #[gpui_kit::test]
