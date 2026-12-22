@@ -106,7 +106,7 @@ mod channel {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
 
-    use async_channel::Sender;
+    use async_channel::{Sender, TrySendError};
     use tokio::net::UnixListener;
 
     use super::{REPLY_TIMEOUT, acknowledge, channel_name};
@@ -139,7 +139,9 @@ mod channel {
         pub async fn serve(self, launches: Sender<()>) -> io::Result<()> {
             loop {
                 let (stream, _) = self.0.accept().await?;
-                let _ = launches.try_send(());
+                if let Err(TrySendError::Closed(())) = launches.try_send(()) {
+                    return Ok(());
+                }
                 tokio::spawn(acknowledge(stream));
             }
         }
@@ -151,7 +153,7 @@ mod channel {
     use std::io::{self, Read};
     use std::path::Path;
 
-    use async_channel::Sender;
+    use async_channel::{Sender, TrySendError};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
@@ -189,7 +191,9 @@ mod channel {
                 self.server.connect().await?;
                 let next = ServerOptions::new().create(&self.name)?;
                 let stream = std::mem::replace(&mut self.server, next);
-                let _ = launches.try_send(());
+                if let Err(TrySendError::Closed(())) = launches.try_send(()) {
+                    return Ok(());
+                }
                 tokio::spawn(acknowledge(stream));
             }
         }
@@ -211,11 +215,16 @@ mod tests {
         assert!(matches!(claim(dir.path()), Instance::Running));
         assert!(launches.recv_blocking().is_ok());
 
-        drop(_lock);
+        launches.close();
+        let exiting = std::thread::spawn(move || {
+            std::thread::sleep(HANDOVER_RETRY * 3);
+            drop(_lock);
+        });
         assert!(matches!(
             claim(dir.path()),
             Instance::Primary { _lock: Some(_), .. }
         ));
+        exiting.join().unwrap();
         #[cfg(unix)]
         std::fs::remove_file(channel::path(dir.path())).unwrap();
     }

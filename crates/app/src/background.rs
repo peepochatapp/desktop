@@ -97,38 +97,31 @@ fn open(action: WorkspaceAction, cx: &mut App) {
     };
     let options = windows::options(bounds, size(px(480.), px(360.)));
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| Workspace::new(session, state.sidebar_visible, window, cx))
+        let workspace = cx.new(|cx| Workspace::new(session, state.sidebar_visible, window, cx));
+        attach(&workspace, window, cx);
+        workspace
     });
     cx.spawn(async move |cx| {
-        let result = opening.await;
-        cx.update(|cx| match result {
-            Ok((handle, workspace)) => attach(handle, &workspace, cx),
-            Err(error) => {
-                tracing::error!(%error, "failed to open the main window");
-                closed(cx);
-            }
-        });
+        if let Err(error) = opening.await {
+            tracing::error!(%error, "failed to open the main window");
+            cx.update(closed);
+        }
     })
     .detach();
 }
 
-pub fn attach(handle: AnyWindowHandle, workspace: &Entity<Workspace>, cx: &mut App) {
-    let main = MainWindow::Open(handle, workspace.downgrade());
+pub fn attach(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let main = MainWindow::Open(window.window_handle(), workspace.downgrade());
     let previous = std::mem::replace(&mut cx.global_mut::<Background>().main, main);
     let pending = match previous {
         MainWindow::Opening(pending) => pending,
         MainWindow::Closed | MainWindow::Open(..) => Vec::new(),
     };
-    let attached = handle.update(cx, |_, window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            for action in pending {
-                action(workspace, window, cx);
-            }
-        })
+    workspace.update(cx, |workspace, cx| {
+        for action in pending {
+            action(workspace, window, cx);
+        }
     });
-    if attached.is_err() {
-        closed(cx);
-    }
 }
 
 fn window_closed(cx: &mut App, id: WindowId) {
@@ -266,10 +259,7 @@ mod tests {
         cx.update(|cx| Tray::set_available(true, cx));
     }
 
-    #[gpui_kit::test]
-    fn closing_to_the_tray_keeps_pings_coming_until_the_window_returns(cx: &mut TestAppContext) {
-        let (_dir, main, _, session) = workspace(cx);
-        close_to_tray(cx);
+    fn notify_on_hello(session: &Entity<Session>, cx: &mut TestAppContext) {
         cx.update(|cx| {
             session.update(cx, |session, cx| {
                 session.update_config(cx, |config| {
@@ -285,6 +275,13 @@ mod tests {
                 })
             });
         });
+    }
+
+    #[gpui_kit::test]
+    fn closing_to_the_tray_keeps_pings_coming_until_the_window_returns(cx: &mut TestAppContext) {
+        let (_dir, main, _, session) = workspace(cx);
+        close_to_tray(cx);
+        notify_on_hello(&session, cx);
         cx.run_until_parked();
         let mut view = VisualTestContext::from_window(main, cx);
         click(&mut view, "notifications");
@@ -332,6 +329,41 @@ mod tests {
             assert_eq!(Tray::unread(cx), None);
         });
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn opening_from_a_notification_leaves_other_channels_unread(cx: &mut TestAppContext) {
+        let (_dir, main, view, session) = workspace(cx);
+        close_to_tray(cx);
+        notify_on_hello(&session, cx);
+        cx.run_until_parked();
+        drop(view);
+        main.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        push_chat(&session, "channel", 0..1, cx);
+        push_chat(&session, "other", 0..1, cx);
+        cx.executor().advance_clock(AVATAR_TIMEOUT);
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(Tray::unread(cx), Some(2)));
+        let tag = cx
+            .shown_system_notifications()
+            .into_iter()
+            .map(|notification| notification.tag)
+            .find(|tag| tag.contains("other"))
+            .unwrap();
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag,
+            action_id: None,
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| {
+            assert_eq!(Tray::unread(cx), Some(1));
+            let center = &session.read(cx).pings;
+            assert_eq!(center.history.unread.get("channel"), Some(&1));
+        });
     }
 
     #[gpui_kit::test]

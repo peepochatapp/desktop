@@ -78,7 +78,9 @@ async fn run(mut changes: watch::Receiver<Shown>, events: Sender<Event>) {
             Ok(handle) => break handle,
             Err(error) => {
                 tracing::warn!(%error, "could not reach the system tray");
-                if let Ok(Err(_)) = tokio::time::timeout(RETRY, changes.changed()).await {
+                let _ = events.try_send(Event::Available(false));
+                let removed = async { while changes.changed().await.is_ok() {} };
+                if tokio::time::timeout(RETRY, removed).await.is_ok() {
                     return;
                 }
             }

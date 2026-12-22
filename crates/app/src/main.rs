@@ -63,6 +63,14 @@ fn main() -> anyhow::Result<()> {
         Autostart::init(cx);
         background::init(session, cx);
         background::show(cx);
+        cx.on_app_quit({
+            let launches = launches.clone();
+            move |_| {
+                launches.close();
+                async {}
+            }
+        })
+        .detach();
         cx.spawn(async move |cx| {
             while launches.recv().await.is_ok() {
                 cx.update(background::show);

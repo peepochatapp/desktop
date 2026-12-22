@@ -95,10 +95,11 @@ fn tooltip(state: State) -> String {
 
 fn image(state: State, renderer: &SvgRenderer) -> Result<tray_icon::Icon> {
     let side = side();
-    Ok(tray_icon::Icon::from_rgba(
+    Ok(tray_icon::Icon::from_rgba_with_scale(
         render(state, side, renderer)?,
         side,
         side,
+        2.0,
     )?)
 }
 

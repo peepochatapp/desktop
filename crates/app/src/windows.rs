@@ -202,7 +202,9 @@ pub(crate) mod tests {
         let (dir, session) = offline_session(default_config(), cx);
         let handle = cx.add_window(|window, cx| Workspace::new(session.clone(), true, window, cx));
         let root = handle.root(cx).unwrap();
-        cx.update(|cx| background::attach(handle.into(), &root, cx));
+        AnyWindowHandle::from(handle)
+            .update(cx, |_, window, cx| background::attach(&root, window, cx))
+            .unwrap();
         cx.run_until_parked();
         (dir, handle.into(), root, session)
     }
