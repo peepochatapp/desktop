@@ -34,6 +34,9 @@ pub trait ShadcnRadius: Styled + Sized {
     fn tw_rounded_lg(self) -> Self {
         self.rounded(px(10.))
     }
+    fn tw_rounded_xl(self) -> Self {
+        self.rounded(px(14.))
+    }
 }
 
 impl<T: Styled> ShadcnRadius for T {}

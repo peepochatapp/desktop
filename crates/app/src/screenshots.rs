@@ -1006,3 +1006,55 @@ fn render_screenshots() {
         .expect("add channel window");
     capture(&mut cx, add_channel, &output, "add-channel-light");
 }
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_player_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        _state_dir,
+    } = fixture();
+    cx.update(|cx| {
+        session.update(cx, |session, cx| {
+            session.cache_user(peepochat_model::TwitchUser {
+                id: "1".into(),
+                login: "forsen".into(),
+                display_name: "Forsen".into(),
+                profile_image_url: String::new(),
+                description: "follow if you eat crayons. Business email: forsen@example.com".into(),
+                created_at: None,
+                broadcaster_type: "partner".into(),
+            });
+            let room = session.room("forsen").expect("room");
+            room.update(cx, |room, cx| {
+                room.stream = Some(peepochat_model::LiveStream {
+                    user_id: "1".into(),
+                    user_login: "forsen".into(),
+                    user_name: "Forsen".into(),
+                    title: "🎄 35% OFF SUBS 🎄 SUB BADGES ENABLED 🎄 12 Days - LAST DAY 🎄".into(),
+                    game_name: "Just Chatting".into(),
+                    viewer_count: 1_274,
+                    started_at: chrono::Utc::now() - chrono::Duration::hours(46),
+                    thumbnail_url: String::new(),
+                });
+                cx.notify();
+            });
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_player("forsen", window, cx)
+        });
+    })
+    .expect("open player");
+    capture(&mut cx, window, &output, "player-dark");
+    cx.update_window(window, |_, _, cx| {
+        workspace.update(cx, |workspace, cx| workspace.toggle_theater_mode(cx));
+    })
+    .expect("enter theater mode");
+    capture(&mut cx, window, &output, "player-theater-dark");
+}

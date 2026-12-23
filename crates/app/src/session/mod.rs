@@ -2439,6 +2439,11 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
+    pub fn cache_user(&mut self, user: TwitchUser) {
+        self.user_cache.insert(user.login.clone(), Arc::new(user));
+    }
+
     pub fn fetch_user(
         &mut self,
         login: &str,

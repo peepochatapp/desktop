@@ -17,8 +17,8 @@ use crate::background;
 use crate::chat::pane::PlayerPaneHeader;
 use crate::chat::row::lucide;
 use crate::player::{
-    PlayerTile, PlayerTileEvent, PopoutPlayerWindow, WatchAction, WatchState,
-    render_player_details, watch_reduce,
+    PlayerDetails, PlayerTile, PlayerTileEvent, PopoutPlayerWindow, WatchAction, WatchState,
+    watch_reduce,
 };
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
@@ -234,6 +234,7 @@ impl Workspace {
     pub fn close_all_players(&mut self, cx: &mut Context<Self>) {
         self.watch = watch_reduce(&self.watch, WatchAction::CloseAll);
         self.theater_mode = false;
+        self.player_details = None;
         for (_, tile) in self.player_tiles.drain() {
             tile.update(cx, |tile, cx| tile.shutdown(cx));
         }
@@ -467,6 +468,9 @@ impl Workspace {
         let multi = player_cfg.mode == PlayerMode::Multi;
         let show_headers = multi && self.watch.instances.len() > 1;
         let view_active = self.watch.view_active;
+        if !view_active {
+            self.player_details = None;
+        }
         let focused = self.watch.focused_login.clone();
 
         for (login, tile) in &self.player_tiles {
@@ -493,6 +497,21 @@ impl Workspace {
                 tile.apply_prefs(cx);
             });
         }
+    }
+
+    fn sync_player_details(
+        &mut self,
+        login: Option<&String>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PlayerDetails>> {
+        self.player_details = login.map(|login| match self.player_details.take() {
+            Some(details) if details.read(cx).login() == login => details,
+            _ => {
+                let session = self.session.clone();
+                cx.new(|cx| PlayerDetails::new(login.clone(), session, cx))
+            }
+        });
+        self.player_details.clone()
     }
 
     pub fn switch_player_chat(&mut self, login: &str, cx: &mut Context<Self>) {
@@ -549,6 +568,15 @@ impl Workspace {
             && !self.theater_mode
             && (player_cfg.mode != PlayerMode::Multi || single_stream);
 
+        let focused_login = if player_cfg.mode == PlayerMode::Multi {
+            None
+        } else {
+            self.watch.focused_login.clone()
+        }
+        .or_else(|| logins.first().cloned())
+        .unwrap_or_default();
+        let details = self.sync_player_details(show_details.then_some(&focused_login), cx);
+
         let video_section = if player_cfg.mode == PlayerMode::Multi {
             let layout = normalize_split_layout(self.watch.layout.as_ref(), &logins);
             let grid = match layout {
@@ -563,22 +591,9 @@ impl Workspace {
                 .flex_col()
                 .overflow_hidden()
                 .child(div().flex_1().min_w_0().min_h_0().child(grid))
-                .when(show_details, |this| {
-                    let details_login = logins.first().cloned().unwrap_or_default();
-                    this.child(render_player_details(
-                        &details_login,
-                        self.session.read(cx),
-                        cx,
-                    ))
-                })
+                .children(details)
                 .into_any_element()
         } else {
-            let focused_login = self
-                .watch
-                .focused_login
-                .clone()
-                .or_else(|| logins.first().cloned())
-                .unwrap_or_default();
             let content = self.render_player_tile_slot(&focused_login, cx);
             div()
                 .flex_1()
@@ -588,13 +603,7 @@ impl Workspace {
                 .flex_col()
                 .overflow_hidden()
                 .child(div().flex_1().min_w_0().min_h_0().child(content))
-                .when(show_details, |this| {
-                    this.child(render_player_details(
-                        &focused_login,
-                        self.session.read(cx),
-                        cx,
-                    ))
-                })
+                .children(details)
                 .into_any_element()
         };
 
