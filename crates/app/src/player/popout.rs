@@ -1,6 +1,5 @@
 use gpui_kit::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div};
 
-use crate::shell::Workspace;
 use crate::windows::WindowFrame;
 
 use super::tile::PlayerTile;
@@ -12,7 +11,6 @@ pub struct PopoutPlayerWindow {
 
 impl PopoutPlayerWindow {
     pub fn new(
-        owner: &Entity<Workspace>,
         title: String,
         tile: Entity<PlayerTile>,
         window: &mut Window,
@@ -24,7 +22,7 @@ impl PopoutPlayerWindow {
             t.set_visible(true, cx);
         });
         Self {
-            frame: WindowFrame::new(owner, title, window, cx),
+            frame: WindowFrame::standalone(title, window, cx),
             tile,
         }
     }

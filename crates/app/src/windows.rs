@@ -65,7 +65,7 @@ pub fn secondary_options(
 pub struct WindowFrame {
     title: SharedString,
     tooltips: Entity<TooltipLayer>,
-    _owner_release: Subscription,
+    _owner_release: Option<Subscription>,
 }
 
 impl WindowFrame {
@@ -75,13 +75,21 @@ impl WindowFrame {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        let owner_release =
+            cx.observe_release_in(owner, window, |_, window, _| window.remove_window());
+        Self {
+            _owner_release: Some(owner_release),
+            ..Self::standalone(title, window, cx)
+        }
+    }
+
+    pub fn standalone(title: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
         let title = title.into();
         window.set_window_title(&title);
         Self {
             title,
             tooltips: TooltipLayer::new(window, cx),
-            _owner_release: cx
-                .observe_release_in(owner, window, |_, window, _| window.remove_window()),
+            _owner_release: None,
         }
     }
 

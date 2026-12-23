@@ -194,7 +194,8 @@ impl Workspace {
                 workspace.schedule_bounds_save(window, cx)
             }),
         ];
-        Self {
+        cx.on_release(Self::detach_popouts).detach();
+        let mut workspace = Self {
             title: String::new(),
             session,
             panes: HashMap::new(),
@@ -236,7 +237,9 @@ impl Workspace {
             logo_bounds: Rc::default(),
             tooltips: TooltipLayer::new(window, cx),
             _subscriptions: subscriptions,
-        }
+        };
+        workspace.adopt_popouts(window, cx);
+        workspace
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -322,11 +325,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if hotkeys::visible_logins(self.config(cx))
+        let beside_player =
+            self.watch.view_active && self.watch.chat_login.as_deref() == Some(channel);
+        if beside_player {
+            self.close_menu(cx);
+        } else if hotkeys::visible_logins(self.config(cx))
             .iter()
             .any(|login| login == channel)
         {
             self.close_menu(cx);
+            self.hide_player(cx);
         } else {
             self.show_channel(channel, cx);
         }

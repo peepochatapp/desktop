@@ -259,6 +259,10 @@ impl PlayerTile {
         cx.notify();
     }
 
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
     pub fn toggle_muted(&mut self, cx: &mut Context<Self>) {
         self.set_muted(!self.muted, cx);
     }
@@ -435,6 +439,9 @@ impl PlayerTile {
     }
 
     fn start_playback(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            return;
+        }
         let prefs = UiPrefs::state(cx).player.clone();
         let (frame_tx, frame_rx) = async_channel::bounded::<()>(1);
         let mpv_cfg = MpvConfig {

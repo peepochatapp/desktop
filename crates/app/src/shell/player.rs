@@ -1,8 +1,8 @@
 use gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, ElementId, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, deferred, div, prelude::FluentBuilder, px,
-    relative,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, ElementId, Entity, Global,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, deferred, div,
+    prelude::FluentBuilder, px, relative,
 };
 use peepochat_config::split_layout::{
     ChatSplitLayoutNode, MIN_CHILD_SIZE, SplitLayoutDirection, SplitLayoutEdge,
@@ -13,11 +13,12 @@ use peepochat_config::{
 };
 use peepochat_model::normalize_login;
 
+use crate::background;
 use crate::chat::pane::PlayerPaneHeader;
 use crate::chat::row::lucide;
 use crate::player::{
-    PlayerTile, PlayerTileEvent, PopoutPlayerWindow, WatchAction, render_player_details,
-    watch_reduce,
+    PlayerTile, PlayerTileEvent, PopoutPlayerWindow, WatchAction, WatchState,
+    render_player_details, watch_reduce,
 };
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
@@ -67,6 +68,13 @@ pub(crate) fn should_use_vertical_layout(container_width: f64) -> bool {
         && container_width > 0.0
         && container_width < PLAYER_VERTICAL_BREAKPOINT_PX
 }
+
+struct DetachedPlayers {
+    watch: WatchState,
+    popouts: Vec<(String, AnyWindowHandle, WeakEntity<PlayerTile>)>,
+}
+
+impl Global for DetachedPlayers {}
 
 pub(super) struct PlayerSplitResize {
     pub(super) start_x: Pixels,
@@ -268,17 +276,19 @@ impl Workspace {
             gpui_kit::size(px(360.), px(240.)),
             cx,
         );
-        let owner = cx.entity();
         let login_key = login.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| PopoutPlayerWindow::new(&owner, title, tile, window, cx))
+            cx.new(|cx| PopoutPlayerWindow::new(title, tile, window, cx))
         });
         cx.spawn(async move |this, cx| {
             if let Ok((handle, _)) = opening.await {
-                let _ = this.update(cx, |workspace, cx| {
+                let registered = this.update(cx, |workspace, cx| {
                     workspace.popout_windows.insert(login_key, handle);
                     cx.notify();
                 });
+                if registered.is_err() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
             }
         })
         .detach();
@@ -317,43 +327,99 @@ impl Workspace {
             let login = instance.login.clone();
             let tile =
                 cx.new(|cx| PlayerTile::new(login, session, instance.muted, show_headers, cx));
-            cx.subscribe_in(
-                &tile,
-                window,
-                |workspace, _, event: &PlayerTileEvent, window, cx| match event {
-                    PlayerTileEvent::Close(login) => workspace.close_player(login, cx),
-                    PlayerTileEvent::Focus(login) => {
-                        if workspace.watch.focused_login.as_deref() != Some(login.as_str()) {
-                            workspace.watch.focused_login = Some(login.clone());
-                            workspace.sync_player_visibility(cx);
-                            cx.notify();
-                        }
-                    }
-                    PlayerTileEvent::Popout(login) => workspace.popout_player(login, window, cx),
-                    PlayerTileEvent::MutedChanged(login, muted) => {
-                        workspace.watch = watch_reduce(
-                            &workspace.watch,
-                            WatchAction::ReportMuted {
-                                login: login.clone(),
-                                muted: *muted,
-                            },
-                        );
-                    }
-                    PlayerTileEvent::Toast(level, message) => {
-                        workspace.push_toast(*level, message.clone(), cx);
-                    }
-                    PlayerTileEvent::HeaderPressed(login, position) => {
-                        workspace.begin_player_tile_drag(login.clone(), *position);
-                    }
-                    PlayerTileEvent::ToggleTheater => {
-                        workspace.toggle_theater_mode(cx);
-                    }
-                },
-            )
-            .detach();
+            Self::subscribe_player_tile(&tile, window, cx);
             self.player_tiles.insert(instance.login, tile);
         }
 
+        self.sync_player_visibility(cx);
+    }
+
+    fn subscribe_player_tile(
+        tile: &Entity<PlayerTile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            tile,
+            window,
+            |workspace, _, event: &PlayerTileEvent, window, cx| match event {
+                PlayerTileEvent::Close(login) => workspace.close_player(login, cx),
+                PlayerTileEvent::Focus(login) => {
+                    if workspace.watch.focused_login.as_deref() != Some(login.as_str()) {
+                        workspace.watch.focused_login = Some(login.clone());
+                        workspace.sync_player_visibility(cx);
+                        cx.notify();
+                    }
+                }
+                PlayerTileEvent::Popout(login) => workspace.popout_player(login, window, cx),
+                PlayerTileEvent::MutedChanged(login, muted) => {
+                    workspace.watch = watch_reduce(
+                        &workspace.watch,
+                        WatchAction::ReportMuted {
+                            login: login.clone(),
+                            muted: *muted,
+                        },
+                    );
+                }
+                PlayerTileEvent::Toast(level, message) => {
+                    workspace.push_toast(*level, message.clone(), cx);
+                }
+                PlayerTileEvent::HeaderPressed(login, position) => {
+                    workspace.begin_player_tile_drag(login.clone(), *position);
+                }
+                PlayerTileEvent::ToggleTheater => {
+                    workspace.toggle_theater_mode(cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn detach_popouts(&mut self, cx: &mut App) {
+        if !background::stays_open(cx) {
+            return;
+        }
+        let mut watch = self.watch.clone();
+        let mut popouts = Vec::new();
+        for login in watch.logins() {
+            let handle = self
+                .popout_windows
+                .get(&login)
+                .copied()
+                .filter(|handle| cx.windows().contains(handle));
+            match (handle, self.player_tiles.get(&login)) {
+                (Some(handle), Some(tile)) => popouts.push((login, handle, tile.downgrade())),
+                _ => watch = watch_reduce(&watch, WatchAction::Close { login }),
+            }
+        }
+        if !popouts.is_empty() {
+            cx.set_global(DetachedPlayers { watch, popouts });
+        }
+    }
+
+    pub(super) fn adopt_popouts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.has_global::<DetachedPlayers>() {
+            return;
+        }
+        let DetachedPlayers { mut watch, popouts } = cx.remove_global::<DetachedPlayers>();
+        for (login, handle, tile) in popouts {
+            let Some(tile) = tile.upgrade().filter(|_| cx.windows().contains(&handle)) else {
+                watch = watch_reduce(&watch, WatchAction::Close { login });
+                continue;
+            };
+            let muted = tile.read(cx).is_muted();
+            watch = watch_reduce(
+                &watch,
+                WatchAction::ReportMuted {
+                    login: login.clone(),
+                    muted,
+                },
+            );
+            Self::subscribe_player_tile(&tile, window, cx);
+            self.player_tiles.insert(login.clone(), tile);
+            self.popout_windows.insert(login, handle);
+        }
+        self.watch = watch;
         self.sync_player_visibility(cx);
     }
 
@@ -1135,7 +1201,117 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::*;
+    use crate::background::tests::{close_to_tray, main_workspace};
+    use crate::windows::tests::workspace;
+
+    #[gpui_kit::test]
+    fn popouts_outlive_the_main_window_and_rejoin_it(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = workspace(cx);
+        close_to_tray(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.update_config(cx, |config| {
+                    let mut config = config.clone();
+                    config.player.mode = PlayerMode::Multi;
+                    config
+                });
+                workspace.open_player("channel", window, cx);
+                workspace.open_player("other", window, cx);
+                workspace.popout_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        let (tile, docked) = view.read_with(cx, |workspace, _| {
+            (
+                workspace.player_tiles["other"].downgrade(),
+                workspace.player_tiles["channel"].downgrade(),
+            )
+        });
+        drop(view);
+        main.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        let popout = cx.windows()[0];
+        assert!(docked.upgrade().is_none());
+        let muted = tile
+            .update(cx, |tile, cx| {
+                tile.toggle_muted(cx);
+                tile.is_muted()
+            })
+            .unwrap();
+
+        cx.update(background::show);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        cx.update(|cx| {
+            let workspace = main_workspace(cx).unwrap();
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.watch.logins(), ["other"]);
+            assert_eq!(workspace.watch.instances[0].muted, muted);
+            assert_eq!(workspace.popout_windows["other"], popout);
+            assert_eq!(
+                workspace.player_tiles["other"].entity_id(),
+                tile.entity_id()
+            );
+            assert_eq!(tile.upgrade().unwrap().read(cx).is_muted(), muted);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn popouts_closed_from_the_tray_stop_playing(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = workspace(cx);
+        close_to_tray(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+                workspace.popout_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| {
+            workspace.player_tiles["other"].downgrade()
+        });
+        drop(view);
+        main.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.windows()[0]
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(tile.upgrade().is_none());
+
+        cx.update(background::show);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| {
+            let workspace = main_workspace(cx).unwrap();
+            assert!(workspace.read(cx).watch.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn jumping_to_a_message_reveals_chats_covered_by_the_player(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+                workspace.jump_to_message("other", "missing", window, cx);
+                assert!(workspace.watch.view_active);
+                workspace.jump_to_message("channel", "missing", window, cx);
+                assert!(!workspace.watch.view_active);
+                assert!(workspace.watch.is_watching("other"));
+            })
+        })
+        .unwrap();
+    }
 
     #[test]
     fn player_max_percent_preserves_chat_minimum_width() {
