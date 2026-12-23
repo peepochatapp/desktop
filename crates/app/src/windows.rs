@@ -17,6 +17,7 @@ pub fn options(bounds: WindowBounds, minimum: Size<Pixels>) -> WindowOptions {
         window_min_size: Some(minimum),
         app_id: Some("lol.rcw.peepochat".into()),
         window_decorations: Some(WindowDecorations::Client),
+        inactive_frame_interval: None,
         ..TitleBar::window_options()
     }
 }
@@ -111,16 +112,7 @@ impl WindowFrame {
         cx: &App,
     ) -> Div {
         let palette = *cx.palette();
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(palette.popover)
-            .text_color(palette.popover_foreground)
-            .font_family(UI_FONT_FAMILY)
-            .line_height(relative(1.5))
+        self.base(cx)
             .child(crate::ui::scroll::smooth_wheel())
             .child(
                 TitleBar::new()
@@ -146,6 +138,24 @@ impl WindowFrame {
                     .children(trailing),
             )
             .child(self.tooltips.clone())
+    }
+
+    pub fn render_fullscreen(&self, cx: &App) -> Div {
+        self.base(cx).child(self.tooltips.clone())
+    }
+
+    fn base(&self, cx: &App) -> Div {
+        let palette = *cx.palette();
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(palette.popover)
+            .text_color(palette.popover_foreground)
+            .font_family(UI_FONT_FAMILY)
+            .line_height(relative(1.5))
     }
 }
 

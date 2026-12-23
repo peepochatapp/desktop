@@ -34,6 +34,8 @@ const PROP_VIDEO_BITRATE: u64 = 9;
 const PROP_AUDIO_BITRATE: u64 = 10;
 const PROP_HWDEC_CURRENT: u64 = 11;
 const PROP_CORE_IDLE: u64 = 12;
+const PROP_TRACK_COUNT: u64 = 13;
+const PROP_SUB_TEXT: u64 = 14;
 
 const CATCHUP_HIGH_WATER_SECS: f64 = 3.2;
 const CATCHUP_LOW_WATER_SECS: f64 = 1.6;
@@ -48,6 +50,7 @@ pub struct PlayerConfig {
     pub loudness_normalization: bool,
     pub hardware_decoding: bool,
     pub audio_enabled: bool,
+    pub captions_enabled: bool,
 }
 
 impl Default for PlayerConfig {
@@ -59,6 +62,7 @@ impl Default for PlayerConfig {
             loudness_normalization: false,
             hardware_decoding: true,
             audio_enabled: true,
+            captions_enabled: false,
         }
     }
 }
@@ -82,6 +86,8 @@ pub struct PlayerStats {
     pub render_width: u32,
     pub render_height: u32,
     pub catching_up: bool,
+    pub captions_available: bool,
+    pub caption: Option<Arc<str>>,
 }
 
 enum Command {
@@ -94,6 +100,7 @@ enum Command {
     SetSpeed(f64),
     SetLoudnessNormalization(bool),
     SetLowLatencyCatchup(bool),
+    SetCaptionsEnabled(bool),
     Shutdown,
 }
 
@@ -258,6 +265,14 @@ impl MpvPlayer {
             .push_command(Command::SetLowLatencyCatchup(enabled));
     }
 
+    pub fn set_captions_enabled(&self, enabled: bool) {
+        self.wake.push_command(Command::SetCaptionsEnabled(enabled));
+    }
+
+    pub fn caption(&self) -> Option<Arc<str>> {
+        self.stats.lock().caption.clone()
+    }
+
     pub fn stats(&self) -> PlayerStats {
         self.stats.lock().clone()
     }
@@ -380,6 +395,8 @@ fn run_player_thread(
 
     let mut low_latency_catchup = config.low_latency_catchup;
     let mut manual_speed: f64 = 1.0;
+    let mut captions_enabled = config.captions_enabled;
+    let mut caption_track: Option<i64> = None;
     let mut catching_up = false;
     let mut use_bgra_format = true;
     let mut last_render = Instant::now() - Duration::from_secs(1);
@@ -452,11 +469,39 @@ fn run_player_thread(
                         st.catching_up = false;
                     }
                 }
+                Command::SetCaptionsEnabled(enabled) => {
+                    captions_enabled = enabled;
+                    if let Some(track) = caption_track {
+                        select_caption_track(&lib, mpv, enabled.then_some(track));
+                    }
+                    if !enabled {
+                        stats.lock().caption = None;
+                    }
+                }
             }
         }
 
-        if drain_events(&lib, mpv, &stats) {
+        let drained = drain_events(&lib, mpv, &stats);
+        if drained.shutdown {
             break 'main;
+        }
+        if drained.tracks_changed {
+            let track = find_caption_track(&lib, mpv);
+            if track != caption_track {
+                caption_track = track.filter(|track| {
+                    select_caption_track(&lib, mpv, Some(*track));
+                    let decodable = get_property_int(&lib, mpv, "sid") == Some(*track);
+                    if !decodable || !captions_enabled {
+                        select_caption_track(&lib, mpv, None);
+                    }
+                    decodable
+                });
+                let mut st = stats.lock();
+                st.captions_available = caption_track.is_some();
+                if caption_track.is_none() {
+                    st.caption = None;
+                }
+            }
         }
 
         if low_latency_catchup
@@ -581,6 +626,9 @@ fn configure_mpv(
         ("audio-pitch-correction", "yes"),
         ("framedrop", "vo"),
         ("sws-scaler", "fast-bilinear"),
+        ("sid", "no"),
+        ("sub-auto", "no"),
+        ("sub-visibility", "no"),
         ("mute", if config.initial_muted { "yes" } else { "no" }),
     ];
 
@@ -620,6 +668,8 @@ fn observe_properties(lib: &MpvLibrary, mpv: *mut MpvHandle) {
         (PROP_AUDIO_BITRATE, "audio-bitrate", MPV_FORMAT_DOUBLE),
         (PROP_HWDEC_CURRENT, "hwdec-current", MPV_FORMAT_STRING),
         (PROP_CORE_IDLE, "core-idle", MPV_FORMAT_FLAG),
+        (PROP_TRACK_COUNT, "track-list/count", MPV_FORMAT_INT64),
+        (PROP_SUB_TEXT, "sub-text", MPV_FORMAT_STRING),
     ];
     for &(id, name, fmt) in props {
         if let Ok(cname) = cstring(name) {
@@ -630,16 +680,30 @@ fn observe_properties(lib: &MpvLibrary, mpv: *mut MpvHandle) {
     }
 }
 
-fn drain_events(lib: &MpvLibrary, mpv: *mut MpvHandle, stats: &Mutex<PlayerStats>) -> bool {
+#[derive(Default)]
+struct DrainedEvents {
+    shutdown: bool,
+    tracks_changed: bool,
+}
+
+fn drain_events(
+    lib: &MpvLibrary,
+    mpv: *mut MpvHandle,
+    stats: &Mutex<PlayerStats>,
+) -> DrainedEvents {
+    let mut drained = DrainedEvents::default();
     loop {
         let ev_ptr = unsafe { (lib.mpv_wait_event)(mpv, 0.0) };
         if ev_ptr.is_null() {
-            return false;
+            return drained;
         }
         let ev = unsafe { &*ev_ptr };
         match ev.event_id {
-            MPV_EVENT_NONE => return false,
-            MPV_EVENT_SHUTDOWN => return true,
+            MPV_EVENT_NONE => return drained,
+            MPV_EVENT_SHUTDOWN => {
+                drained.shutdown = true;
+                return drained;
+            }
             MPV_EVENT_FILE_LOADED => {
                 stats.lock().core_idle = false;
             }
@@ -648,6 +712,7 @@ fn drain_events(lib: &MpvLibrary, mpv: *mut MpvHandle, stats: &Mutex<PlayerStats
             }
             MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
                 let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                drained.tracks_changed |= ev.reply_userdata == PROP_TRACK_COUNT;
                 apply_property_event(ev.reply_userdata, prop, stats);
             }
             _ => {}
@@ -657,6 +722,9 @@ fn drain_events(lib: &MpvLibrary, mpv: *mut MpvHandle, stats: &Mutex<PlayerStats
 
 fn apply_property_event(id: u64, prop: &MpvEventProperty, stats: &Mutex<PlayerStats>) {
     if prop.data.is_null() {
+        if id == PROP_SUB_TEXT {
+            stats.lock().caption = None;
+        }
         return;
     }
     let mut st = stats.lock();
@@ -704,8 +772,38 @@ fn apply_property_event(id: u64, prop: &MpvEventProperty, stats: &Mutex<PlayerSt
         (PROP_CORE_IDLE, MPV_FORMAT_FLAG) => {
             st.core_idle = unsafe { *(prop.data as *const c_int) } != 0;
         }
+        (PROP_SUB_TEXT, MPV_FORMAT_STRING) => {
+            let text = unsafe { *(prop.data as *const *const c_char) };
+            st.caption = (!text.is_null())
+                .then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy())
+                .and_then(|text| clean_caption(&text));
+        }
         _ => {}
     }
+}
+
+fn clean_caption(text: &str) -> Option<Arc<str>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n").into())
+}
+
+fn find_caption_track(lib: &MpvLibrary, mpv: *mut MpvHandle) -> Option<i64> {
+    let count = get_property_int(lib, mpv, "track-list/count")?;
+    (0..count)
+        .find(|index| {
+            get_property_string(lib, mpv, &format!("track-list/{index}/type")).as_deref()
+                == Some("sub")
+        })
+        .and_then(|index| get_property_int(lib, mpv, &format!("track-list/{index}/id")))
+}
+
+fn select_caption_track(lib: &MpvLibrary, mpv: *mut MpvHandle, track: Option<i64>) {
+    let value = track.map_or_else(|| "no".to_owned(), |track| track.to_string());
+    let _ = set_property_str(lib, mpv, "sid", &value);
 }
 
 fn skip_frame(lib: &MpvLibrary, render_ctx: *mut MpvRenderContext) {
@@ -825,6 +923,33 @@ fn set_property_str(
     lib.check(rc)
 }
 
+fn get_property_int(lib: &MpvLibrary, mpv: *mut MpvHandle, name: &str) -> Option<i64> {
+    let k = cstring(name).ok()?;
+    let mut value: i64 = 0;
+    let rc = unsafe {
+        (lib.mpv_get_property)(
+            mpv,
+            k.as_ptr(),
+            MPV_FORMAT_INT64,
+            (&mut value as *mut i64) as *mut c_void,
+        )
+    };
+    (rc >= 0).then_some(value)
+}
+
+fn get_property_string(lib: &MpvLibrary, mpv: *mut MpvHandle, name: &str) -> Option<String> {
+    let k = cstring(name).ok()?;
+    let value = unsafe { (lib.mpv_get_property_string)(mpv, k.as_ptr()) };
+    if value.is_null() {
+        return None;
+    }
+    let text = unsafe { CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { (lib.mpv_free)(value as *mut c_void) };
+    Some(text)
+}
+
 fn set_property_flag(
     lib: &MpvLibrary,
     mpv: *mut MpvHandle,
@@ -915,5 +1040,74 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         panic!("expected libmpv to render at least one BGRA frame");
+    }
+
+    #[test]
+    fn cleans_caption_rows() {
+        assert_eq!(
+            clean_caption("  HELLO CHAT \n\n  SECOND LINE").as_deref(),
+            Some("HELLO CHAT\nSECOND LINE")
+        );
+        assert_eq!(clean_caption(" \n "), None);
+    }
+
+    fn play_captions(enabled: bool) -> (bool, Vec<Arc<str>>) {
+        let config = PlayerConfig {
+            initial_muted: true,
+            audio_enabled: false,
+            hardware_decoding: false,
+            captions_enabled: enabled,
+            ..Default::default()
+        };
+        let player = MpvPlayer::spawn("captions", config, None).expect("spawn mpv player");
+        player.set_target_size(64, 36);
+        player.load_url(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/captions.ts"
+        ));
+        let mut available = false;
+        let mut captions: Vec<Arc<str>> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut started = false;
+        while Instant::now() < deadline {
+            let stats = player.stats();
+            available |= stats.captions_available;
+            if let Some(caption) = stats.caption
+                && captions.last() != Some(&caption)
+            {
+                captions.push(caption);
+            }
+            started |= stats.frames_rendered > 0;
+            if started && stats.core_idle && !stats.buffering {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        (available, captions)
+    }
+
+    #[test]
+    fn embedded_captions_are_read_only_while_enabled() {
+        if !crate::is_available() {
+            return;
+        }
+        let ((available, captions), (still_available, hidden)) = thread::scope(|scope| {
+            let shown = scope.spawn(|| play_captions(true));
+            let hidden = scope.spawn(|| play_captions(false));
+            (shown.join().unwrap(), hidden.join().unwrap())
+        });
+        assert_eq!(available, still_available);
+        assert!(hidden.is_empty());
+        if available {
+            assert!(captions.iter().any(|text| &**text == "HELLO CHAT"));
+            assert!(
+                captions
+                    .iter()
+                    .any(|text| &**text == "HELLO CHAT\nSECOND LINE")
+            );
+        } else {
+            assert!(captions.is_empty());
+        }
+        eprintln!("captions available: {available}");
     }
 }

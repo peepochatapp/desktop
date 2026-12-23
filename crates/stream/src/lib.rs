@@ -2,7 +2,6 @@ pub mod fetcher;
 pub mod gql;
 pub mod hls;
 pub mod proxy;
-pub mod ring;
 
 pub use fetcher::{
     StreamCommand, StreamConfig, StreamHandle, StreamSink, StreamState, StreamTelemetry,
@@ -10,7 +9,6 @@ pub use fetcher::{
 pub use gql::{PlaybackAccessToken, PlayerType, TWITCH_WEB_CLIENT_ID};
 pub use hls::{MediaPlaylist, MediaSegment, PrefetchSegment, StreamQuality, select_quality};
 pub use proxy::{ProxyClients, ProxyConfig};
-pub use ring::{BufferedSegment, SegmentRingBuffer};
 
 use thiserror::Error;
 
@@ -30,6 +28,4 @@ pub enum StreamError {
     PlaylistParse(String),
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
 }

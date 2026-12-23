@@ -1,10 +1,8 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
@@ -16,12 +14,10 @@ use crate::hls::{
     MediaPlaylist, StreamQuality, parse_master_playlist, parse_media_playlist, select_quality,
 };
 use crate::proxy::{ProxyClients, ProxyConfig};
-use crate::ring::SegmentRingBuffer;
 
 const DEFAULT_GQL_ENDPOINT: &str = "https://gql.twitch.tv/gql";
 const DEFAULT_USHER_BASE: &str = "https://usher.ttvnw.net/api/channel/hls";
 const SEEN_CAPACITY: usize = 256;
-const MAX_RING_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 
 pub trait StreamSink: Send + Sync + 'static {
     fn push_bytes(&self, bytes: &[u8]) -> bool;
@@ -51,7 +47,6 @@ pub struct StreamTelemetry {
     pub using_backup_stream: bool,
     pub using_proxy: bool,
     pub low_latency: bool,
-    pub buffered_clip_secs: f64,
 }
 
 impl Default for StreamTelemetry {
@@ -67,7 +62,6 @@ impl Default for StreamTelemetry {
             using_backup_stream: false,
             using_proxy: false,
             low_latency: true,
-            buffered_clip_secs: 0.0,
         }
     }
 }
@@ -109,7 +103,6 @@ pub enum StreamCommand {
 pub struct StreamHandle {
     cmd_tx: mpsc::UnboundedSender<StreamCommand>,
     telemetry_rx: watch::Receiver<StreamTelemetry>,
-    ring: Arc<Mutex<SegmentRingBuffer>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -129,27 +122,16 @@ impl StreamHandle {
             ..Default::default()
         };
         let (telemetry_tx, telemetry_rx) = watch::channel(initial);
-        let ring = Arc::new(Mutex::new(SegmentRingBuffer::default()));
-        let ring_clone = ring.clone();
         let mut normalized_config = config;
         normalized_config.channel = channel;
 
         let task = rt.spawn(async move {
-            run_fetcher(
-                normalized_config,
-                clients,
-                sink,
-                cmd_rx,
-                telemetry_tx,
-                ring_clone,
-            )
-            .await;
+            run_fetcher(normalized_config, clients, sink, cmd_rx, telemetry_tx).await;
         });
 
         Ok(Self {
             cmd_tx,
             telemetry_rx,
-            ring,
             task: Some(task),
         })
     }
@@ -172,15 +154,6 @@ impl StreamHandle {
 
     pub fn subscribe_telemetry(&self) -> watch::Receiver<StreamTelemetry> {
         self.telemetry_rx.clone()
-    }
-
-    pub fn save_clip(&self, path: &Path, seconds: f64) -> Result<usize, StreamError> {
-        self.ring.lock().save_clip_to_path(path, seconds)
-    }
-
-    pub fn export_clip_bytes(&self, seconds: f64) -> (Vec<u8>, bool) {
-        let guard = self.ring.lock();
-        (guard.export_last_seconds(seconds), guard.is_fmp4())
     }
 }
 
@@ -291,7 +264,6 @@ async fn run_fetcher(
     sink: Arc<dyn StreamSink>,
     mut cmd_rx: mpsc::UnboundedReceiver<StreamCommand>,
     telemetry_tx: watch::Sender<StreamTelemetry>,
-    ring: Arc<Mutex<SegmentRingBuffer>>,
 ) {
     let mut backoff_ms: u64 = 500;
     let mut bitrate = BitrateWindow::new();
@@ -363,7 +335,6 @@ async fn run_fetcher(
                 match cmd {
                     StreamCommand::Stop => break 'outer,
                     StreamCommand::Reload => {
-                        ring.lock().clear();
                         continue 'outer;
                     }
                     StreamCommand::SetQuality(pref) => {
@@ -485,7 +456,6 @@ async fn run_fetcher(
                                 config.low_latency,
                                 true,
                                 &sink,
-                                &ring,
                                 &mut bitrate,
                                 &telemetry_tx,
                                 true,
@@ -524,7 +494,6 @@ async fn run_fetcher(
                     config.low_latency,
                     config.ad_filtering_enabled,
                     &sink,
-                    &ring,
                     &mut bitrate,
                     &telemetry_tx,
                     false,
@@ -558,7 +527,6 @@ async fn run_fetcher(
                 match wait_or_command(&mut cmd_rx, &mut config, poll_delay).await {
                     LoopControl::Continue => {}
                     LoopControl::Reload => {
-                        ring.lock().clear();
                         continue 'outer;
                     }
                     LoopControl::QualityChanged => {
@@ -656,7 +624,6 @@ async fn stream_playlist_segments(
     low_latency: bool,
     filter_ads: bool,
     sink: &Arc<dyn StreamSink>,
-    ring: &Arc<Mutex<SegmentRingBuffer>>,
     bitrate: &mut BitrateWindow,
     telemetry_tx: &watch::Sender<StreamTelemetry>,
     is_backup: bool,
@@ -678,7 +645,7 @@ async fn stream_playlist_segments(
             continue;
         }
         if let Some(ref map_uri) = seg.map_uri {
-            match ensure_init_segment(client, map_uri, sent_init_uri, sink, ring).await {
+            match ensure_init_segment(client, map_uri, sent_init_uri, sink).await {
                 DownloadOutcome::Ok => {}
                 DownloadOutcome::Failed => continue,
                 DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
@@ -688,17 +655,7 @@ async fn stream_playlist_segments(
             let latency_ms = (Utc::now() - pdt).num_milliseconds().max(0) as u32;
             telemetry_tx.send_modify(|t| t.estimated_latency_ms = Some(latency_ms));
         }
-        match download_segment_to_sink(
-            client,
-            &seg.url,
-            seg.duration,
-            sink,
-            ring,
-            bitrate,
-            telemetry_tx,
-        )
-        .await
-        {
+        match download_segment_to_sink(client, &seg.url, sink, bitrate, telemetry_tx).await {
             DownloadOutcome::Ok => {
                 seen.mark_seen(seg.sequence, seg.url.clone());
                 pushed = true;
@@ -716,7 +673,7 @@ async fn stream_playlist_segments(
             .find(|p| !seen.is_seen(p.sequence, &p.url))
     {
         if let Some(ref map_uri) = prefetch.map_uri {
-            match ensure_init_segment(client, map_uri, sent_init_uri, sink, ring).await {
+            match ensure_init_segment(client, map_uri, sent_init_uri, sink).await {
                 DownloadOutcome::Ok => {}
                 DownloadOutcome::Failed => {
                     return if pushed {
@@ -728,17 +685,7 @@ async fn stream_playlist_segments(
                 DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
             }
         }
-        match download_segment_to_sink(
-            client,
-            &prefetch.url,
-            playlist.target_duration.min(2.0),
-            sink,
-            ring,
-            bitrate,
-            telemetry_tx,
-        )
-        .await
-        {
+        match download_segment_to_sink(client, &prefetch.url, sink, bitrate, telemetry_tx).await {
             DownloadOutcome::Ok => {
                 seen.mark_seen(prefetch.sequence, prefetch.url.clone());
                 pushed = true;
@@ -760,7 +707,6 @@ async fn ensure_init_segment(
     map_uri: &str,
     sent_init_uri: &mut Option<String>,
     sink: &Arc<dyn StreamSink>,
-    ring: &Arc<Mutex<SegmentRingBuffer>>,
 ) -> DownloadOutcome {
     if sent_init_uri.as_deref() == Some(map_uri) {
         return DownloadOutcome::Ok;
@@ -783,7 +729,6 @@ async fn ensure_init_segment(
     if !sink.push_bytes(&bytes) {
         return DownloadOutcome::SinkClosed;
     }
-    ring.lock().set_init_segment(Some(bytes.to_vec()));
     *sent_init_uri = Some(map_uri.to_owned());
     DownloadOutcome::Ok
 }
@@ -797,9 +742,7 @@ enum DownloadOutcome {
 async fn download_segment_to_sink(
     client: &reqwest::Client,
     url: &str,
-    duration_secs: f64,
     sink: &Arc<dyn StreamSink>,
-    ring: &Arc<Mutex<SegmentRingBuffer>>,
     bitrate: &mut BitrateWindow,
     telemetry_tx: &watch::Sender<StreamTelemetry>,
 ) -> DownloadOutcome {
@@ -816,7 +759,6 @@ async fn download_segment_to_sink(
     };
 
     let mut resp = response;
-    let mut segment_buf = Vec::new();
     let mut got_bytes = false;
 
     loop {
@@ -828,9 +770,6 @@ async fn download_segment_to_sink(
                 got_bytes = true;
                 if !sink.push_bytes(&chunk) {
                     return DownloadOutcome::SinkClosed;
-                }
-                if segment_buf.len() + chunk.len() <= MAX_RING_SEGMENT_BYTES {
-                    segment_buf.extend_from_slice(&chunk);
                 }
                 let kbps = bitrate.record(chunk.len());
                 let len = chunk.len() as u64;
@@ -845,15 +784,6 @@ async fn download_segment_to_sink(
                 break;
             }
         }
-    }
-
-    if !segment_buf.is_empty() {
-        let buffered_secs = {
-            let mut guard = ring.lock();
-            guard.push(duration_secs, segment_buf);
-            guard.buffered_duration_secs()
-        };
-        telemetry_tx.send_modify(|t| t.buffered_clip_secs = buffered_secs);
     }
 
     if got_bytes {
@@ -973,6 +903,7 @@ async fn fetch_media_playlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1208,9 +1139,6 @@ mod tests {
 
         let received = String::from_utf8_lossy(&sink.data.lock()).into_owned();
         assert!(received.starts_with("FTYP_MOOV:MOOF_MDAT_20"));
-        let (clip, is_fmp4) = handle.export_clip_bytes(10.0);
-        assert!(is_fmp4);
-        assert_eq!(clip, b"FTYP_MOOV:MOOF_MDAT_20");
 
         handle.stop();
         server.abort();

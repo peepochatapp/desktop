@@ -1,8 +1,8 @@
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, ElementId, Entity, Global,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, deferred, div,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, ElementId, Entity, Focusable,
+    Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, deferred,
+    div, prelude::FluentBuilder, px, relative,
 };
 use peepochat_config::split_layout::{
     ChatSplitLayoutNode, MIN_CHILD_SIZE, SplitLayoutDirection, SplitLayoutEdge,
@@ -10,20 +10,22 @@ use peepochat_config::split_layout::{
 };
 use peepochat_config::{
     PLAYER_CHAT_MIN_WIDTH_PX, PLAYER_DESKTOP_SIZE_MAX, PLAYER_DESKTOP_SIZE_MIN, PlayerMode,
+    PlayerMultiAudio,
 };
 use peepochat_model::normalize_login;
 
 use crate::background;
 use crate::chat::pane::PlayerPaneHeader;
 use crate::chat::row::lucide;
+use crate::player::popout::{popout_options, popout_title};
 use crate::player::{
-    PlayerDetails, PlayerTile, PlayerTileEvent, PopoutPlayerWindow, WatchAction, WatchState,
-    watch_reduce,
+    PlayerDetails, PlayerTile, PlayerTileEvent, PopoutPlayerWindow, StreamPopouts, WatchAction,
+    WatchState, watch_reduce,
 };
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::text::{ShadcnRadius, TailwindText};
-use crate::windows;
+use crate::ui_state::UiPrefs;
 
 use super::{Workspace, sidebar::SIDEBAR_WIDTH};
 
@@ -149,6 +151,10 @@ impl Workspace {
         if login.is_empty() {
             return;
         }
+        if self.open_stream_popout(&login, window, cx) {
+            self.close_menu(cx);
+            return;
+        }
         let player_cfg = self.config(cx).player.clone();
         self.watch = watch_reduce(
             &self.watch,
@@ -170,11 +176,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let player_cfg = self.config(cx).player.clone();
+        let mut docked = false;
         for login in logins {
             let normalized = normalize_login(login);
-            if normalized.is_empty() {
+            if normalized.is_empty() || self.open_stream_popout(&normalized, window, cx) {
                 continue;
             }
+            docked = true;
             self.watch = watch_reduce(
                 &self.watch,
                 WatchAction::Open {
@@ -185,8 +193,36 @@ impl Workspace {
             );
         }
         self.close_menu(cx);
-        self.sync_player_tiles(window, cx);
-        cx.notify();
+        if docked {
+            self.sync_player_tiles(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn is_watching(&self, login: &str, cx: &App) -> bool {
+        self.watch.is_watching(login) || StreamPopouts::contains(login, cx)
+    }
+
+    fn open_stream_popout(
+        &mut self,
+        login: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if StreamPopouts::contains(login, cx) {
+            StreamPopouts::activate(login, cx);
+            return true;
+        }
+        if !UiPrefs::state(cx).player.open_in_popout || self.watch.is_watching(login) {
+            return false;
+        }
+        let muted = match self.config(cx).player.multi_audio {
+            PlayerMultiAudio::All => false,
+            PlayerMultiAudio::Muted => true,
+            PlayerMultiAudio::First => StreamPopouts::count(cx) > 0 || !self.watch.is_empty(),
+        };
+        StreamPopouts::open(login.to_owned(), self.session.clone(), muted, window, cx);
+        true
     }
 
     pub fn show_player(&mut self, login: Option<&str>, cx: &mut Context<Self>) {
@@ -220,6 +256,7 @@ impl Workspace {
         );
         if self.watch.is_empty() {
             self.theater_mode = false;
+            self.player_chat_hidden = false;
         }
         if let Some(tile) = self.player_tiles.remove(&login) {
             tile.update(cx, |tile, cx| tile.shutdown(cx));
@@ -234,6 +271,7 @@ impl Workspace {
     pub fn close_all_players(&mut self, cx: &mut Context<Self>) {
         self.watch = watch_reduce(&self.watch, WatchAction::CloseAll);
         self.theater_mode = false;
+        self.player_chat_hidden = false;
         self.player_details = None;
         for (_, tile) in self.player_tiles.drain() {
             tile.update(cx, |tile, cx| tile.shutdown(cx));
@@ -253,6 +291,100 @@ impl Workspace {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn player_tile(&self, login: &str) -> Option<Entity<PlayerTile>> {
+        self.player_tiles.get(login).cloned()
+    }
+
+    pub fn toggle_player_chat(&mut self, login: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.player_chat_hidden = !self.player_chat_hidden;
+        self.player_split_drag = None;
+        if self.player_chat_hidden
+            && let Some(tile) = self.player_tiles.get(login)
+        {
+            let focus = tile.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        self.sync_player_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn fullscreen_login(&self) -> Option<&str> {
+        self.fullscreen_login
+            .as_deref()
+            .filter(|_| self.player_fullscreen.is_active())
+    }
+
+    pub fn toggle_player_fullscreen(
+        &mut self,
+        login: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.player_fullscreen.is_active() {
+            self.player_fullscreen.leave(window, cx);
+        } else if let Some(tile) = self.player_tiles.get(login) {
+            let focus = tile.focus_handle(cx);
+            self.player_fullscreen.enter(&focus, window, cx);
+            self.fullscreen_login = Some(login.to_owned());
+            self.watch.focused_login = Some(login.to_owned());
+            self.player_split_drag = None;
+            self.player_tile_resize = None;
+            self.player_tile_drag = None;
+            self.close_menu(cx);
+        }
+        self.sync_player_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_player_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.player_fullscreen.sync(window, cx);
+        let login = self.fullscreen_login().map(str::to_owned)?;
+        let docked = self.watch.view_active
+            && self.player_tiles.contains_key(&login)
+            && !self.is_popout_open(&login, cx)
+            && (self.config(cx).player.mode == PlayerMode::Multi
+                || self.watch.focused_login.as_deref() == Some(login.as_str()));
+        if !docked {
+            self.player_fullscreen.leave(window, cx);
+            return None;
+        }
+        Some(login)
+    }
+
+    pub(super) fn render_fullscreen_player(
+        &mut self,
+        login: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_player_tiles(window, cx);
+        self.player_details = None;
+        self.update_title(&self.watch.logins(), window, cx);
+        self.sync_visible_rooms(&[], cx);
+        if let Some(tile) = self.player_tiles.get(login)
+            && self.dialog.is_none()
+            && self.menu.get().is_none()
+        {
+            let focus = tile.focus_handle(cx);
+            if !focus.contains_focused(window, cx) {
+                window.focus(&focus, cx);
+            }
+        }
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(gpui_kit::black())
+            .child(self.render_player_tile_slot(login, cx))
+            .into_any_element()
+    }
+
     pub(super) fn is_theater_active(&self) -> bool {
         self.theater_mode && self.watch.view_active && !self.watch.is_empty()
     }
@@ -269,14 +401,11 @@ impl Workspace {
         let Some(tile) = self.player_tiles.get(&login).cloned() else {
             return;
         };
-        let title = format!("{login} - Peepochat Player");
-        let options = windows::floating_options(
-            window,
-            None,
-            gpui_kit::size(px(854.), px(516.)),
-            gpui_kit::size(px(360.), px(240.)),
-            cx,
-        );
+        if self.fullscreen_login() == Some(login.as_str()) {
+            self.player_fullscreen.leave(window, cx);
+        }
+        let title = popout_title(&login);
+        let options = popout_options(window, self.popout_windows.len(), cx);
         let login_key = login.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| PopoutPlayerWindow::new(title, tile, window, cx))
@@ -343,7 +472,7 @@ impl Workspace {
         cx.subscribe_in(
             tile,
             window,
-            |workspace, _, event: &PlayerTileEvent, window, cx| match event {
+            |workspace, tile, event: &PlayerTileEvent, window, cx| match event {
                 PlayerTileEvent::Close(login) => workspace.close_player(login, cx),
                 PlayerTileEvent::Focus(login) => {
                     if workspace.watch.focused_login.as_deref() != Some(login.as_str()) {
@@ -362,14 +491,26 @@ impl Workspace {
                         },
                     );
                 }
-                PlayerTileEvent::Toast(level, message) => {
-                    workspace.push_toast(*level, message.clone(), cx);
-                }
                 PlayerTileEvent::HeaderPressed(login, position) => {
                     workspace.begin_player_tile_drag(login.clone(), *position);
                 }
                 PlayerTileEvent::ToggleTheater => {
+                    if workspace.player_fullscreen.is_active() {
+                        workspace.player_fullscreen.leave(window, cx);
+                        if workspace.theater_mode {
+                            cx.notify();
+                            return;
+                        }
+                    }
                     workspace.toggle_theater_mode(cx);
+                }
+                PlayerTileEvent::ToggleChat(login) => {
+                    workspace.toggle_player_chat(login, window, cx);
+                }
+                PlayerTileEvent::ToggleFullscreen(login) => {
+                    if !tile.read(cx).is_popout() {
+                        workspace.toggle_player_fullscreen(login, window, cx);
+                    }
                 }
             },
         )
@@ -472,6 +613,7 @@ impl Workspace {
             self.player_details = None;
         }
         let focused = self.watch.focused_login.clone();
+        let fullscreen = self.fullscreen_login().map(str::to_owned);
 
         for (login, tile) in &self.player_tiles {
             let popped = open_popouts.contains(login);
@@ -483,15 +625,22 @@ impl Workspace {
                 focused.as_deref() == Some(login.as_str()) && !popped
             };
             let visible = popped || visible_in_workspace;
+            let is_fullscreen = fullscreen.as_deref() == Some(login.as_str());
+            let covered = !popped && fullscreen.is_some() && !is_fullscreen;
             let is_focused = popped || focused.as_deref() == Some(login.as_str());
             let should_pause_hidden = !visible && !player_cfg.background_playback_enabled;
 
             let theater_mode = self.theater_mode;
+            let chat_hidden = self.player_chat_hidden;
             tile.update(cx, |tile, cx| {
                 tile.set_popout(popped, cx);
                 tile.set_theater_mode(theater_mode, cx);
+                tile.set_chat_hidden(chat_hidden, cx);
                 tile.set_show_header(show_headers && !popped, cx);
-                tile.set_visible(visible, cx);
+                if !popped {
+                    tile.set_fullscreen(is_fullscreen, cx);
+                }
+                tile.set_visible(visible && !covered, cx);
                 tile.set_focused_tile(is_focused, cx);
                 tile.set_hidden_pause(should_pause_hidden, cx);
                 tile.apply_prefs(cx);
@@ -547,7 +696,11 @@ impl Workspace {
             self.sync_visible_rooms(&[], cx);
             return div().size_full().into_any_element();
         }
-        self.sync_visible_rooms(std::slice::from_ref(&chat_login), cx);
+        if self.player_chat_hidden {
+            self.sync_visible_rooms(&[], cx);
+        } else {
+            self.sync_visible_rooms(std::slice::from_ref(&chat_login), cx);
+        }
 
         let viewport = window.viewport_size();
         let sidebar_width = if self.sidebar_visible && !self.is_theater_active() {
@@ -606,6 +759,17 @@ impl Workspace {
                 .children(details)
                 .into_any_element()
         };
+
+        if self.player_chat_hidden {
+            return div()
+                .size_full()
+                .flex()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(video_section)
+                .into_any_element();
+        }
 
         let player_header = PlayerPaneHeader {
             chat_switcher: if player_cfg.mode == PlayerMode::Multi && logins.len() >= 2 {
@@ -1210,15 +1374,187 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::background::tests::{close_to_tray, main_workspace};
+    use crate::session::Session;
     use crate::windows::tests::workspace;
+
+    fn docked_workspace(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        AnyWindowHandle,
+        Entity<Workspace>,
+        Entity<Session>,
+    ) {
+        let opened = workspace(cx);
+        cx.update(|cx| UiPrefs::update(cx, |state| state.player.open_in_popout = false));
+        opened
+    }
+
+    #[gpui_kit::test]
+    fn streams_open_in_popouts_that_own_their_playback(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = workspace(cx);
+        close_to_tray(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+                workspace.open_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        view.read_with(cx, |workspace, cx| {
+            assert!(workspace.watch.is_empty());
+            assert!(workspace.player_tiles.is_empty());
+            assert!(workspace.is_watching("other", cx));
+            assert_eq!(workspace.visible_panes, ["channel"]);
+        });
+
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_split_players(&["other".into(), "channel".into()], window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 3);
+
+        drop(view);
+        main.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
+        for window in cx.windows() {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(StreamPopouts::count(cx), 0);
+            background::show(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| {
+            let workspace = main_workspace(cx).unwrap();
+            assert!(!workspace.read(cx).is_watching("other", cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hiding_the_chat_leaves_only_the_player(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.visible_panes, ["other"]);
+        });
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.toggle_player_chat("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |workspace, _| {
+            assert!(workspace.visible_panes.is_empty());
+            assert!(workspace.watch.view_active);
+        });
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.jump_to_message("other", "missing", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.visible_panes, ["other"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn video_frames_never_outgrow_their_area(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        tile.update(cx, |tile, cx| {
+            tile.preview_frame(image::RgbaImage::new(1920, 1080), cx);
+        });
+        let mut window = VisualTestContext::from_window(main, cx);
+        let mut check = |label: &str| {
+            for (width, height) in [(2560., 1440.), (2560., 1000.), (1000., 1400.)] {
+                window.simulate_resize(gpui_kit::size(px(width), px(height)));
+                window.run_until_parked();
+                let video = window.debug_bounds("player-video").unwrap();
+                let frame = window.debug_bounds("player-frame").unwrap();
+                assert_eq!(frame, video, "{label} at {width}x{height}");
+            }
+        };
+        check("beside chat");
+        view.update(cx, |workspace, cx| workspace.toggle_theater_mode(cx));
+        check("theater");
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.toggle_player_chat("other", window, cx);
+            })
+        })
+        .unwrap();
+        check("theater without chat");
+        view.update(cx, |workspace, cx| workspace.toggle_theater_mode(cx));
+        check("chat hidden");
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_video_never_pauses_and_double_clicking_goes_fullscreen(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        let mut window = VisualTestContext::from_window(main, cx);
+        let controls = window.debug_bounds("player-volume").unwrap();
+        let video = Point::new(controls.right() + px(60.), controls.top() - px(80.));
+        window.simulate_click(video, Modifiers::default());
+        assert!(!tile.read_with(&window, |tile, _| tile.is_paused() || tile.is_fullscreen()));
+
+        window.simulate_event(MouseDownEvent {
+            position: video,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        window.run_until_parked();
+        assert!(tile.read_with(&window, |tile, _| tile.is_fullscreen()));
+        assert!(!tile.read_with(&window, |tile, _| tile.is_paused()));
+        assert_eq!(window.windows().len(), 1);
+    }
 
     #[gpui_kit::test]
     fn popouts_outlive_the_main_window_and_rejoin_it(cx: &mut TestAppContext) {
-        let (_dir, main, view, _) = workspace(cx);
+        let (_dir, main, view, _) = docked_workspace(cx);
         close_to_tray(cx);
         main.update(cx, |_, window, cx| {
             view.update(cx, |workspace, cx| {
@@ -1274,7 +1610,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn popouts_closed_from_the_tray_stop_playing(cx: &mut TestAppContext) {
-        let (_dir, main, view, _) = workspace(cx);
+        let (_dir, main, view, _) = docked_workspace(cx);
         close_to_tray(cx);
         main.update(cx, |_, window, cx| {
             view.update(cx, |workspace, cx| {
@@ -1306,9 +1642,167 @@ mod tests {
         });
     }
 
+    fn is_fullscreen(window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        window
+            .update(cx, |_, window, _| window.is_fullscreen())
+            .unwrap()
+    }
+
+    fn toggle_fullscreen(tile: &Entity<PlayerTile>, cx: &mut TestAppContext) {
+        tile.update(cx, |_, cx| {
+            cx.emit(PlayerTileEvent::ToggleFullscreen("other".into()));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn fullscreen_covers_the_workspace_until_it_is_left(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        let focus = main
+            .update(cx, |_, window, cx| window.focused(cx))
+            .unwrap()
+            .unwrap();
+
+        toggle_fullscreen(&tile, cx);
+        assert!(is_fullscreen(main, cx));
+        assert!(tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+        view.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.fullscreen_login(), Some("other"));
+            assert!(workspace.visible_panes.is_empty());
+        });
+
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(!is_fullscreen(main, cx));
+        assert!(!tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+        view.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.fullscreen_login(), None);
+            assert_eq!(workspace.visible_panes, ["other"]);
+            assert!(workspace.watch.is_watching("other"));
+        });
+        main.update(cx, |_, window, _| assert!(focus.is_focused(window)))
+            .unwrap();
+
+        toggle_fullscreen(&tile, cx);
+        main.update(cx, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!is_fullscreen(main, cx));
+        assert!(!tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+
+        toggle_fullscreen(&tile, cx);
+        assert!(is_fullscreen(main, cx));
+        view.update(cx, |workspace, cx| workspace.close_player("other", cx));
+        cx.run_until_parked();
+        assert!(!is_fullscreen(main, cx));
+    }
+
+    #[gpui_kit::test]
+    fn volume_slider_opens_sideways_on_hover_and_stays_while_dragged(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(main, cx);
+        let closed = cx.debug_bounds("player-volume").unwrap();
+        assert!(cx.debug_bounds("player-volume-slider").is_none());
+
+        cx.simulate_mouse_move(closed.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let open = cx.debug_bounds("player-volume").unwrap();
+        let slider = cx.debug_bounds("player-volume-slider").unwrap();
+        assert_eq!(open.origin, closed.origin);
+        assert_eq!(open.size.height, closed.size.height);
+        assert!(open.size.width > closed.size.width);
+
+        let away = Point::new(open.right() + px(80.), open.top() - px(80.));
+        let start = Point::new(slider.left() + px(30.), slider.center().y);
+        cx.simulate_mouse_move(start, None, Modifiers::default());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(away, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(away, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("player-volume-slider").is_some());
+
+        cx.simulate_mouse_up(away, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(away, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("player-volume-slider").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn leaving_the_player_keeps_a_window_that_was_already_fullscreen(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        toggle_fullscreen(&tile, cx);
+        assert!(tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+        toggle_fullscreen(&tile, cx);
+        assert!(!tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+        assert!(is_fullscreen(main, cx));
+    }
+
+    #[gpui_kit::test]
+    fn popouts_go_fullscreen_in_their_own_window(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        toggle_fullscreen(&tile, cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.popout_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let popout = view.read_with(cx, |workspace, _| workspace.popout_windows["other"]);
+        assert!(!is_fullscreen(main, cx));
+        assert!(!is_fullscreen(popout, cx));
+        assert!(!tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+
+        toggle_fullscreen(&tile, cx);
+        assert!(is_fullscreen(popout, cx));
+        assert!(!is_fullscreen(main, cx));
+        assert!(tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+
+        popout
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(!is_fullscreen(main, cx));
+        assert!(!tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+    }
+
     #[gpui_kit::test]
     fn jumping_to_a_message_reveals_chats_covered_by_the_player(cx: &mut TestAppContext) {
-        let (_dir, main, view, _) = workspace(cx);
+        let (_dir, main, view, _) = docked_workspace(cx);
         main.update(cx, |_, window, cx| {
             view.update(cx, |workspace, cx| {
                 workspace.open_player("other", window, cx);

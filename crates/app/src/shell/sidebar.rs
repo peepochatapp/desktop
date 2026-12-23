@@ -1040,7 +1040,7 @@ impl Workspace {
                         });
                     }
                 };
-                let watching = self.watch.is_watching(login);
+                let watching = self.is_watching(login, cx);
                 let mut actions = Vec::new();
                 if can_split || split_disabled {
                     actions.push(

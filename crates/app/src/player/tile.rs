@@ -1,10 +1,8 @@
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext, Bounds, Context, ElementId, Entity, EventEmitter,
@@ -21,24 +19,30 @@ use peepochat_stream::{StreamConfig, StreamHandle, StreamSink, StreamState, Stre
 
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
-use crate::session::{NoticeLevel, Session};
+use crate::session::Session;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::surface;
 use crate::ui::layers;
 use crate::ui::menu::{
     Dismissible, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popup_at,
 };
+use crate::ui::motion;
 use crate::ui::slider::Slider;
 use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
-use super::prefs::load_web_auth_token;
+use super::prefs::{
+    CaptionBackground, CaptionColor, CaptionPosition, CaptionPrefs, CaptionSize,
+    load_web_auth_token,
+};
 
 const CONTROLS_HIDE_DELAY: Duration = Duration::from_millis(2500);
 const TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const CLIP_SECONDS: f64 = 30.0;
+const DISPLAY_FPS_WINDOW: Duration = Duration::from_secs(1);
+const CONTROLS_BAR_HEIGHT: f32 = 44.;
+const VOLUME_REVEAL_WIDTH: f32 = 116.;
 
 struct BridgeSink(ByteStreamBridge);
 
@@ -57,15 +61,39 @@ pub enum PlayerTileEvent {
     Focus(String),
     Popout(String),
     MutedChanged(String, bool),
-    Toast(NoticeLevel, String),
     HeaderPressed(String, Point<Pixels>),
     ToggleTheater,
+    ToggleChat(String),
+    ToggleFullscreen(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TileMenu {
     Settings,
     Quality,
+    Captions,
+    CaptionSize,
+    CaptionColor,
+    CaptionBackground,
+    CaptionPosition,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LivePrefs {
+    low_latency: bool,
+    loudness_normalization: bool,
+    captions: CaptionPrefs,
+}
+
+impl LivePrefs {
+    fn read(cx: &App) -> Self {
+        let prefs = &UiPrefs::state(cx).player;
+        Self {
+            low_latency: prefs.low_latency,
+            loudness_normalization: prefs.loudness_normalization,
+            captions: prefs.captions,
+        }
+    }
 }
 
 pub struct PlayerTile {
@@ -82,6 +110,12 @@ pub struct PlayerTile {
     last_frame_seq: u64,
     last_target_size: Rc<Cell<(u32, u32)>>,
     volume_slider: Entity<SliderState>,
+    volume_dragging: bool,
+    live_prefs: LivePrefs,
+    caption: Option<Arc<str>>,
+    presented_frames: u32,
+    presented_since: Instant,
+    display_fps: f64,
     controls_visible: bool,
     last_pointer_activity: Instant,
     controls_hide_task: Option<Task<()>>,
@@ -89,6 +123,8 @@ pub struct PlayerTile {
     show_header: bool,
     is_popout: bool,
     theater_mode: bool,
+    chat_hidden: bool,
+    fullscreen: bool,
     visible: bool,
     auto_paused_hidden: bool,
     focused_tile: bool,
@@ -138,12 +174,21 @@ impl PlayerTile {
                 .default_value(initial_volume as f32)
         });
 
-        let vol_sub = cx.subscribe(&volume_slider, |tile, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(SliderValue::Single(value)) = event else {
-                return;
-            };
-            tile.set_volume(f64::from(*value), cx);
-        });
+        let vol_sub = cx.subscribe(
+            &volume_slider,
+            |tile, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(SliderValue::Single(value)) => {
+                    tile.volume_dragging = true;
+                    tile.set_volume(f64::from(*value), cx);
+                }
+                SliderEvent::Change(SliderValue::Range(..)) => {}
+                SliderEvent::Release(_) => {
+                    tile.volume_dragging = false;
+                    tile.bump_controls(cx);
+                    cx.notify();
+                }
+            },
+        );
 
         let mut tile = Self {
             login,
@@ -165,6 +210,12 @@ impl PlayerTile {
             last_frame_seq: 0,
             last_target_size: Rc::new(Cell::new((0, 0))),
             volume_slider,
+            volume_dragging: false,
+            live_prefs: LivePrefs::read(cx),
+            caption: None,
+            presented_frames: 0,
+            presented_since: Instant::now(),
+            display_fps: 0.0,
             controls_visible: true,
             last_pointer_activity: Instant::now(),
             controls_hide_task: None,
@@ -172,6 +223,8 @@ impl PlayerTile {
             show_header,
             is_popout: false,
             theater_mode: false,
+            chat_hidden: false,
+            fullscreen: false,
             visible: true,
             auto_paused_hidden: false,
             focused_tile: true,
@@ -181,7 +234,7 @@ impl PlayerTile {
             settings_trigger: TriggerBounds::default(),
             _frame_task: None,
             _telemetry_task: None,
-            _subscriptions: vec![vol_sub],
+            _subscriptions: vec![vol_sub, cx.observe_global::<UiPrefs>(Self::apply_prefs)],
         };
 
         tile.start_playback(cx);
@@ -202,6 +255,60 @@ impl PlayerTile {
         }
     }
 
+    pub fn set_chat_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.chat_hidden != hidden {
+            self.chat_hidden = hidden;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_captions(&mut self, cx: &mut Context<Self>) {
+        UiPrefs::update(cx, |state| {
+            state.player.captions.enabled = !state.player.captions.enabled;
+        });
+    }
+
+    pub fn set_fullscreen(&mut self, fullscreen: bool, cx: &mut Context<Self>) {
+        if self.fullscreen != fullscreen {
+            self.fullscreen = fullscreen;
+            self.bump_controls(cx);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_frame(&mut self, frame: RgbaImage, cx: &mut Context<Self>) {
+        self.pending_frame = Some(Arc::new(RenderImage::new(vec![Frame::new(frame)])));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_caption(&mut self, caption: Option<&str>, cx: &mut Context<Self>) {
+        self.stats.captions_available = true;
+        self.caption = caption.map(Into::into);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.stats.paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_caption_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu.open(TileMenu::Captions);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn is_popout(&self) -> bool {
+        self.is_popout
+    }
+
     pub fn set_popout(&mut self, popout: bool, cx: &mut Context<Self>) {
         if self.is_popout != popout {
             self.is_popout = popout;
@@ -214,6 +321,7 @@ impl PlayerTile {
             return;
         }
         self.visible = visible;
+        self.volume_dragging = false;
         if let Some(ref mpv) = self.mpv {
             mpv.set_visible(visible);
         }
@@ -360,63 +468,25 @@ impl PlayerTile {
         self.reload_stream(cx);
     }
 
-    pub fn save_instant_clip(&mut self, cx: &mut Context<Self>) {
-        let Some(ref stream) = self.stream else {
-            cx.emit(PlayerTileEvent::Toast(
-                NoticeLevel::Error,
-                "Stream is not running.".into(),
-            ));
-            return;
-        };
-        let (bytes, is_fmp4) = stream.export_clip_bytes(CLIP_SECONDS);
-        if bytes.is_empty() {
-            cx.emit(PlayerTileEvent::Toast(
-                NoticeLevel::Error,
-                "Still buffering — try again in a few seconds.".into(),
-            ));
+    pub fn apply_prefs(&mut self, cx: &mut Context<Self>) {
+        let next = LivePrefs::read(cx);
+        let previous = std::mem::replace(&mut self.live_prefs, next);
+        if next == previous {
             return;
         }
-        let dir = dirs::video_dir()
-            .or_else(dirs::download_dir)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Peepochat");
-        let stamp = Local::now().format("%Y%m%d-%H%M%S");
-        let ext = if is_fmp4 { "mp4" } else { "ts" };
-        let path: PathBuf = dir.join(format!("{}-{stamp}.{ext}", self.login));
-        let path_display = path.display().to_string();
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    std::fs::create_dir_all(&dir)?;
-                    std::fs::write(&path, &bytes)?;
-                    Ok::<usize, std::io::Error>(bytes.len())
-                })
-                .await;
-            let _ = this.update(cx, |_, cx| match result {
-                Ok(written) => {
-                    let mb = written as f64 / (1024.0 * 1024.0);
-                    cx.emit(PlayerTileEvent::Toast(
-                        NoticeLevel::Success,
-                        format!("Saved {mb:.1} MB clip to {path_display}"),
-                    ));
-                }
-                Err(err) => {
-                    cx.emit(PlayerTileEvent::Toast(
-                        NoticeLevel::Error,
-                        format!("Could not save clip: {err}"),
-                    ));
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn apply_prefs(&mut self, cx: &mut Context<Self>) {
-        let prefs = UiPrefs::state(cx).player.clone();
+        if !next.captions.enabled {
+            self.caption = None;
+        }
         if let Some(ref mpv) = self.mpv {
-            mpv.set_low_latency_catchup(prefs.low_latency);
-            mpv.set_loudness_normalization(prefs.loudness_normalization);
+            if next.low_latency != previous.low_latency {
+                mpv.set_low_latency_catchup(next.low_latency);
+            }
+            if next.loudness_normalization != previous.loudness_normalization {
+                mpv.set_loudness_normalization(next.loudness_normalization);
+            }
+            if next.captions.enabled != previous.captions.enabled {
+                mpv.set_captions_enabled(next.captions.enabled);
+            }
         }
         cx.notify();
     }
@@ -451,6 +521,7 @@ impl PlayerTile {
             loudness_normalization: prefs.loudness_normalization,
             hardware_decoding: prefs.hardware_decoding,
             audio_enabled: true,
+            captions_enabled: prefs.captions.enabled,
         };
 
         let on_frame = Arc::new(move || {
@@ -486,6 +557,7 @@ impl PlayerTile {
                                 return;
                             }
                             tile.last_frame_seq = seq;
+                            tile.sync_caption();
                             if let Some(old) = tile.pending_frame.replace(image) {
                                 cx.drop_image(old, None);
                             }
@@ -574,11 +646,19 @@ impl PlayerTile {
                         if next.paused != tile.stats.paused
                             || next.buffering != tile.stats.buffering
                             || next.catching_up != tile.stats.catching_up
+                            || next.captions_available != tile.stats.captions_available
                             || tile.stats_visible
                         {
                             changed = true;
                         }
                         tile.stats = next;
+                        changed |= tile.sync_caption();
+                    }
+                    let elapsed = tile.presented_since.elapsed();
+                    if elapsed >= DISPLAY_FPS_WINDOW {
+                        tile.display_fps = f64::from(tile.presented_frames) / elapsed.as_secs_f64();
+                        tile.presented_frames = 0;
+                        tile.presented_since = Instant::now();
                     }
                     if changed {
                         cx.notify();
@@ -589,6 +669,19 @@ impl PlayerTile {
                 }
             }
         }));
+    }
+
+    fn sync_caption(&mut self) -> bool {
+        let next = self
+            .mpv
+            .as_ref()
+            .filter(|_| self.live_prefs.captions.enabled)
+            .and_then(MpvPlayer::caption);
+        if next == self.caption {
+            return false;
+        }
+        self.caption = next;
+        true
     }
 
     fn bump_controls(&mut self, cx: &mut Context<Self>) {
@@ -602,6 +695,7 @@ impl PlayerTile {
             let _ = this.update(cx, |tile, cx| {
                 if tile.last_pointer_activity.elapsed() >= CONTROLS_HIDE_DELAY
                     && !tile.stats.paused
+                    && !tile.volume_dragging
                     && tile.menu.get().is_none()
                     && tile.current_frame.is_some()
                 {
@@ -638,8 +732,21 @@ impl PlayerTile {
                 self.reload_stream(cx);
                 cx.stop_propagation();
             }
-            "c" => {
-                self.save_instant_clip(cx);
+            "c" if self.stats.captions_available && !event.keystroke.modifiers.modified() => {
+                self.toggle_captions(cx);
+                cx.stop_propagation();
+            }
+            "f" if !event.keystroke.modifiers.modified() => {
+                cx.emit(PlayerTileEvent::ToggleFullscreen(self.login.clone()));
+                cx.stop_propagation();
+            }
+            "escape" if self.menu.get().is_some() => {
+                self.menu.close(cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "escape" if self.fullscreen => {
+                cx.emit(PlayerTileEvent::ToggleFullscreen(self.login.clone()));
                 cx.stop_propagation();
             }
             "t" if !self.is_popout => {
@@ -648,6 +755,18 @@ impl PlayerTile {
             }
             _ => {}
         }
+    }
+
+    fn chat_toggle(&self) -> (&'static str, &'static str) {
+        if self.chat_hidden {
+            ("panel-right-open", "Show chat")
+        } else {
+            ("panel-right-close", "Hide chat")
+        }
+    }
+
+    fn header_visible(&self) -> bool {
+        self.show_header && !self.fullscreen
     }
 
     fn channel_display_info(&self, cx: &App) -> (String, Option<String>, Option<u64>) {
@@ -724,7 +843,10 @@ impl PlayerTile {
             "—".to_owned()
         };
         let render_sz = if st.render_width > 0 {
-            format!("{}×{}", st.render_width, st.render_height)
+            format!(
+                "{}×{} @ {:.1} fps",
+                st.render_width, st.render_height, self.display_fps
+            )
         } else {
             "—".to_owned()
         };
@@ -808,6 +930,21 @@ impl PlayerTile {
         let palette = *cx.palette();
         let (label, avatar, viewers) = self.channel_display_info(cx);
         let login = self.login.clone();
+        let (chat_icon, chat_label) = self.chat_toggle();
+        let header_btn = |action: &str, icon: &'static str| {
+            surface(ElementId::Name(
+                format!("player-hdr-{action}-{}", self.login).into(),
+            ))
+            .colors(gpui_kit::transparent_black(), palette.accent)
+            .foreground(palette.muted_foreground, palette.foreground)
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tw_rounded_md()
+            .cursor_pointer()
+            .child(lucide(icon).size(px(14.)))
+        };
         div()
             .h(px(36.))
             .flex_shrink_0()
@@ -867,25 +1004,140 @@ impl PlayerTile {
                         )
                     })
                     .child(
-                        surface(ElementId::Name(
-                            format!("player-hdr-close-{}", self.login).into(),
-                        ))
-                        .colors(gpui_kit::transparent_black(), palette.accent)
-                        .foreground(palette.muted_foreground, palette.foreground)
-                        .size(px(24.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tw_rounded_md()
-                        .cursor_pointer()
-                        .app_tooltip(Tooltip::text("Close stream"))
-                        .on_click(cx.listener(|tile, _, _, cx| {
-                            cx.emit(PlayerTileEvent::Close(tile.login.clone()));
-                        }))
-                        .child(lucide("x").size(px(14.))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                header_btn("reload", "refresh-ccw")
+                                    .app_tooltip(Tooltip::text("Jump to live / Reload (R)"))
+                                    .on_click(cx.listener(|tile, _, _, cx| tile.reload_stream(cx))),
+                            )
+                            .child(
+                                header_btn("chat", chat_icon)
+                                    .app_tooltip(Tooltip::text(chat_label))
+                                    .on_click(cx.listener(|tile, _, _, cx| {
+                                        cx.emit(PlayerTileEvent::ToggleChat(tile.login.clone()));
+                                    })),
+                            )
+                            .child(
+                                header_btn("close", "x")
+                                    .app_tooltip(Tooltip::text("Close stream"))
+                                    .on_click(cx.listener(|tile, _, _, cx| {
+                                        cx.emit(PlayerTileEvent::Close(tile.login.clone()));
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    fn open_tile_menu(
+        &self,
+        target: TileMenu,
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) + 'static {
+        let weak = cx.weak_entity();
+        move |_, cx| {
+            let _ = weak.update(cx, |tile, cx| {
+                tile.menu.open(target);
+                cx.notify();
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn caption_options<T: Copy + PartialEq + 'static>(
+        &self,
+        title: &'static str,
+        kind: TileMenu,
+        options: &[(T, &'static str)],
+        current: T,
+        set: fn(&mut CaptionPrefs, T),
+        dismiss: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &Context<Self>,
+    ) -> Menu {
+        let mut menu = Menu::new(
+            SharedString::from(format!("player-caption-{title}-{}", self.login)),
+            dismiss,
+        )
+        .width(px(228.))
+        .entry(
+            MenuItem::new(title, self.open_tile_menu(TileMenu::Captions, cx)).icon("chevron-left"),
+        )
+        .separator();
+        for &(value, label) in options {
+            let reopen = self.open_tile_menu(kind, cx);
+            menu = menu.entry(MenuEntry::Radio(
+                MenuItem::new(label, move |window: &mut Window, cx: &mut App| {
+                    UiPrefs::update(cx, |state| set(&mut state.player.captions, value));
+                    reopen(window, cx);
+                }),
+                value == current,
+            ));
+        }
+        menu
+    }
+
+    fn render_caption(&self, controls_visible: bool, window: &Window) -> Option<AnyElement> {
+        let text = self.caption.clone()?;
+        let style = self.live_prefs.captions;
+        let scale = window.scale_factor();
+        let (width, height) = self.last_target_size.get();
+        let video_height = (height as f32).min(width as f32 * 9. / 16.) / scale;
+        let font_size = (video_height * style.size.height_ratio()).max(12.);
+        let margin = (video_height * 0.04).max(if controls_visible {
+            CONTROLS_BAR_HEIGHT + 8.
+        } else {
+            8.
+        });
+        let color = gpui_kit::rgb(style.color.rgb());
+        let outline = (font_size * 0.05).max(1.);
+        let lines = text.lines().map(|line| {
+            let line = SharedString::from(line.to_owned());
+            div()
+                .relative()
+                .max_w_full()
+                .px(px(font_size * 0.35))
+                .bg(gpui_kit::black().opacity(style.background.opacity()))
+                .when(style.background == CaptionBackground::Outline, |this| {
+                    this.children([(-1., -1.), (1., -1.), (-1., 1.), (1., 1.), (0., 1.5)].map(
+                        |(x, y)| {
+                            div()
+                                .absolute()
+                                .top(px(y * outline))
+                                .left(px(x * outline))
+                                .w_full()
+                                .px(px(font_size * 0.35))
+                                .text_color(gpui_kit::black())
+                                .child(line.clone())
+                        },
+                    ))
+                })
+                .child(div().relative().child(line.clone()))
+        });
+        Some(
+            div()
+                .debug_selector(|| "player-caption".into())
+                .absolute()
+                .left_0()
+                .right_0()
+                .px_4()
+                .map(|this| match style.position {
+                    CaptionPosition::Bottom => this.bottom(px(margin)),
+                    CaptionPosition::Top => this.top(px(margin)),
+                })
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_center()
+                .text_size(px(font_size))
+                .line_height(px(font_size * 1.35))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .children(lines)
+                .into_any_element(),
+        )
     }
 
     fn render_settings_menu(
@@ -893,9 +1145,8 @@ impl PlayerTile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (kind, phase) = self.menu.visible(window, cx)?;
+        let (&kind, phase) = self.menu.visible(window, cx)?;
         let anchor = self.settings_trigger.get()?;
-        let palette = *cx.palette();
         let weak = cx.weak_entity();
         let dismiss = {
             let weak = weak.clone();
@@ -915,15 +1166,6 @@ impl PlayerTile {
                     .clone()
                     .unwrap_or_else(|| "Auto".to_owned());
                 let low_latency = UiPrefs::state(cx).player.low_latency;
-                let open_quality = {
-                    let weak = weak.clone();
-                    move |_: &mut Window, cx: &mut App| {
-                        let _ = weak.update(cx, |tile, cx| {
-                            tile.menu.open(TileMenu::Quality);
-                            cx.notify();
-                        });
-                    }
-                };
                 let toggle_ll = {
                     let weak = weak.clone();
                     move |_: &mut Window, cx: &mut App| {
@@ -944,18 +1186,21 @@ impl PlayerTile {
                 .width(px(228.))
                 .trigger(anchor)
                 .entry(
-                    MenuItem::new("Quality", open_quality)
+                    MenuItem::new("Quality", self.open_tile_menu(TileMenu::Quality, cx))
                         .icon("sliders-horizontal")
-                        .trailing(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .tw_text_xs()
-                                .text_color(palette.muted_foreground)
-                                .child(quality_label)
-                                .child(lucide("chevron-right").size(px(12.))),
-                        ),
+                        .trailing(menu_value(quality_label, cx)),
+                )
+                .entry(
+                    MenuItem::new("Captions", self.open_tile_menu(TileMenu::Captions, cx))
+                        .icon("captions")
+                        .trailing(menu_value(
+                            if self.live_prefs.captions.enabled {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            cx,
+                        )),
                 )
                 .separator()
                 .entry(MenuEntry::Checkbox(
@@ -971,15 +1216,6 @@ impl PlayerTile {
             TileMenu::Quality => {
                 let is_auto = self.quality_override.is_none();
                 let active_label = self.telemetry.active_quality.as_deref();
-                let back = {
-                    let weak = weak.clone();
-                    move |_: &mut Window, cx: &mut App| {
-                        let _ = weak.update(cx, |tile, cx| {
-                            tile.menu.open(TileMenu::Settings);
-                            cx.notify();
-                        });
-                    }
-                };
                 let mut menu = Menu::new(
                     SharedString::from(format!("player-quality-menu-{}", self.login)),
                     dismiss,
@@ -987,7 +1223,10 @@ impl PlayerTile {
                 .phase(phase)
                 .width(px(210.))
                 .trigger(anchor)
-                .entry(MenuItem::new("Quality", back).icon("chevron-left"))
+                .entry(
+                    MenuItem::new("Quality", self.open_tile_menu(TileMenu::Settings, cx))
+                        .icon("chevron-left"),
+                )
                 .separator();
 
                 let auto_weak = weak.clone();
@@ -1014,6 +1253,110 @@ impl PlayerTile {
                 }
                 menu.render(cx)
             }
+            TileMenu::Captions => {
+                let captions = self.live_prefs.captions;
+                let toggle = move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |tile, cx| {
+                        tile.toggle_captions(cx);
+                        tile.menu.open(TileMenu::Captions);
+                        cx.notify();
+                    });
+                };
+                let row = |label: &'static str, value: &'static str, target: TileMenu| {
+                    MenuItem::new(label, self.open_tile_menu(target, cx))
+                        .trailing(menu_value(value, cx))
+                };
+                Menu::new(
+                    SharedString::from(format!("player-captions-menu-{}", self.login)),
+                    dismiss,
+                )
+                .phase(phase)
+                .width(px(228.))
+                .trigger(anchor)
+                .entry(
+                    MenuItem::new("Captions", self.open_tile_menu(TileMenu::Settings, cx))
+                        .icon("chevron-left"),
+                )
+                .separator()
+                .entry(MenuEntry::Checkbox(
+                    MenuItem::new("Show captions", toggle),
+                    captions.enabled,
+                ))
+                .separator()
+                .entry(row(
+                    "Text size",
+                    option_label(&CaptionSize::OPTIONS, captions.size),
+                    TileMenu::CaptionSize,
+                ))
+                .entry(row(
+                    "Text color",
+                    option_label(&CaptionColor::OPTIONS, captions.color),
+                    TileMenu::CaptionColor,
+                ))
+                .entry(row(
+                    "Background",
+                    option_label(&CaptionBackground::OPTIONS, captions.background),
+                    TileMenu::CaptionBackground,
+                ))
+                .entry(row(
+                    "Position",
+                    option_label(&CaptionPosition::OPTIONS, captions.position),
+                    TileMenu::CaptionPosition,
+                ))
+                .render(cx)
+            }
+            TileMenu::CaptionSize => self
+                .caption_options(
+                    "Text size",
+                    kind,
+                    &CaptionSize::OPTIONS,
+                    self.live_prefs.captions.size,
+                    |captions, value| captions.size = value,
+                    dismiss,
+                    cx,
+                )
+                .phase(phase)
+                .trigger(anchor)
+                .render(cx),
+            TileMenu::CaptionColor => self
+                .caption_options(
+                    "Text color",
+                    kind,
+                    &CaptionColor::OPTIONS,
+                    self.live_prefs.captions.color,
+                    |captions, value| captions.color = value,
+                    dismiss,
+                    cx,
+                )
+                .phase(phase)
+                .trigger(anchor)
+                .render(cx),
+            TileMenu::CaptionBackground => self
+                .caption_options(
+                    "Background",
+                    kind,
+                    &CaptionBackground::OPTIONS,
+                    self.live_prefs.captions.background,
+                    |captions, value| captions.background = value,
+                    dismiss,
+                    cx,
+                )
+                .phase(phase)
+                .trigger(anchor)
+                .render(cx),
+            TileMenu::CaptionPosition => self
+                .caption_options(
+                    "Position",
+                    kind,
+                    &CaptionPosition::OPTIONS,
+                    self.live_prefs.captions.position,
+                    |captions, value| captions.position = value,
+                    dismiss,
+                    cx,
+                )
+                .phase(phase)
+                .trigger(anchor)
+                .render(cx),
         };
 
         Some(popup_at(
@@ -1023,7 +1366,7 @@ impl PlayerTile {
         ))
     }
 
-    fn render_controls_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_controls_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ctrl_btn = |id: String, icon: &'static str, active: bool| {
             surface(ElementId::Name(id.into()))
                 .colors(
@@ -1053,6 +1396,73 @@ impl PlayerTile {
             "volume-2"
         };
 
+        let volume_hover = motion::hover(
+            ElementId::Name(format!("player-volume-hover-{}", self.login).into()),
+            motion::colors(),
+            window,
+            cx,
+        );
+        let volume_open = volume_hover.hovered(cx) || self.volume_dragging;
+        let reveal = motion::value(
+            ElementId::Name(format!("player-volume-reveal-{}", self.login).into()),
+            if volume_open { 1. } else { 0. },
+            motion::tailwind(motion::POPOVER_DURATION),
+            window,
+            cx,
+        );
+        let volume = div()
+            .id(SharedString::from(format!("player-volume-{}", self.login)))
+            .debug_selector(|| "player-volume".into())
+            .flex()
+            .items_center()
+            .on_hover(volume_hover.listener())
+            .child(
+                ctrl_btn(format!("player-mute-{}", self.login), vol_icon, false)
+                    .app_tooltip(Tooltip::text(if self.muted {
+                        "Unmute (M)"
+                    } else {
+                        "Mute (M)"
+                    }))
+                    .on_click(cx.listener(|tile, _, _, cx| tile.toggle_muted(cx))),
+            )
+            .when(reveal > 0., |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "player-volume-slider".into())
+                        .w(px(VOLUME_REVEAL_WIDTH * reveal))
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity(reveal)
+                        .child(
+                            div()
+                                .w(px(VOLUME_REVEAL_WIDTH))
+                                .h_full()
+                                .pl_1p5()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(68.))
+                                        .flex_shrink_0()
+                                        .child(Slider::new(&self.volume_slider)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(white().opacity(0.8))
+                                        .child(if self.muted {
+                                            "0%".to_owned()
+                                        } else {
+                                            format!("{}%", self.stats.volume.round() as u32)
+                                        }),
+                                ),
+                        ),
+                )
+            });
+
         let top_bar = div()
             .w_full()
             .flex()
@@ -1067,20 +1477,32 @@ impl PlayerTile {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(!self.is_popout, |this| {
+                    .when(!self.header_visible(), |this| {
                         this.child(
                             ctrl_btn(
-                                format!("player-popout-{}", self.login),
-                                "picture-in-picture-2",
+                                format!("player-reload-{}", self.login),
+                                "refresh-ccw",
                                 false,
                             )
-                            .app_tooltip(Tooltip::text("Pop out player"))
-                            .on_click(cx.listener(|tile, _, _, cx| {
-                                cx.emit(PlayerTileEvent::Popout(tile.login.clone()));
-                            })),
+                            .app_tooltip(Tooltip::text("Jump to live / Reload (R)"))
+                            .on_click(cx.listener(|tile, _, _, cx| tile.reload_stream(cx))),
                         )
                     })
-                    .when(!self.show_header && !self.is_popout, |this| {
+                    .when(
+                        !self.header_visible() && !self.is_popout && !self.fullscreen,
+                        |this| {
+                            let (icon, label) = self.chat_toggle();
+                            this.child(
+                                ctrl_btn(format!("player-chat-{}", self.login), icon, false)
+                                    .debug_selector(|| "player-chat-toggle".into())
+                                    .app_tooltip(Tooltip::text(label))
+                                    .on_click(cx.listener(|tile, _, _, cx| {
+                                        cx.emit(PlayerTileEvent::ToggleChat(tile.login.clone()));
+                                    })),
+                            )
+                        },
+                    )
+                    .when(!self.header_visible() && !self.is_popout, |this| {
                         this.child(
                             ctrl_btn(format!("player-close-{}", self.login), "x", false)
                                 .app_tooltip(Tooltip::text("Close player"))
@@ -1119,54 +1541,29 @@ impl PlayerTile {
                         }))
                         .on_click(cx.listener(|tile, _, _, cx| tile.toggle_paused(cx))),
                     )
-                    .child(
-                        ctrl_btn(format!("player-mute-{}", self.login), vol_icon, false)
-                            .app_tooltip(Tooltip::text(if self.muted {
-                                "Unmute (M)"
-                            } else {
-                                "Mute (M)"
-                            }))
-                            .on_click(cx.listener(|tile, _, _, cx| tile.toggle_muted(cx))),
-                    )
-                    .child(
-                        div()
-                            .w(px(76.))
-                            .px_1()
-                            .flex()
-                            .items_center()
-                            .child(Slider::new(&self.volume_slider)),
-                    )
-                    .child(
-                        div()
-                            .w(px(34.))
-                            .text_size(px(11.))
-                            .text_color(white().opacity(0.8))
-                            .child(if self.muted {
-                                "0%".to_owned()
-                            } else {
-                                format!("{}%", self.stats.volume.round() as u32)
-                            }),
-                    ),
+                    .child(volume),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        ctrl_btn(format!("player-clip-{}", self.login), "scissors", false)
-                            .app_tooltip(Tooltip::text("Save last 30s clip (C)"))
-                            .on_click(cx.listener(|tile, _, _, cx| tile.save_instant_clip(cx))),
-                    )
-                    .child(
-                        ctrl_btn(
-                            format!("player-reload-{}", self.login),
-                            "refresh-ccw",
-                            false,
+                    .when(self.stats.captions_available, |this| {
+                        let enabled = self.live_prefs.captions.enabled;
+                        this.child(
+                            ctrl_btn(
+                                format!("player-captions-{}", self.login),
+                                if enabled { "captions" } else { "captions-off" },
+                                enabled,
+                            )
+                            .app_tooltip(Tooltip::text(if enabled {
+                                "Hide captions (C)"
+                            } else {
+                                "Show captions (C)"
+                            }))
+                            .on_click(cx.listener(|tile, _, _, cx| tile.toggle_captions(cx))),
                         )
-                        .app_tooltip(Tooltip::text("Jump to live / Reload (R)"))
-                        .on_click(cx.listener(|tile, _, _, cx| tile.reload_stream(cx))),
-                    )
+                    })
                     .child(
                         ctrl_btn(
                             format!("player-settings-{}", self.login),
@@ -1188,12 +1585,19 @@ impl PlayerTile {
                     .when(!self.is_popout, |this| {
                         this.child(
                             ctrl_btn(
+                                format!("player-popout-{}", self.login),
+                                "picture-in-picture-2",
+                                false,
+                            )
+                            .app_tooltip(Tooltip::text("Pop out player"))
+                            .on_click(cx.listener(|tile, _, _, cx| {
+                                cx.emit(PlayerTileEvent::Popout(tile.login.clone()));
+                            })),
+                        )
+                        .child(
+                            ctrl_btn(
                                 format!("player-theater-{}", self.login),
-                                if self.theater_mode {
-                                    "minimize-2"
-                                } else {
-                                    "maximize-2"
-                                },
+                                "rectangle-horizontal",
                                 self.theater_mode,
                             )
                             .app_tooltip(Tooltip::text(if self.theater_mode {
@@ -1205,7 +1609,26 @@ impl PlayerTile {
                                 cx.emit(PlayerTileEvent::ToggleTheater);
                             })),
                         )
-                    }),
+                    })
+                    .child(
+                        ctrl_btn(
+                            format!("player-fullscreen-{}", self.login),
+                            if self.fullscreen {
+                                "minimize"
+                            } else {
+                                "maximize"
+                            },
+                            false,
+                        )
+                        .app_tooltip(Tooltip::text(if self.fullscreen {
+                            "Exit fullscreen (F)"
+                        } else {
+                            "Fullscreen (F)"
+                        }))
+                        .on_click(cx.listener(|tile, _, _, cx| {
+                            cx.emit(PlayerTileEvent::ToggleFullscreen(tile.login.clone()));
+                        })),
+                    ),
             );
 
         div()
@@ -1311,24 +1734,24 @@ impl PlayerTile {
 
 impl Render for PlayerTile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(next_frame) = self.pending_frame.take()
-            && let Some(prev) = self.current_frame.replace(next_frame)
-        {
-            cx.drop_image(prev, Some(window));
+        if let Some(next_frame) = self.pending_frame.take() {
+            self.presented_frames += 1;
+            if let Some(prev) = self.current_frame.replace(next_frame) {
+                cx.drop_image(prev, Some(window));
+            }
         }
 
         let mpv_surface = self.mpv.as_ref().map(MpvPlayer::surface);
         let last_size = self.last_target_size.clone();
         let size_tracker = canvas(
             move |bounds: Bounds<Pixels>, window: &mut Window, _| {
-                if let Some(ref surface) = mpv_surface {
-                    let scale = window.scale_factor();
-                    let w = (f32::from(bounds.size.width) * scale).round().max(64.0) as u32;
-                    let h = (f32::from(bounds.size.height) * scale).round().max(36.0) as u32;
-                    if last_size.get() != (w, h) {
-                        last_size.set((w, h));
-                        surface.set_target_size(w, h);
-                    }
+                let scale = window.scale_factor();
+                let w = (f32::from(bounds.size.width) * scale).round().max(64.0) as u32;
+                let h = (f32::from(bounds.size.height) * scale).round().max(36.0) as u32;
+                if last_size.replace((w, h)) != (w, h)
+                    && let Some(ref surface) = mpv_surface
+                {
+                    surface.set_target_size(w, h);
                 }
             },
             |_, _, _, _| {},
@@ -1341,6 +1764,7 @@ impl Render for PlayerTile {
 
         let video_area = div()
             .id(SharedString::from(format!("player-video-{}", self.login)))
+            .debug_selector(|| "player-video".into())
             .track_focus(&self.focus)
             .relative()
             .flex_1()
@@ -1357,10 +1781,8 @@ impl Render for PlayerTile {
                 cx.listener(|tile, event: &MouseDownEvent, window, cx| {
                     window.focus(&tile.focus, cx);
                     cx.emit(PlayerTileEvent::Focus(tile.login.clone()));
-                    if event.click_count >= 2 && !tile.is_popout {
-                        cx.emit(PlayerTileEvent::Popout(tile.login.clone()));
-                    } else {
-                        tile.toggle_paused(cx);
+                    if event.click_count == 2 {
+                        cx.emit(PlayerTileEvent::ToggleFullscreen(tile.login.clone()));
                     }
                 }),
             )
@@ -1368,6 +1790,9 @@ impl Render for PlayerTile {
             .map(|this| match &self.current_frame {
                 Some(frame) => this.child(
                     img(ImageSource::Render(frame.clone()))
+                        .debug_selector(|| "player-frame".into())
+                        .absolute()
+                        .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Contain),
                 ),
@@ -1388,11 +1813,12 @@ impl Render for PlayerTile {
                     )
                 },
             )
+            .children(self.render_caption(show_controls, window))
             .when(self.stats_visible, |this| {
                 this.child(self.render_stats_hud(cx))
             })
             .when(show_controls, |this| {
-                this.child(self.render_controls_overlay(cx))
+                this.child(self.render_controls_overlay(window, cx))
             })
             .children(settings_menu.map(|m| deferred(m).with_priority(layers::POPUP)));
 
@@ -1403,11 +1829,29 @@ impl Render for PlayerTile {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .when(self.show_header, |this| {
+            .when(self.header_visible(), |this| {
                 this.child(self.render_pane_header(cx))
             })
             .child(video_area)
     }
+}
+
+fn option_label<T: PartialEq>(options: &[(T, &'static str)], current: T) -> &'static str {
+    options
+        .iter()
+        .find_map(|(value, label)| (*value == current).then_some(*label))
+        .unwrap_or_default()
+}
+
+fn menu_value(value: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .tw_text_xs()
+        .text_color(cx.palette().muted_foreground)
+        .child(value.into())
+        .child(lucide("chevron-right").size(px(12.)))
 }
 
 fn format_viewers(count: u64) -> String {

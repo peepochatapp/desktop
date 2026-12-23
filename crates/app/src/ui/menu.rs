@@ -484,7 +484,7 @@ fn render_actions(
             .text_color(color)
             .when(item.disabled, |this| this.opacity(0.5))
             .when(!item.disabled, |this| {
-                this.cursor_pointer().hover(move |style| style.bg(hover))
+                this.hover(move |style| style.bg(hover))
             })
             .when(open && !item.disabled, |this| {
                 this.on_click(move |_, window, cx| {
@@ -542,7 +542,7 @@ fn render_radio(
         .tw_text_sm()
         .text_color(palette.popover_foreground)
         .when(!item.disabled, |this| {
-            this.cursor_pointer().hover(move |style| style.bg(hover))
+            this.hover(move |style| style.bg(hover))
         })
         .when(open && !item.disabled, |this| {
             this.on_click(move |_, window, cx| {

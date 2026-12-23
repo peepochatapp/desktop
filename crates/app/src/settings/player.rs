@@ -15,10 +15,20 @@ use crate::ui::button::{ButtonSize, ButtonVariant, button};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::UiPrefs;
 
-pub(super) const PLAYER_MODE_OPTIONS: [(PlayerMode, &str); 3] = [
-    (PlayerMode::Multi, "Multi-stream view: streams side by side"),
-    (PlayerMode::Sidebar, "Sidebar players: one stream at a time"),
-    (PlayerMode::Classic, "Classic: only one channel at a time"),
+pub(super) const PLAYER_MODE_OPTIONS: [(Option<PlayerMode>, &str); 4] = [
+    (None, "Popout: each stream in its own window"),
+    (
+        Some(PlayerMode::Multi),
+        "Multi-stream view: streams side by side",
+    ),
+    (
+        Some(PlayerMode::Sidebar),
+        "Sidebar players: one stream at a time",
+    ),
+    (
+        Some(PlayerMode::Classic),
+        "Classic: only one channel at a time",
+    ),
 ];
 
 pub(super) const MULTI_AUDIO_OPTIONS: [(PlayerMultiAudio, &str); 3] = [
@@ -53,7 +63,7 @@ pub(super) const PROXY_MODE_OPTIONS: [(PlayerProxyMode, &str); 3] = [
     (PlayerProxyMode::PlaylistRelay, "Custom playlist relay URL"),
 ];
 
-fn player_mode_label(mode: PlayerMode) -> &'static str {
+fn player_mode_label(mode: Option<PlayerMode>) -> &'static str {
     PLAYER_MODE_OPTIONS
         .iter()
         .find_map(|(m, label)| (*m == mode).then_some(*label))
@@ -211,19 +221,20 @@ impl Settings {
             )
             .into_any_element();
 
+        let watch_mode = (!prefs.open_in_popout).then_some(player_cfg.mode);
         let mode_btn = self.select_button(
             "settings-player-mode",
             SelectKind::PlayerMode,
-            player_mode_label(player_cfg.mode),
+            player_mode_label(watch_mode),
             cx,
         );
         let mut watching_rows = vec![select_row(
             "Watch mode",
-            Some("How streams appear when you open more than one."),
+            Some("Where streams open when you start watching."),
             mode_btn,
             cx,
         )];
-        if player_cfg.mode == PlayerMode::Multi {
+        if matches!(watch_mode, None | Some(PlayerMode::Multi)) {
             let audio_btn = self.select_button(
                 "settings-player-multi-audio",
                 SelectKind::PlayerMultiAudio,
@@ -232,7 +243,7 @@ impl Settings {
             );
             watching_rows.push(select_row(
                 "Stream audio",
-                Some("Whether new streams start with sound in multi-stream view."),
+                Some("Whether streams start with sound when you watch several at once."),
                 audio_btn,
                 cx,
             ));

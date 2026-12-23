@@ -27,9 +27,114 @@ impl PlayerProxyMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptionSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl CaptionSize {
+    pub const OPTIONS: [(Self, &str); 4] = [
+        (Self::Small, "Small"),
+        (Self::Medium, "Medium"),
+        (Self::Large, "Large"),
+        (Self::ExtraLarge, "Extra large"),
+    ];
+
+    pub fn height_ratio(self) -> f32 {
+        match self {
+            Self::Small => 0.035,
+            Self::Medium => 0.048,
+            Self::Large => 0.065,
+            Self::ExtraLarge => 0.085,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptionColor {
+    #[default]
+    White,
+    Yellow,
+    Green,
+    Cyan,
+}
+
+impl CaptionColor {
+    pub const OPTIONS: [(Self, &str); 4] = [
+        (Self::White, "White"),
+        (Self::Yellow, "Yellow"),
+        (Self::Green, "Green"),
+        (Self::Cyan, "Cyan"),
+    ];
+
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::White => 0xffffff,
+            Self::Yellow => 0xffe14d,
+            Self::Green => 0x6ee787,
+            Self::Cyan => 0x67e8f9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptionBackground {
+    Outline,
+    #[default]
+    Translucent,
+    Solid,
+}
+
+impl CaptionBackground {
+    pub const OPTIONS: [(Self, &str); 3] = [
+        (Self::Outline, "None (outlined text)"),
+        (Self::Translucent, "Translucent"),
+        (Self::Solid, "Solid"),
+    ];
+
+    pub fn opacity(self) -> f32 {
+        match self {
+            Self::Outline => 0.0,
+            Self::Translucent => 0.7,
+            Self::Solid => 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptionPosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl CaptionPosition {
+    pub const OPTIONS: [(Self, &str); 2] = [(Self::Bottom, "Bottom"), (Self::Top, "Top")];
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CaptionPrefs {
+    pub enabled: bool,
+    pub size: CaptionSize,
+    pub color: CaptionColor,
+    pub background: CaptionBackground,
+    pub position: CaptionPosition,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PlayerPrefs {
+    pub open_in_popout: bool,
+    pub captions: CaptionPrefs,
     pub low_latency: bool,
     pub preferred_quality: String,
     pub unfocused_quality: Option<String>,
@@ -47,6 +152,8 @@ pub struct PlayerPrefs {
 impl Default for PlayerPrefs {
     fn default() -> Self {
         Self {
+            open_in_popout: true,
+            captions: CaptionPrefs::default(),
             low_latency: true,
             preferred_quality: "auto".to_owned(),
             unfocused_quality: Some("360p".to_owned()),
