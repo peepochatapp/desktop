@@ -36,7 +36,7 @@ async fn install_to(update: Update, destination: PathBuf) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn destination() -> Result<PathBuf> {
+pub fn destination() -> Result<PathBuf> {
     let appdir = std::env::var_os("APPDIR").context("Not running an AppImage")?;
     ensure!(
         std::env::current_exe()?.starts_with(std::fs::canonicalize(appdir)?),

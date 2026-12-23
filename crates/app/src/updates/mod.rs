@@ -149,6 +149,9 @@ async fn check(channel: Channel) -> Result<Option<Update>> {
     select(releases, channel, &current, target)
 }
 
+#[cfg(target_os = "linux")]
+pub use install::destination as appimage;
+
 pub enum Status {
     Idle,
     Checking,

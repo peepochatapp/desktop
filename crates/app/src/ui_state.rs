@@ -12,6 +12,7 @@ use crate::player::PlayerPrefs;
 use crate::session::write_private_atomic;
 use crate::spellcheck::SpellcheckSettings;
 use crate::theme::{ColorScheme, ThemeMode};
+use crate::tray::TrayIconStyle;
 use crate::uploads::UploaderSettings;
 
 const UI_STATE_FILE_NAME: &str = "ui-state.json";
@@ -44,6 +45,8 @@ pub struct UiState {
     pub file_uploader: UploaderSettings,
     pub spellcheck: SpellcheckSettings,
     pub player: PlayerPrefs,
+    pub close_to_tray: bool,
+    pub tray_icon: TrayIconStyle,
 }
 
 fn deserialize_keybindings<'de, D: serde::Deserializer<'de>>(
@@ -86,6 +89,8 @@ impl Default for UiState {
             file_uploader: UploaderSettings::default(),
             spellcheck: SpellcheckSettings::default(),
             player: PlayerPrefs::default(),
+            close_to_tray: false,
+            tray_icon: TrayIconStyle::Auto,
         }
     }
 }
@@ -229,6 +234,8 @@ mod tests {
                 words: ["zorp".to_owned()].into(),
             },
             player: PlayerPrefs::default(),
+            close_to_tray: true,
+            tray_icon: TrayIconStyle::Dark,
         };
         store.save(&state).expect("save");
         assert_eq!(store.load(), state);
@@ -255,5 +262,7 @@ mod tests {
         assert_eq!(partial.file_uploader, UploaderSettings::default());
         assert_eq!(partial.spellcheck, SpellcheckSettings::default());
         assert_eq!(partial.player, PlayerPrefs::default());
+        assert!(!partial.close_to_tray);
+        assert_eq!(partial.tray_icon, TrayIconStyle::Auto);
     }
 }

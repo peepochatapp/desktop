@@ -306,6 +306,24 @@ fn sync_entries_with_items(
     TimelineSync::Splices(splices)
 }
 
+fn count_new_messages(previous_ids: &[SharedString], entries: &[Entry]) -> usize {
+    let previous_ids: HashSet<&SharedString> = previous_ids.iter().collect();
+    entries
+        .iter()
+        .rev()
+        .take_while(|entry| !previous_ids.contains(&entry.id))
+        .filter(|entry| !entry.item.is_historical)
+        .count()
+}
+
+fn paused_label(new_messages: usize) -> SharedString {
+    match new_messages {
+        0 => "Scrolling Paused".into(),
+        1 => "1 New Message".into(),
+        count => format!("{} New Messages", format_viewer_count(count as u64)).into(),
+    }
+}
+
 fn prune_offscreen_bodies(
     entries: &mut [Entry],
     cached_bodies: &mut usize,
@@ -407,6 +425,7 @@ pub struct ChatPane {
     reply_tray: Option<ReplyTray>,
     reply_scroll: gpui_kit::ScrollHandle,
     following: bool,
+    new_messages: usize,
     resume: Option<ResumeScroll>,
     scrollbar_moved: Rc<Cell<bool>>,
     uptime_task: Option<Task<()>>,
@@ -506,6 +525,7 @@ impl ChatPane {
             reply_tray: None,
             reply_scroll: gpui_kit::ScrollHandle::new(),
             following: true,
+            new_messages: 0,
             resume: None,
             scrollbar_moved: Rc::default(),
             uptime_task: None,
@@ -934,6 +954,9 @@ impl ChatPane {
         self.seen_revision = Some(revision);
         self.seen_hidden = hidden_key;
         self.apply_timeline(hidden.as_deref(), cx);
+        if !self.following {
+            self.new_messages += count_new_messages(&self.row_ids, &self.entries);
+        }
         self.row_ids.clear();
         self.row_ids
             .extend(self.entries.iter().map(|entry| entry.id.clone()));
@@ -1850,6 +1873,9 @@ impl Render for ChatPane {
             self.following = self.list.is_following_tail()
                 || self.scroll_top() >= self.list.max_offset_for_scrollbar().y - px(1.);
         }
+        if self.following || self.entries.is_empty() {
+            self.new_messages = 0;
+        }
         if self.following && self.resume.is_none() && !self.list.is_following_tail() {
             self.list.set_follow_mode(FollowMode::Tail);
         }
@@ -1943,9 +1969,10 @@ impl Render for ChatPane {
                                         cx,
                                     )
                                     .shadow_md()
+                                    .block_mouse_except_scroll()
                                     .on_click(cx.listener(|pane, _, _, cx| pane.resume_scroll(cx)))
                                     .relative()
-                                    .child("Scrolling Paused")
+                                    .child(paused_label(self.new_messages))
                                     .children(
                                         self.hint_keys
                                             .badge(&crate::shell::hotkeys::ToggleScrolling, cx),
@@ -2329,6 +2356,39 @@ mod tests {
     }
 
     #[test]
+    fn new_messages_only_count_unseen_live_tail_entries() {
+        let pings = PingMatcher::for_row_highlights(&AppConfig::default());
+        let entries = |items: &[(&str, bool)]| -> Vec<Entry> {
+            items
+                .iter()
+                .map(|(id, historical)| {
+                    let mut item = chat_item(id, "10", "alice");
+                    item.is_historical = *historical;
+                    Entry::new(item, false, &pings)
+                })
+                .collect()
+        };
+        let previous: Vec<SharedString> = vec!["1".into(), "2".into(), "3".into()];
+        let count = |items: &[(&str, bool)]| count_new_messages(&previous, &entries(items));
+
+        assert_eq!(count(&[("1", false), ("2", false), ("3", false)]), 0);
+        assert_eq!(count(&[("0", true), ("1", false), ("3", false)]), 0);
+        assert_eq!(count(&[("3", false), ("4", false), ("5", false)]), 2);
+        assert_eq!(count(&[("1", false), ("2", false), ("4", false)]), 1);
+        assert_eq!(count(&[("2", false), ("1", false), ("4", false)]), 1);
+        assert_eq!(count(&[("3", false), ("4", true), ("5", false)]), 1);
+        assert_eq!(count(&[("8", false), ("9", false)]), 2);
+    }
+
+    #[test]
+    fn paused_label_pluralizes_new_messages() {
+        assert_eq!(paused_label(0), "Scrolling Paused");
+        assert_eq!(paused_label(1), "1 New Message");
+        assert_eq!(paused_label(2), "2 New Messages");
+        assert_eq!(paused_label(1234), "1,234 New Messages");
+    }
+
+    #[test]
     fn prune_offscreen_bodies_keeps_visible_window_and_drops_distant_rows() {
         let pings = PingMatcher::for_row_highlights(&AppConfig::default());
         let mut entries: Vec<Entry> = (0..400)
@@ -2399,16 +2459,71 @@ mod scroll_tests {
         push_chat(&app.session, "channel", 50..53, cx);
         pane.read_with(cx, |pane, _| {
             assert!(!pane.following);
+            assert_eq!(pane.new_messages, 3);
             assert!((pane.scroll_top() - top).abs() < px(1.));
         });
         cx.dispatch_action(main, hotkeys::JumpToLatest);
         pane.read_with(cx, |pane, _| {
             assert!(pane.following && pane.list.is_following_tail());
+            assert_eq!(pane.new_messages, 0);
             assert!(pane.scroll_top() > top);
         });
         cx.dispatch_action(main, hotkeys::ToggleScrolling);
         cx.dispatch_action(main, hotkeys::ToggleScrolling);
         assert!(pane.read_with(cx, |pane, _| pane.following));
+    }
+
+    #[gpui_kit::test]
+    fn resume_button_does_not_click_the_reply_underneath(cx: &mut TestAppContext) {
+        use crate::shell::hotkeys;
+        use crate::windows::tests::{click, counted_workspace, push_chat};
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::base::test_support::find;
+        let config = peepochat_config::ops::set_active_channel(&Default::default(), "channel");
+        let app = counted_workspace(config, cx);
+        let main = cx.windows()[0];
+        let pane = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.pane_for("channel").unwrap());
+        push_chat(&app.session, "channel", 0..50, cx);
+        let body = "word\\s".repeat(60);
+        let messages = peepochat_irc::recent::parse_recent_chat_messages(
+            &[format!(
+                "@id=answer;reply-parent-msg-id=channel-1;reply-parent-user-login=bob;reply-parent-display-name=Bob;reply-parent-msg-body={body} :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :@Bob hi"
+            )],
+            chrono::Utc::now(),
+        );
+        app.session.update(cx, |session, cx| {
+            session.handle_read_events(
+                messages
+                    .into_iter()
+                    .map(|message| peepochat_model::ChatEvent::Message(Box::new(message)))
+                    .collect(),
+                cx,
+            )
+        });
+        push_chat(&app.session, "channel", 50..60, cx);
+        cx.dispatch_action(main, hotkeys::ToggleScrolling);
+        let mut view = VisualTestContext::from_window(main, cx);
+        view.run_until_parked();
+        let bounds = |view: &mut VisualTestContext, id: &'static str| {
+            view.update(|window, _| find(window, &[], &id.into()).unwrap().bounds())
+        };
+        let button = bounds(&mut view, "resume-scroll");
+        let reply = bounds(&mut view, "reply-answer");
+        pane.update(&mut view, |pane, cx| {
+            let top = pane.scroll_top() + reply.center().y - button.center().y;
+            pane.list.set_offset_from_scrollbar(point(px(0.), -top));
+            cx.notify();
+        });
+        view.run_until_parked();
+        assert!(bounds(&mut view, "reply-answer").contains(&button.center()));
+        click(&mut view, "resume-scroll");
+        view.run_until_parked();
+        pane.read_with(&view, |pane, cx| {
+            assert!(pane.following);
+            assert!(pane.composer.read(cx).reply().is_none());
+        });
     }
 
     #[gpui_kit::test]
