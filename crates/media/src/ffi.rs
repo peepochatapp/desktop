@@ -352,6 +352,7 @@ fn load_candidate(candidate: &Candidate) -> Result<MpvLibrary, String> {
         unsafe extern "C" fn() -> c_ulong
     );
     let raw_version = unsafe { mpv_client_api_version() };
+    #[allow(clippy::unnecessary_cast)]
     let api_version = (
         ((raw_version >> 16) & 0xFFFF) as u32,
         (raw_version & 0xFFFF) as u32,
