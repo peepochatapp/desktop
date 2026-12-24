@@ -33,8 +33,8 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 print(data["release_repo"], data["release_tag"])
 PY
 )
-release_repo="${LIBMPV_REPO:-$release_repo}"
-release_tag="${LIBMPV_TAG:-$release_tag}"
+release_repo="${LIBMPV_REPO:-${release_repo%$'\r'}}"
+release_tag="${LIBMPV_TAG:-${release_tag%$'\r'}}"
 
 case "$platform" in
     linux-x86_64)
@@ -65,19 +65,19 @@ if [[ -n "${GH_TOKEN:-}" ]]; then
 fi
 
 echo "==> Fetching $archive_name from $release_repo@$release_tag"
-if ! curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "${auth_args[@]}" \
+if ! curl --fail --location --retry 3 --retry-delay 2 --silent --show-error ${auth_args[@]+"${auth_args[@]}"} \
     --output "$tmp_dir/SHA256SUMS.txt" "$base_url/SHA256SUMS.txt"; then
     echo "::error::Could not download $base_url/SHA256SUMS.txt. Run the Build libmpv workflow in $release_repo for tag $release_tag first." >&2
     exit 1
 fi
 
-expected_sha="$(awk -v name="$archive_name" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp_dir/SHA256SUMS.txt")"
+expected_sha="$(awk -v name="$archive_name" '{ sub(/\r$/, "") } $2 == name || $2 == "*" name { print $1; exit }' "$tmp_dir/SHA256SUMS.txt")"
 if [[ -z "$expected_sha" ]]; then
     echo "::error::SHA256SUMS.txt does not contain an entry for $archive_name" >&2
     exit 1
 fi
 
-curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "${auth_args[@]}" \
+curl --fail --location --retry 3 --retry-delay 2 --silent --show-error ${auth_args[@]+"${auth_args[@]}"} \
     --output "$tmp_dir/$archive_name" "$base_url/$archive_name"
 
 "$py" - "$tmp_dir/$archive_name" "$expected_sha" <<'PY'
