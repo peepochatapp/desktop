@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 
 use crate::ffi::{MPV_ERROR_SUCCESS, MPV_ERROR_UNSUPPORTED, MpvStreamCbInfo};
 
+pub(crate) const PROTOCOL_NAME: &str = "peepochat";
 const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 
 struct BridgeInner {
@@ -104,31 +105,57 @@ impl ByteStreamBridge {
     }
 }
 
+struct ActiveBridge {
+    uri: String,
+    bridge: ByteStreamBridge,
+}
+
+struct HolderInner {
+    next_id: u64,
+    active: Option<ActiveBridge>,
+}
+
 pub struct ProtocolHolder {
-    pub active: Mutex<Option<ByteStreamBridge>>,
+    inner: Mutex<HolderInner>,
 }
 
 impl ProtocolHolder {
     pub fn new() -> Self {
         Self {
-            active: Mutex::new(None),
+            inner: Mutex::new(HolderInner {
+                next_id: 0,
+                active: None,
+            }),
         }
     }
 
-    pub fn swap(&self, next: Option<ByteStreamBridge>) {
-        if let Some(prev) = self.active.lock().replace_opt(next) {
-            prev.cancel();
+    pub fn activate(&self, bridge: ByteStreamBridge) -> String {
+        let mut inner = self.inner.lock();
+        inner.next_id += 1;
+        let uri = format!("{PROTOCOL_NAME}://{}", inner.next_id);
+        let previous = inner.active.replace(ActiveBridge {
+            uri: uri.clone(),
+            bridge,
+        });
+        if let Some(previous) = previous {
+            previous.bridge.cancel();
+        }
+        uri
+    }
+
+    pub fn clear(&self) {
+        if let Some(previous) = self.inner.lock().active.take() {
+            previous.bridge.cancel();
         }
     }
-}
 
-trait OptionReplaceExt<T> {
-    fn replace_opt(&mut self, next: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionReplaceExt<T> for Option<T> {
-    fn replace_opt(&mut self, next: Option<T>) -> Option<T> {
-        std::mem::replace(self, next)
+    fn open(&self, uri: &str) -> Option<ByteStreamBridge> {
+        self.inner
+            .lock()
+            .active
+            .as_ref()
+            .filter(|active| active.uri == uri)
+            .map(|active| active.bridge.clone())
     }
 }
 
@@ -140,14 +167,15 @@ impl Default for ProtocolHolder {
 
 pub(crate) unsafe extern "C" fn stream_cb_open_ro(
     user_data: *mut c_void,
-    _uri: *mut c_char,
+    uri: *mut c_char,
     info: *mut MpvStreamCbInfo,
 ) -> c_int {
-    if user_data.is_null() || info.is_null() {
+    if user_data.is_null() || uri.is_null() || info.is_null() {
         return MPV_ERROR_UNSUPPORTED;
     }
     let holder = unsafe { &*(user_data as *const ProtocolHolder) };
-    let Some(bridge) = holder.active.lock().clone() else {
+    let uri = unsafe { CStr::from_ptr(uri) }.to_string_lossy();
+    let Some(bridge) = holder.open(&uri) else {
         return MPV_ERROR_UNSUPPORTED;
     };
     let boxed = Box::new(bridge);
@@ -210,5 +238,21 @@ mod tests {
         let n = bridge.read_blocking(&mut buf);
         assert_eq!(&buf[..n as usize], b"hello world");
         assert_eq!(bridge.read_blocking(&mut buf), 0);
+    }
+
+    #[test]
+    fn stale_uris_never_open_the_current_bridge() {
+        let holder = ProtocolHolder::new();
+        let first = ByteStreamBridge::new();
+        let stale = holder.activate(first.clone());
+        let second = ByteStreamBridge::new();
+        let current = holder.activate(second.clone());
+        assert!(!first.push_bytes(b"old"));
+        assert!(holder.open(&stale).is_none());
+        assert!(holder.open(&current).is_some());
+        assert!(second.push_bytes(b"new"));
+        holder.clear();
+        assert!(holder.open(&current).is_none());
+        assert!(!second.push_bytes(b"new"));
     }
 }

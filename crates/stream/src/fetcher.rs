@@ -18,9 +18,14 @@ use crate::proxy::{ProxyClients, ProxyConfig};
 const DEFAULT_GQL_ENDPOINT: &str = "https://gql.twitch.tv/gql";
 const DEFAULT_USHER_BASE: &str = "https://usher.ttvnw.net/api/channel/hls";
 const SEEN_CAPACITY: usize = 256;
+const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(8);
+const OFFLINE_RETRY: Duration = Duration::from_secs(10);
+const BACKUP_RETRY: Duration = Duration::from_secs(5);
 
 pub trait StreamSink: Send + Sync + 'static {
     fn push_bytes(&self, bytes: &[u8]) -> bool;
+    fn restart(&self) -> bool;
     fn finish(&self);
 }
 
@@ -66,7 +71,7 @@ impl Default for StreamTelemetry {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StreamConfig {
     pub channel: String,
     pub preferred_quality: String,
@@ -76,6 +81,19 @@ pub struct StreamConfig {
     pub web_auth_token: Option<String>,
     pub gql_endpoint: Option<String>,
     pub usher_base: Option<String>,
+}
+
+impl std::fmt::Debug for StreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamConfig")
+            .field("channel", &self.channel)
+            .field("preferred_quality", &self.preferred_quality)
+            .field("low_latency", &self.low_latency)
+            .field("ad_filtering_enabled", &self.ad_filtering_enabled)
+            .field("proxied", &self.proxy.is_proxied())
+            .field("authenticated", &self.web_auth_token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamConfig {
@@ -258,6 +276,97 @@ impl BitrateWindow {
     }
 }
 
+#[derive(Default)]
+enum Container {
+    #[default]
+    Empty,
+    TransportStream,
+    FragmentedMp4 {
+        uri: String,
+        init: Vec<u8>,
+    },
+    Damaged,
+}
+
+impl Container {
+    fn end_broadcast(&mut self) {
+        if !matches!(self, Self::Empty) {
+            *self = Self::Damaged;
+        }
+    }
+}
+
+struct Feed {
+    url: String,
+    seen: SeenSet,
+    initialized: bool,
+}
+
+impl Feed {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            seen: SeenSet::new(),
+            initialized: false,
+        }
+    }
+
+    fn sync(&mut self, playlist: &MediaPlaylist, low_latency: bool) {
+        if self.initialized {
+            self.seen.check_sequence_reset(playlist);
+        } else {
+            seed_initial_seen(playlist, &mut self.seen, low_latency);
+            self.initialized = true;
+        }
+    }
+
+    fn rejoin_live_edge(&mut self, playlist: &MediaPlaylist, low_latency: bool) {
+        self.seen.clear();
+        self.initialized = true;
+        let after_ads = playlist
+            .segments
+            .iter()
+            .rposition(|segment| segment.is_ad)
+            .map_or(0, |index| index + 1);
+        let live_edge = playlist
+            .segments
+            .len()
+            .saturating_sub(live_tail_len(playlist, low_latency));
+        for segment in &playlist.segments[..after_ads.max(live_edge)] {
+            self.seen.mark_seen(segment.sequence, segment.url.clone());
+        }
+    }
+}
+
+fn plays_ads_at_live_edge(playlist: &MediaPlaylist) -> bool {
+    playlist
+        .segments
+        .last()
+        .map_or(playlist.has_ad_daterange, |segment| segment.is_ad)
+}
+
+fn switch_quality(
+    qualities: &[StreamQuality],
+    preference: &str,
+    primary: &mut Feed,
+    active_quality: &mut String,
+    telemetry_tx: &watch::Sender<StreamTelemetry>,
+) -> bool {
+    let Some(next) = select_quality(qualities, preference) else {
+        return false;
+    };
+    if next.url == primary.url {
+        return false;
+    }
+    *primary = Feed::new(next.url.clone());
+    *active_quality = next.display_label();
+    telemetry_tx.send_modify(|t| {
+        t.active_quality = Some(active_quality.clone());
+        t.using_backup_stream = false;
+    });
+    true
+}
+
 async fn run_fetcher(
     mut config: StreamConfig,
     clients: ProxyClients,
@@ -265,10 +374,17 @@ async fn run_fetcher(
     mut cmd_rx: mpsc::UnboundedReceiver<StreamCommand>,
     telemetry_tx: watch::Sender<StreamTelemetry>,
 ) {
-    let mut backoff_ms: u64 = 500;
+    let mut backoff = INITIAL_BACKOFF;
     let mut bitrate = BitrateWindow::new();
+    let mut container = Container::default();
+    let mut retry_after: Option<Duration> = None;
 
     'outer: loop {
+        if let Some(delay) = retry_after.take()
+            && wait_or_command(&mut cmd_rx, &mut config, delay).await == LoopControl::Stop
+        {
+            break 'outer;
+        }
         telemetry_tx.send_modify(|t| {
             if !matches!(t.state, StreamState::Offline) {
                 t.state = StreamState::Connecting;
@@ -277,21 +393,15 @@ async fn run_fetcher(
         });
 
         let qualities = match fetch_master_qualities(&config, &clients, PlayerType::Site).await {
-            Ok(q) => {
-                backoff_ms = 500;
-                q
-            }
+            Ok(q) => q,
             Err(StreamError::Offline) => {
                 telemetry_tx.send_modify(|t| {
                     t.state = StreamState::Offline;
                     t.qualities.clear();
                     t.active_quality = None;
                 });
-                if wait_or_command(&mut cmd_rx, &mut config, Duration::from_secs(10)).await
-                    == LoopControl::Stop
-                {
-                    break 'outer;
-                }
+                container.end_broadcast();
+                retry_after = Some(OFFLINE_RETRY);
                 continue 'outer;
             }
             Err(err) => {
@@ -299,79 +409,155 @@ async fn run_fetcher(
                 telemetry_tx.send_modify(|t| {
                     t.state = StreamState::Error(err.to_string());
                 });
-                let wait = Duration::from_millis(backoff_ms);
-                backoff_ms = (backoff_ms * 2).min(8000);
-                if wait_or_command(&mut cmd_rx, &mut config, wait).await == LoopControl::Stop {
-                    break 'outer;
-                }
+                retry_after = Some(next_backoff(&mut backoff));
                 continue 'outer;
             }
         };
 
-        let Some(selected) = select_quality(&qualities, &config.preferred_quality).cloned() else {
+        let Some(selected) = select_quality(&qualities, &config.preferred_quality) else {
             telemetry_tx
                 .send_modify(|t| t.state = StreamState::Error("no playable quality".into()));
             break 'outer;
         };
 
-        let mut primary_url = selected.url.clone();
-        let mut active_quality_label = selected.display_label();
-        let mut backup_url: Option<String> = None;
-        let mut sent_init_uri: Option<String> = None;
-        let mut seen = SeenSet::new();
-        let mut backup_seen = SeenSet::new();
-        let mut initialized = false;
-        let mut backup_initialized = false;
+        let mut primary = Feed::new(selected.url.clone());
+        let mut active_quality = selected.display_label();
+        let mut backup: Option<Feed> = None;
+        let mut backup_retry_at: Option<Instant> = None;
         let mut consecutive_poll_errors: u32 = 0;
+        let mut delivered = false;
 
         telemetry_tx.send_modify(|t| {
             t.qualities = qualities.clone();
-            t.active_quality = Some(active_quality_label.clone());
+            t.active_quality = Some(active_quality.clone());
         });
 
         loop {
             let poll_started = Instant::now();
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    StreamCommand::Stop => break 'outer,
-                    StreamCommand::Reload => {
-                        continue 'outer;
+            let mut poll_delay = None;
+
+            match fetch_media_playlist(&clients.direct, &primary.url).await {
+                Ok(playlist) if playlist.is_endlist => {
+                    telemetry_tx.send_modify(|t| t.state = StreamState::Offline);
+                    container.end_broadcast();
+                    retry_after = Some(OFFLINE_RETRY);
+                    continue 'outer;
+                }
+                Ok(playlist) => {
+                    consecutive_poll_errors = 0;
+                    primary.sync(&playlist, config.low_latency);
+                    let ads_blocking =
+                        config.ad_filtering_enabled && plays_ads_at_live_edge(&playlist);
+
+                    if !ads_blocking && backup.take().is_some() {
+                        primary.rejoin_live_edge(&playlist, config.low_latency);
                     }
-                    StreamCommand::SetQuality(pref) => {
-                        config.preferred_quality = pref;
-                        if let Some(next_q) = select_quality(&qualities, &config.preferred_quality)
-                        {
-                            let next_label = next_q.display_label();
-                            if next_q.url != primary_url {
-                                primary_url = next_q.url.clone();
-                                active_quality_label = next_label.clone();
-                                backup_url = None;
-                                sent_init_uri = None;
-                                seen.clear();
-                                backup_seen.clear();
-                                initialized = false;
-                                backup_initialized = false;
+                    if ads_blocking
+                        && backup.is_none()
+                        && backup_retry_at.is_none_or(|at| Instant::now() >= at)
+                    {
+                        backup = acquire_backup_variant(&config, &clients, &active_quality)
+                            .await
+                            .map(Feed::new);
+                        backup_retry_at = Some(Instant::now() + BACKUP_RETRY);
+                    }
+
+                    let mut pushed = false;
+                    if let Some(feed) = backup.as_mut() {
+                        for segment in playlist.segments.iter().filter(|s| s.is_ad) {
+                            if !primary.seen.is_seen(segment.sequence, &segment.url) {
+                                primary
+                                    .seen
+                                    .mark_seen(segment.sequence, segment.url.clone());
+                                telemetry_tx.send_modify(|t| t.ad_segments_skipped += 1);
+                            }
+                        }
+                        match fetch_media_playlist(&clients.direct, &feed.url).await {
+                            Ok(backup_playlist)
+                                if !backup_playlist.is_endlist
+                                    && !plays_ads_at_live_edge(&backup_playlist) =>
+                            {
+                                feed.sync(&backup_playlist, config.low_latency);
+                                match stream_playlist_segments(
+                                    &clients.direct,
+                                    &backup_playlist,
+                                    &mut feed.seen,
+                                    &mut container,
+                                    config.low_latency,
+                                    true,
+                                    &sink,
+                                    &mut bitrate,
+                                    &telemetry_tx,
+                                    true,
+                                )
+                                .await
+                                {
+                                    SegmentBatchOutcome::Pushed => {
+                                        pushed = true;
+                                        telemetry_tx.send_modify(|t| {
+                                            t.state = StreamState::Live;
+                                            t.using_backup_stream = true;
+                                        });
+                                    }
+                                    SegmentBatchOutcome::NoNewSegments => {
+                                        telemetry_tx.send_modify(|t| t.using_backup_stream = true);
+                                    }
+                                    SegmentBatchOutcome::SinkClosed => break 'outer,
+                                }
+                            }
+                            _ => {
+                                backup = None;
                                 telemetry_tx.send_modify(|t| {
-                                    t.active_quality = Some(next_label);
+                                    t.state = StreamState::AdSkipped;
                                     t.using_backup_stream = false;
                                 });
                             }
                         }
+                    } else {
+                        match stream_playlist_segments(
+                            &clients.direct,
+                            &playlist,
+                            &mut primary.seen,
+                            &mut container,
+                            config.low_latency,
+                            config.ad_filtering_enabled,
+                            &sink,
+                            &mut bitrate,
+                            &telemetry_tx,
+                            false,
+                        )
+                        .await
+                        {
+                            SegmentBatchOutcome::Pushed => {
+                                pushed = true;
+                                telemetry_tx.send_modify(|t| {
+                                    t.state = StreamState::Live;
+                                    t.using_backup_stream = false;
+                                });
+                            }
+                            SegmentBatchOutcome::NoNewSegments => {}
+                            SegmentBatchOutcome::SinkClosed => break 'outer,
+                        }
                     }
-                }
-            }
-
-            let primary_playlist = match fetch_media_playlist(&clients.direct, &primary_url).await {
-                Ok(pl) => {
-                    consecutive_poll_errors = 0;
-                    pl
+                    if pushed {
+                        delivered = true;
+                        backoff = INITIAL_BACKOFF;
+                        let target =
+                            Duration::from_millis(if config.low_latency { 600 } else { 1000 });
+                        poll_delay = Some(target.saturating_sub(poll_started.elapsed()));
+                    }
                 }
                 Err(PlaylistFetchError::Expired) => {
                     telemetry_tx.send_modify(|t| t.state = StreamState::Reconnecting);
+                    if !delivered {
+                        retry_after = Some(next_backoff(&mut backoff));
+                    }
                     continue 'outer;
                 }
                 Err(PlaylistFetchError::Offline) => {
                     telemetry_tx.send_modify(|t| t.state = StreamState::Offline);
+                    container.end_broadcast();
+                    retry_after = Some(OFFLINE_RETRY);
                     continue 'outer;
                 }
                 Err(PlaylistFetchError::Transient(msg)) => {
@@ -379,184 +565,48 @@ async fn run_fetcher(
                     tracing::debug!(channel = %config.channel, %msg, "media playlist poll failed");
                     if consecutive_poll_errors >= 4 {
                         telemetry_tx.send_modify(|t| t.state = StreamState::Reconnecting);
+                        if !delivered {
+                            retry_after = Some(next_backoff(&mut backoff));
+                        }
                         continue 'outer;
                     }
-                    if wait_or_command(&mut cmd_rx, &mut config, Duration::from_millis(600)).await
-                        == LoopControl::Stop
-                    {
-                        break 'outer;
-                    }
-                    continue;
-                }
-            };
-
-            if primary_playlist.is_endlist {
-                telemetry_tx.send_modify(|t| t.state = StreamState::Offline);
-                continue 'outer;
-            }
-
-            if !initialized {
-                seed_initial_seen(&primary_playlist, &mut seen, config.low_latency);
-                initialized = true;
-            } else {
-                seen.check_sequence_reset(&primary_playlist);
-            }
-
-            let unseen_primary_ads = primary_playlist
-                .segments
-                .iter()
-                .filter(|s| s.is_ad && !seen.is_seen(s.sequence, &s.url))
-                .count();
-            let unseen_primary_live = primary_playlist
-                .segments
-                .iter()
-                .filter(|s| !s.is_ad && !seen.is_seen(s.sequence, &s.url))
-                .count();
-
-            let ads_blocking_primary = config.ad_filtering_enabled
-                && (unseen_primary_ads > 0
-                    || (primary_playlist.has_ad_daterange && unseen_primary_live == 0));
-
-            let mut pushed_any = false;
-
-            if ads_blocking_primary || backup_url.is_some() {
-                if ads_blocking_primary {
-                    for seg in &primary_playlist.segments {
-                        if seg.is_ad && !seen.is_seen(seg.sequence, &seg.url) {
-                            seen.mark_seen(seg.sequence, seg.url.clone());
-                            telemetry_tx.send_modify(|t| {
-                                t.ad_segments_skipped += 1;
-                                t.state = StreamState::AdSkipped;
-                            });
-                        }
-                    }
-                }
-
-                if backup_url.is_none() {
-                    backup_url =
-                        acquire_backup_variant(&config, &clients, &active_quality_label).await;
-                    backup_seen.clear();
-                    backup_initialized = false;
-                }
-
-                if let Some(ref b_url) = backup_url {
-                    match fetch_media_playlist(&clients.direct, b_url).await {
-                        Ok(backup_pl) if !backup_pl.is_endlist => {
-                            if !backup_initialized {
-                                seed_initial_seen(&backup_pl, &mut backup_seen, config.low_latency);
-                                backup_initialized = true;
-                            } else {
-                                backup_seen.check_sequence_reset(&backup_pl);
-                            }
-                            let delivered = stream_playlist_segments(
-                                &clients.direct,
-                                &backup_pl,
-                                &mut backup_seen,
-                                &mut sent_init_uri,
-                                config.low_latency,
-                                true,
-                                &sink,
-                                &mut bitrate,
-                                &telemetry_tx,
-                                true,
-                            )
-                            .await;
-                            match delivered {
-                                SegmentBatchOutcome::Pushed => {
-                                    pushed_any = true;
-                                    telemetry_tx.send_modify(|t| {
-                                        t.state = StreamState::Live;
-                                        t.using_backup_stream = true;
-                                    });
-                                }
-                                SegmentBatchOutcome::NoNewSegments => {
-                                    telemetry_tx.send_modify(|t| {
-                                        t.using_backup_stream = true;
-                                    });
-                                }
-                                SegmentBatchOutcome::SinkClosed => break 'outer,
-                            }
-                        }
-                        _ => {
-                            backup_url = None;
-                            backup_seen.clear();
-                            backup_initialized = false;
-                            telemetry_tx.send_modify(|t| t.using_backup_stream = false);
-                        }
-                    }
-                }
-            } else {
-                match stream_playlist_segments(
-                    &clients.direct,
-                    &primary_playlist,
-                    &mut seen,
-                    &mut sent_init_uri,
-                    config.low_latency,
-                    config.ad_filtering_enabled,
-                    &sink,
-                    &mut bitrate,
-                    &telemetry_tx,
-                    false,
-                )
-                .await
-                {
-                    SegmentBatchOutcome::Pushed => {
-                        pushed_any = true;
-                        telemetry_tx.send_modify(|t| {
-                            t.state = StreamState::Live;
-                            t.using_backup_stream = false;
-                        });
-                    }
-                    SegmentBatchOutcome::NoNewSegments => {}
-                    SegmentBatchOutcome::SinkClosed => break 'outer,
+                    poll_delay = Some(Duration::from_millis(600));
                 }
             }
 
-            let target_poll = if config.low_latency {
-                Duration::from_millis(600)
+            let poll_delay = poll_delay.unwrap_or(Duration::from_millis(if config.low_latency {
+                300
             } else {
-                Duration::from_millis(1000)
-            };
-            let poll_delay = if pushed_any {
-                target_poll.saturating_sub(poll_started.elapsed())
-            } else {
-                Duration::from_millis(if config.low_latency { 300 } else { 700 })
-            };
-
-            if !poll_delay.is_zero() {
-                match wait_or_command(&mut cmd_rx, &mut config, poll_delay).await {
-                    LoopControl::Continue => {}
-                    LoopControl::Reload => {
-                        continue 'outer;
+                700
+            }));
+            match wait_or_command(&mut cmd_rx, &mut config, poll_delay).await {
+                LoopControl::Continue => {}
+                LoopControl::Reload => continue 'outer,
+                LoopControl::QualityChanged => {
+                    if switch_quality(
+                        &qualities,
+                        &config.preferred_quality,
+                        &mut primary,
+                        &mut active_quality,
+                        &telemetry_tx,
+                    ) {
+                        backup = None;
+                        backup_retry_at = None;
                     }
-                    LoopControl::QualityChanged => {
-                        if let Some(next_q) = select_quality(&qualities, &config.preferred_quality)
-                        {
-                            let next_label = next_q.display_label();
-                            if next_q.url != primary_url {
-                                primary_url = next_q.url.clone();
-                                active_quality_label = next_label.clone();
-                                backup_url = None;
-                                sent_init_uri = None;
-                                seen.clear();
-                                backup_seen.clear();
-                                initialized = false;
-                                backup_initialized = false;
-                                telemetry_tx.send_modify(|t| {
-                                    t.active_quality = Some(next_label);
-                                    t.using_backup_stream = false;
-                                });
-                            }
-                        }
-                    }
-                    LoopControl::Stop => break 'outer,
                 }
+                LoopControl::Stop => break 'outer,
             }
         }
     }
 
     sink.finish();
     telemetry_tx.send_modify(|t| t.state = StreamState::Stopped);
+}
+
+fn next_backoff(backoff: &mut Duration) -> Duration {
+    let delay = *backoff;
+    *backoff = (delay * 2).min(MAX_BACKOFF);
+    delay
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,7 +623,7 @@ async fn wait_or_command(
     delay: Duration,
 ) -> LoopControl {
     tokio::select! {
-        _ = tokio::time::sleep(delay) => LoopControl::Continue,
+        biased;
         cmd = cmd_rx.recv() => match cmd {
             Some(StreamCommand::Stop) | None => LoopControl::Stop,
             Some(StreamCommand::Reload) => LoopControl::Reload,
@@ -581,20 +631,21 @@ async fn wait_or_command(
                 config.preferred_quality = pref;
                 LoopControl::QualityChanged
             }
-        }
+        },
+        _ = tokio::time::sleep(delay) => LoopControl::Continue,
+    }
+}
+
+fn live_tail_len(playlist: &MediaPlaylist, low_latency: bool) -> usize {
+    match (low_latency, playlist.prefetch_segments.is_empty()) {
+        (true, true) => 2,
+        (true, false) => 1,
+        (false, _) => 3,
     }
 }
 
 fn seed_initial_seen(playlist: &MediaPlaylist, seen: &mut SeenSet, low_latency: bool) {
-    let keep_tail = if low_latency {
-        if playlist.prefetch_segments.is_empty() {
-            2
-        } else {
-            1
-        }
-    } else {
-        3
-    };
+    let keep_tail = live_tail_len(playlist, low_latency);
     let live_indices: Vec<usize> = playlist
         .segments
         .iter()
@@ -620,7 +671,7 @@ async fn stream_playlist_segments(
     client: &reqwest::Client,
     playlist: &MediaPlaylist,
     seen: &mut SeenSet,
-    sent_init_uri: &mut Option<String>,
+    container: &mut Container,
     low_latency: bool,
     filter_ads: bool,
     sink: &Arc<dyn StreamSink>,
@@ -644,18 +695,18 @@ async fn stream_playlist_segments(
             }
             continue;
         }
-        if let Some(ref map_uri) = seg.map_uri {
-            match ensure_init_segment(client, map_uri, sent_init_uri, sink).await {
-                DownloadOutcome::Ok => {}
-                DownloadOutcome::Failed => continue,
-                DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
-            }
+        match prepare_container(client, seg.map_uri.as_deref(), container, sink).await {
+            DownloadOutcome::Ok => {}
+            DownloadOutcome::Failed => continue,
+            DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
         }
         if let Some(pdt) = seg.program_date_time {
             let latency_ms = (Utc::now() - pdt).num_milliseconds().max(0) as u32;
             telemetry_tx.send_modify(|t| t.estimated_latency_ms = Some(latency_ms));
         }
-        match download_segment_to_sink(client, &seg.url, sink, bitrate, telemetry_tx).await {
+        match download_segment_to_sink(client, &seg.url, container, sink, bitrate, telemetry_tx)
+            .await
+        {
             DownloadOutcome::Ok => {
                 seen.mark_seen(seg.sequence, seg.url.clone());
                 pushed = true;
@@ -672,20 +723,27 @@ async fn stream_playlist_segments(
             .iter()
             .find(|p| !seen.is_seen(p.sequence, &p.url))
     {
-        if let Some(ref map_uri) = prefetch.map_uri {
-            match ensure_init_segment(client, map_uri, sent_init_uri, sink).await {
-                DownloadOutcome::Ok => {}
-                DownloadOutcome::Failed => {
-                    return if pushed {
-                        SegmentBatchOutcome::Pushed
-                    } else {
-                        SegmentBatchOutcome::NoNewSegments
-                    };
-                }
-                DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
+        match prepare_container(client, prefetch.map_uri.as_deref(), container, sink).await {
+            DownloadOutcome::Ok => {}
+            DownloadOutcome::Failed => {
+                return if pushed {
+                    SegmentBatchOutcome::Pushed
+                } else {
+                    SegmentBatchOutcome::NoNewSegments
+                };
             }
+            DownloadOutcome::SinkClosed => return SegmentBatchOutcome::SinkClosed,
         }
-        match download_segment_to_sink(client, &prefetch.url, sink, bitrate, telemetry_tx).await {
+        match download_segment_to_sink(
+            client,
+            &prefetch.url,
+            container,
+            sink,
+            bitrate,
+            telemetry_tx,
+        )
+        .await
+        {
             DownloadOutcome::Ok => {
                 seen.mark_seen(prefetch.sequence, prefetch.url.clone());
                 pushed = true;
@@ -702,13 +760,24 @@ async fn stream_playlist_segments(
     }
 }
 
-async fn ensure_init_segment(
+async fn prepare_container(
     client: &reqwest::Client,
-    map_uri: &str,
-    sent_init_uri: &mut Option<String>,
+    map_uri: Option<&str>,
+    container: &mut Container,
     sink: &Arc<dyn StreamSink>,
 ) -> DownloadOutcome {
-    if sent_init_uri.as_deref() == Some(map_uri) {
+    let Some(map_uri) = map_uri else {
+        if matches!(
+            container,
+            Container::FragmentedMp4 { .. } | Container::Damaged
+        ) && !sink.restart()
+        {
+            return DownloadOutcome::SinkClosed;
+        }
+        *container = Container::TransportStream;
+        return DownloadOutcome::Ok;
+    };
+    if matches!(container, Container::FragmentedMp4 { uri, .. } if uri == map_uri) {
         return DownloadOutcome::Ok;
     }
     let response = match client.get(map_uri).send().await {
@@ -726,10 +795,22 @@ async fn ensure_init_segment(
         Ok(b) if !b.is_empty() => b,
         _ => return DownloadOutcome::Failed,
     };
+    if let Container::FragmentedMp4 { uri, init } = container
+        && *init == bytes
+    {
+        *uri = map_uri.to_owned();
+        return DownloadOutcome::Ok;
+    }
+    if !matches!(container, Container::Empty) && !sink.restart() {
+        return DownloadOutcome::SinkClosed;
+    }
     if !sink.push_bytes(&bytes) {
         return DownloadOutcome::SinkClosed;
     }
-    *sent_init_uri = Some(map_uri.to_owned());
+    *container = Container::FragmentedMp4 {
+        uri: map_uri.to_owned(),
+        init: bytes.to_vec(),
+    };
     DownloadOutcome::Ok
 }
 
@@ -742,6 +823,7 @@ enum DownloadOutcome {
 async fn download_segment_to_sink(
     client: &reqwest::Client,
     url: &str,
+    container: &mut Container,
     sink: &Arc<dyn StreamSink>,
     bitrate: &mut BitrateWindow,
     telemetry_tx: &watch::Sender<StreamTelemetry>,
@@ -781,6 +863,9 @@ async fn download_segment_to_sink(
             Ok(None) => break,
             Err(err) => {
                 tracing::debug!(%err, url, "segment stream interrupted");
+                if got_bytes && matches!(container, Container::FragmentedMp4 { .. }) {
+                    *container = Container::Damaged;
+                }
                 break;
             }
         }
@@ -860,7 +945,12 @@ async fn acquire_backup_variant(
         if let Ok(qualities) = fetch_master_qualities(&backup_config, clients, player_type).await
             && let Some(q) = select_quality(&qualities, preferred_quality)
         {
-            return Some(q.url.clone());
+            match fetch_media_playlist(&clients.direct, &q.url).await {
+                Ok(playlist) if !playlist.is_endlist && !plays_ads_at_live_edge(&playlist) => {
+                    return Some(q.url.clone());
+                }
+                _ => {}
+            }
         }
     }
     None
@@ -881,7 +971,7 @@ async fn fetch_media_playlist(
         .get(url)
         .send()
         .await
-        .map_err(|err| PlaylistFetchError::Transient(err.to_string()))?;
+        .map_err(|err| PlaylistFetchError::Transient(err.without_url().to_string()))?;
     let status = response.status();
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
         return Err(PlaylistFetchError::Expired);
@@ -895,7 +985,7 @@ async fn fetch_media_playlist(
     let body = response
         .text()
         .await
-        .map_err(|err| PlaylistFetchError::Transient(err.to_string()))?;
+        .map_err(|err| PlaylistFetchError::Transient(err.without_url().to_string()))?;
     parse_media_playlist(&body, parsed_url.as_ref())
         .map_err(|err| PlaylistFetchError::Transient(err.to_string()))
 }
@@ -914,6 +1004,11 @@ mod tests {
     impl StreamSink for VecSink {
         fn push_bytes(&self, bytes: &[u8]) -> bool {
             self.data.lock().extend_from_slice(bytes);
+            true
+        }
+
+        fn restart(&self) -> bool {
+            self.data.lock().extend_from_slice(b"|restart|");
             true
         }
 
@@ -1269,5 +1364,240 @@ mod tests {
 
         handle.stop();
         server.abort();
+    }
+
+    type Route = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+    struct Served {
+        base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn serve(
+        route: impl Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Served {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let route_base = base.clone();
+        let route: Arc<Route> = Arc::new(Box::new(move |path| {
+            if path == "/gql" {
+                Some(
+                    br#"{"data":{"streamPlaybackAccessToken":{"value":"tok","signature":"sig"}}}"#
+                        .to_vec(),
+                )
+            } else {
+                route(&route_base, path)
+            }
+        }));
+        let log = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let route = route.clone();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or(path);
+                    log.lock().push(path.to_owned());
+                    let (status, body) = match route(path) {
+                        Some(body) => ("200 OK", body),
+                        None => ("404 Not Found", Vec::new()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        Served { base, requests }
+    }
+
+    fn master(base: &str, variants: &[(&str, u32)]) -> Vec<u8> {
+        let mut body = String::from("#EXTM3U\n");
+        for (name, height) in variants {
+            body.push_str(&format!(
+                "#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"{name}\",NAME=\"{name}\"\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH={height}000,RESOLUTION=1x{height},VIDEO=\"{name}\"\n\
+                 {base}/{name}.m3u8\n"
+            ));
+        }
+        body.into_bytes()
+    }
+
+    fn start(served: &Served) -> (StreamHandle, Arc<VecSink>) {
+        let sink = Arc::new(VecSink {
+            data: Mutex::new(Vec::new()),
+        });
+        let mut cfg = StreamConfig::new("channel");
+        cfg.gql_endpoint = Some(format!("{}/gql", served.base));
+        cfg.usher_base = Some(format!("{}/usher", served.base));
+        let handle =
+            StreamHandle::spawn(&tokio::runtime::Handle::current(), cfg, sink.clone()).unwrap();
+        (handle, sink)
+    }
+
+    async fn wait_for(sink: &VecSink, expected: &str) -> String {
+        for _ in 0..200 {
+            let received = String::from_utf8_lossy(&sink.data.lock()).into_owned();
+            if received.contains(expected) {
+                return received;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "never received {expected}: {}",
+            String::from_utf8_lossy(&sink.data.lock())
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_and_missing_playlists_do_not_spin() {
+        for ended in [true, false] {
+            let served = serve(move |base, path| match path {
+                "/usher/channel.m3u8" => Some(master(base, &[("chunked", 1080)])),
+                "/chunked.m3u8" if ended => Some(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec()),
+                _ => None,
+            })
+            .await;
+            let (handle, _) = start(&served);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(handle.telemetry().state, StreamState::Offline);
+            let polls = served
+                .requests
+                .lock()
+                .iter()
+                .filter(|path| *path == "/chunked.m3u8")
+                .count();
+            assert_eq!(polls, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_init_segments_restart_the_container() {
+        let served = serve(|base, path| match path {
+            "/usher/channel.m3u8" => Some(master(base, &[("chunked", 1080), ("360p", 360)])),
+            "/chunked.m3u8" | "/360p.m3u8" => {
+                let name = path.trim_start_matches('/').trim_end_matches(".m3u8");
+                Some(
+                    format!(
+                        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n\
+                         #EXT-X-MAP:URI=\"{base}/init-{name}\"\n\
+                         #EXTINF:2.0,live\n{base}/seg-{name}\n"
+                    )
+                    .into_bytes(),
+                )
+            }
+            _ => Some(format!("[{}]", &path[1..]).into_bytes()),
+        })
+        .await;
+        let (handle, sink) = start(&served);
+        wait_for(&sink, "[seg-chunked]").await;
+        handle.set_quality("360p");
+        let received = wait_for(&sink, "[seg-360p]").await;
+        assert_eq!(
+            received,
+            "[init-chunked][seg-chunked]|restart|[init-360p][seg-360p]"
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_to_the_primary_stream_after_an_ad_break() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let masters = AtomicUsize::new(0);
+        let polls = AtomicUsize::new(0);
+        let served = serve(move |base, path| match path {
+            "/usher/channel.m3u8" => Some(master(
+                base,
+                &[(
+                    if masters.fetch_add(1, Ordering::SeqCst) == 0 {
+                        "chunked"
+                    } else {
+                        "backup"
+                    },
+                    1080,
+                )],
+            )),
+            "/backup.m3u8" => Some(
+                format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:2.0,live\n{base}/backup7\n")
+                    .into_bytes(),
+            ),
+            "/chunked.m3u8" => {
+                let mut body = format!(
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                     #EXT-X-DATERANGE:ID=\"ad\",CLASS=\"twitch-stitched-ad\"\n\
+                     #EXTINF:2.0,live\n{base}/live10\n#EXTINF:2.0,Amazon\n{base}/ad11\n"
+                );
+                if polls.fetch_add(1, Ordering::SeqCst) >= 3 {
+                    body.push_str(&format!("#EXTINF:2.0,live\n{base}/live12\n"));
+                }
+                Some(body.into_bytes())
+            }
+            _ => Some(format!("[{}]", &path[1..]).into_bytes()),
+        })
+        .await;
+        let (handle, sink) = start(&served);
+        wait_for(&sink, "[live12]").await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let received = String::from_utf8_lossy(&sink.data.lock()).into_owned();
+        assert_eq!(received, "[backup7][live12]");
+        let telemetry = handle.telemetry();
+        assert!(!telemetry.using_backup_stream);
+        assert_eq!(telemetry.state, StreamState::Live);
+        assert_eq!(telemetry.ad_segments_skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_broadcast_restarts_an_identical_container() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let polls = AtomicUsize::new(0);
+        let served = serve(move |base, path| match path {
+            "/usher/channel.m3u8" => Some(master(base, &[("chunked", 1080)])),
+            "/chunked.m3u8" => Some(match polls.fetch_add(1, Ordering::SeqCst) {
+                1 => b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec(),
+                poll => {
+                    let broadcast = poll.min(2);
+                    format!(
+                        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-MAP:URI=\"{base}/init\"\n\
+                         #EXTINF:2.0,live\n{base}/broadcast{broadcast}\n"
+                    )
+                    .into_bytes()
+                }
+            }),
+            _ => Some(format!("[{}]", &path[1..]).into_bytes()),
+        })
+        .await;
+        let (handle, sink) = start(&served);
+        let mut telemetry = handle.subscribe_telemetry();
+        telemetry
+            .wait_for(|t| t.state == StreamState::Offline)
+            .await
+            .unwrap();
+        handle.reload();
+        let received = wait_for(&sink, "[broadcast2]").await;
+        assert_eq!(received, "[init][broadcast0]|restart|[init][broadcast2]");
+    }
+
+    #[test]
+    fn debug_output_hides_credentials() {
+        let mut config = StreamConfig::new("channel");
+        config.web_auth_token = Some("secret-token".into());
+        config.proxy = ProxyConfig::HttpProxy {
+            url: "http://user:secret-pass@proxy".into(),
+        };
+        assert!(!format!("{config:?}").contains("secret"));
     }
 }

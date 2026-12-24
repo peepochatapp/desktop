@@ -12,16 +12,15 @@ use crate::MediaError;
 use crate::ffi::{
     MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE, MPV_EVENT_PROPERTY_CHANGE,
     MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING,
-    MPV_RENDER_API_TYPE_SW, MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_INVALID,
-    MPV_RENDER_PARAM_SKIP_RENDERING, MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER,
-    MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_UPDATE_FRAME,
-    MpvEventProperty, MpvHandle, MpvLibrary, MpvRenderContext, MpvRenderParam, cstring, load,
+    MPV_RENDER_API_TYPE_SW, MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+    MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_SKIP_RENDERING, MPV_RENDER_PARAM_SW_FORMAT,
+    MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE,
+    MPV_RENDER_UPDATE_FRAME, MpvEventProperty, MpvHandle, MpvLibrary, MpvRenderContext,
+    MpvRenderParam, cstring, load,
 };
-use crate::stream_bridge::{ByteStreamBridge, ProtocolHolder, stream_cb_open_ro};
+use crate::stream_bridge::{ByteStreamBridge, PROTOCOL_NAME, ProtocolHolder, stream_cb_open_ro};
 use crate::surface::{SoftwareSurface, VideoFrame, VideoSurface};
 
-const PROTOCOL_NAME: &str = "peepochat";
 const PROP_PAUSE: u64 = 1;
 const PROP_MUTE: u64 = 2;
 const PROP_VOLUME: u64 = 3;
@@ -149,6 +148,15 @@ unsafe extern "C" fn on_render_update(cb_ctx: *mut c_void) {
 
 pub type FrameCallback = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone)]
+pub struct StreamLoader(Arc<WakeState>);
+
+impl StreamLoader {
+    pub fn load_stream(&self, bridge: ByteStreamBridge) {
+        self.0.push_command(Command::LoadStream(bridge));
+    }
+}
+
 pub struct MpvPlayer {
     surface: Arc<SoftwareSurface>,
     stats: Arc<Mutex<PlayerStats>>,
@@ -224,16 +232,33 @@ impl MpvPlayer {
         self.surface.clone()
     }
 
+    pub fn stream_loader(&self) -> StreamLoader {
+        StreamLoader(self.wake.clone())
+    }
+
     pub fn load_stream(&self, bridge: ByteStreamBridge) {
-        self.wake.push_command(Command::LoadStream(bridge));
+        self.stream_loader().load_stream(bridge);
     }
 
     pub fn load_url(&self, url: impl Into<String>) {
         self.wake.push_command(Command::LoadUrl(url.into()));
     }
 
+    pub fn close(mut self) {
+        self.request_shutdown();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn request_shutdown(&self) {
+        self.wake.shutdown.store(true, Ordering::Release);
+        self.protocol.clear();
+        self.wake.push_command(Command::Shutdown);
+    }
+
     pub fn stop(&self) {
-        self.protocol.swap(None);
+        self.protocol.clear();
         self.wake.push_command(Command::Stop);
     }
 
@@ -300,11 +325,30 @@ impl VideoSurface for MpvPlayer {
 
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
-        self.wake.shutdown.store(true, Ordering::Release);
-        self.protocol.swap(None);
-        self.wake.push_command(Command::Shutdown);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        self.request_shutdown();
+    }
+}
+
+struct MpvInstance {
+    lib: Arc<MpvLibrary>,
+    protocol: Arc<ProtocolHolder>,
+    mpv: *mut MpvHandle,
+    render_ctx: *mut MpvRenderContext,
+}
+
+impl Drop for MpvInstance {
+    fn drop(&mut self) {
+        self.protocol.clear();
+        unsafe {
+            if !self.render_ctx.is_null() {
+                (self.lib.mpv_render_context_set_update_callback)(
+                    self.render_ctx,
+                    None,
+                    ptr::null_mut(),
+                );
+                (self.lib.mpv_render_context_free)(self.render_ctx);
+            }
+            (self.lib.mpv_terminate_destroy)(self.mpv);
         }
     }
 }
@@ -327,16 +371,20 @@ fn run_player_thread(
         )));
         return;
     }
+    let mut instance = MpvInstance {
+        lib: lib.clone(),
+        protocol: protocol.clone(),
+        mpv,
+        render_ctx: ptr::null_mut(),
+    };
 
     if let Err(err) = configure_mpv(&lib, mpv, &config) {
-        unsafe { (lib.mpv_terminate_destroy)(mpv) };
         let _ = ready_tx.send(Err(err));
         return;
     }
 
     let init_rc = unsafe { (lib.mpv_initialize)(mpv) };
     if let Err(err) = lib.check(init_rc) {
-        unsafe { (lib.mpv_terminate_destroy)(mpv) };
         let _ = ready_tx.send(Err(MediaError::InitFailed(err.to_string())));
         return;
     }
@@ -351,7 +399,6 @@ fn run_player_thread(
         )
     };
     if let Err(err) = lib.check(proto_rc) {
-        unsafe { (lib.mpv_terminate_destroy)(mpv) };
         let _ = ready_tx.send(Err(MediaError::InitFailed(err.to_string())));
         return;
     }
@@ -359,15 +406,10 @@ fn run_player_thread(
     observe_properties(&lib, mpv);
 
     let mut render_ctx: *mut MpvRenderContext = ptr::null_mut();
-    let mut advanced: c_int = 1;
     let mut params = [
         MpvRenderParam {
             param_type: MPV_RENDER_PARAM_API_TYPE,
             data: MPV_RENDER_API_TYPE_SW.as_ptr() as *mut c_void,
-        },
-        MpvRenderParam {
-            param_type: MPV_RENDER_PARAM_ADVANCED_CONTROL,
-            data: (&mut advanced as *mut c_int) as *mut c_void,
         },
         MpvRenderParam {
             param_type: MPV_RENDER_PARAM_INVALID,
@@ -378,10 +420,10 @@ fn run_player_thread(
     let render_rc =
         unsafe { (lib.mpv_render_context_create)(&mut render_ctx, mpv, params.as_mut_ptr()) };
     if let Err(err) = lib.check(render_rc) {
-        unsafe { (lib.mpv_terminate_destroy)(mpv) };
         let _ = ready_tx.send(Err(MediaError::RenderInitFailed(err.to_string())));
         return;
     }
+    instance.render_ctx = render_ctx;
 
     unsafe {
         (lib.mpv_render_context_set_update_callback)(
@@ -411,15 +453,19 @@ fn run_player_thread(
             match cmd {
                 Command::Shutdown => break 'main,
                 Command::LoadStream(bridge) => {
-                    protocol.swap(Some(bridge));
+                    let uri = protocol.activate(bridge);
+                    caption_track = None;
+                    clear_captions(&stats);
                     stream_started_at = Instant::now();
                     catching_up = false;
                     let _ = set_property_double(&lib, mpv, "speed", manual_speed);
                     let _ = set_property_str(&lib, mpv, "demuxer-lavf-format", "");
-                    let _ = run_command(&lib, mpv, &["loadfile", "peepochat://live", "replace"]);
+                    let _ = run_command(&lib, mpv, &["loadfile", &uri, "replace"]);
                 }
                 Command::LoadUrl(url) => {
-                    protocol.swap(None);
+                    protocol.clear();
+                    caption_track = None;
+                    clear_captions(&stats);
                     stream_started_at = Instant::now();
                     catching_up = false;
                     let _ = set_property_double(&lib, mpv, "speed", manual_speed);
@@ -427,7 +473,9 @@ fn run_player_thread(
                     let _ = run_command(&lib, mpv, &["loadfile", &url, "replace"]);
                 }
                 Command::Stop => {
-                    protocol.swap(None);
+                    protocol.clear();
+                    caption_track = None;
+                    clear_captions(&stats);
                     let _ = run_command(&lib, mpv, &["stop"]);
                     surface.clear_frame();
                 }
@@ -581,12 +629,13 @@ fn run_player_thread(
         }
     }
 
-    protocol.swap(None);
-    unsafe {
-        (lib.mpv_render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
-        (lib.mpv_render_context_free)(render_ctx);
-        (lib.mpv_terminate_destroy)(mpv);
-    }
+    drop(instance);
+}
+
+fn clear_captions(stats: &Mutex<PlayerStats>) {
+    let mut stats = stats.lock();
+    stats.captions_available = false;
+    stats.caption = None;
 }
 
 fn configure_mpv(
@@ -705,6 +754,7 @@ fn drain_events(
                 return drained;
             }
             MPV_EVENT_FILE_LOADED => {
+                drained.tracks_changed = true;
                 stats.lock().core_idle = false;
             }
             MPV_EVENT_END_FILE => {
@@ -1004,7 +1054,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn spawns_renders_lavfi_frame_and_shuts_down_cleanly_when_libmpv_available() {
+    fn spawns_renders_a_frame_and_shuts_down_cleanly_when_libmpv_available() {
         if !crate::is_available() {
             return;
         }
@@ -1025,7 +1075,10 @@ mod tests {
         )
         .expect("spawn mpv player");
         player.set_target_size(320, 180);
-        player.load_url("av://lavfi:testsrc2=size=320x180:rate=30:duration=2");
+        player.load_url(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/captions.ts"
+        ));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -1035,6 +1088,7 @@ mod tests {
                 assert_eq!(frame.bgra.len(), 320 * 180 * 4);
                 assert!(frame.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
                 assert!(frames_notified.load(Ordering::Relaxed) >= 1);
+                player.close();
                 return;
             }
             thread::sleep(Duration::from_millis(25));
@@ -1083,6 +1137,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(5));
         }
+        player.close();
         (available, captions)
     }
 

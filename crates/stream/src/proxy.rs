@@ -109,16 +109,13 @@ pub struct ProxyClients {
 impl ProxyClients {
     pub fn build(proxy: &ProxyConfig) -> Result<Self, StreamError> {
         proxy.validate()?;
-        let direct = base_client_builder().build().map_err(StreamError::Http)?;
+        let direct = base_client_builder().build()?;
 
         let playlist = match proxy {
             ProxyConfig::HttpProxy { url } if !url.trim().is_empty() => {
                 let reqwest_proxy = reqwest::Proxy::all(url.trim())
-                    .map_err(|err| StreamError::InvalidProxy(err.to_string()))?;
-                base_client_builder()
-                    .proxy(reqwest_proxy)
-                    .build()
-                    .map_err(StreamError::Http)?
+                    .map_err(|err| StreamError::InvalidProxy(err.without_url().to_string()))?;
+                base_client_builder().proxy(reqwest_proxy).build()?
             }
             _ => direct.clone(),
         };

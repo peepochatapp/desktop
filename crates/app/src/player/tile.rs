@@ -12,8 +12,9 @@ use gpui_kit::{
     Window, canvas, deferred, div, img, point, prelude::FluentBuilder, px, white,
 };
 use image::{Frame, RgbaImage};
+use parking_lot::Mutex;
 use peepochat_media::{
-    ByteStreamBridge, MpvPlayer, PlayerConfig as MpvConfig, PlayerStats, VideoSurface,
+    ByteStreamBridge, MpvPlayer, PlayerConfig as MpvConfig, PlayerStats, StreamLoader, VideoSurface,
 };
 use peepochat_stream::{StreamConfig, StreamHandle, StreamSink, StreamState, StreamTelemetry};
 
@@ -41,18 +42,56 @@ use super::prefs::{
 const CONTROLS_HIDE_DELAY: Duration = Duration::from_millis(2500);
 const TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DISPLAY_FPS_WINDOW: Duration = Duration::from_secs(1);
+const PAUSED_FEED_GRACE: Duration = Duration::from_secs(5);
 const CONTROLS_BAR_HEIGHT: f32 = 44.;
 const VOLUME_REVEAL_WIDTH: f32 = 116.;
 
-struct BridgeSink(ByteStreamBridge);
+struct BridgeSink {
+    loader: StreamLoader,
+    bridge: Mutex<Option<ByteStreamBridge>>,
+}
+
+impl BridgeSink {
+    fn new(loader: StreamLoader) -> Self {
+        let bridge = ByteStreamBridge::new();
+        loader.load_stream(bridge.clone());
+        Self {
+            loader,
+            bridge: Mutex::new(Some(bridge)),
+        }
+    }
+
+    fn close(&self) {
+        if let Some(bridge) = self.bridge.lock().take() {
+            bridge.cancel();
+        }
+    }
+}
 
 impl StreamSink for BridgeSink {
     fn push_bytes(&self, bytes: &[u8]) -> bool {
-        self.0.push_bytes(bytes)
+        self.bridge
+            .lock()
+            .as_ref()
+            .is_some_and(|bridge| bridge.push_bytes(bytes))
+    }
+
+    fn restart(&self) -> bool {
+        let mut current = self.bridge.lock();
+        let Some(previous) = current.as_ref() else {
+            return false;
+        };
+        previous.finish();
+        let next = ByteStreamBridge::new();
+        self.loader.load_stream(next.clone());
+        *current = Some(next);
+        true
     }
 
     fn finish(&self) {
-        self.0.finish();
+        if let Some(bridge) = self.bridge.lock().as_ref() {
+            bridge.finish();
+        }
     }
 }
 
@@ -103,6 +142,9 @@ pub struct PlayerTile {
     mpv: Option<MpvPlayer>,
     mpv_error: Option<String>,
     stream: Option<StreamHandle>,
+    sink: Option<Arc<BridgeSink>>,
+    suspend_task: Option<Task<()>>,
+    feed_suspended: bool,
     telemetry: StreamTelemetry,
     stats: PlayerStats,
     current_frame: Option<Arc<RenderImage>>,
@@ -147,12 +189,7 @@ impl Focusable for PlayerTile {
 
 impl Drop for PlayerTile {
     fn drop(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.stop();
-        }
-        if let Some(mpv) = self.mpv.take() {
-            mpv.stop();
-        }
+        self.stop_stream_feed();
     }
 }
 
@@ -197,6 +234,9 @@ impl PlayerTile {
             mpv: None,
             mpv_error: None,
             stream: None,
+            sink: None,
+            suspend_task: None,
+            feed_suspended: false,
             telemetry: StreamTelemetry::default(),
             stats: PlayerStats {
                 muted: initial_muted,
@@ -339,17 +379,7 @@ impl PlayerTile {
         if self.quality_override.is_none()
             && let Some(ref stream) = self.stream
         {
-            let prefs = &UiPrefs::state(cx).player;
-            let desired = if focused {
-                prefs.preferred_quality.clone()
-            } else {
-                prefs
-                    .unfocused_quality
-                    .clone()
-                    .filter(|q| !q.is_empty())
-                    .unwrap_or_else(|| prefs.preferred_quality.clone())
-            };
-            stream.set_quality(desired);
+            stream.set_quality(self.desired_quality(cx));
         }
         cx.notify();
     }
@@ -379,31 +409,53 @@ impl PlayerTile {
         if should_pause {
             if !self.stats.paused {
                 self.auto_paused_hidden = true;
-                self.stats.paused = true;
-                if let Some(ref mpv) = self.mpv {
-                    mpv.set_paused(true);
-                }
-                cx.notify();
+                self.set_paused(true, cx);
             }
         } else if self.auto_paused_hidden {
             self.auto_paused_hidden = false;
-            self.stats.paused = false;
-            if let Some(ref mpv) = self.mpv {
-                mpv.set_paused(false);
-            }
-            cx.notify();
+            self.set_paused(false, cx);
         }
     }
 
     pub fn toggle_paused(&mut self, cx: &mut Context<Self>) {
         self.auto_paused_hidden = false;
-        let next = !self.stats.paused;
-        self.stats.paused = next;
-        if let Some(ref mpv) = self.mpv {
-            mpv.set_paused(next);
-        }
+        self.set_paused(!self.stats.paused, cx);
         self.bump_controls(cx);
+    }
+
+    fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.stats.paused = paused;
+        if let Some(ref mpv) = self.mpv {
+            mpv.set_paused(paused);
+        }
+        if paused {
+            self.schedule_feed_suspension(cx);
+        } else {
+            self.suspend_task = None;
+            if std::mem::take(&mut self.feed_suspended) {
+                self.reload_stream(cx);
+            }
+        }
         cx.notify();
+    }
+
+    fn schedule_feed_suspension(&mut self, cx: &mut Context<Self>) {
+        self.suspend_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSED_FEED_GRACE).await;
+            let _ = this.update(cx, |tile, _| {
+                tile.stop_stream_feed();
+                tile.feed_suspended = true;
+            });
+        }));
+    }
+
+    fn stop_stream_feed(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            sink.close();
+        }
+        if let Some(stream) = self.stream.take() {
+            stream.stop();
+        }
     }
 
     pub fn set_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
@@ -448,9 +500,7 @@ impl PlayerTile {
     }
 
     pub fn reload_stream(&mut self, cx: &mut Context<Self>) {
-        if let Some(stream) = self.stream.take() {
-            stream.stop();
-        }
+        self.stop_stream_feed();
         if let Some(ref mpv) = self.mpv {
             mpv.stop();
         }
@@ -492,12 +542,9 @@ impl PlayerTile {
     }
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
-        if let Some(stream) = self.stream.take() {
-            stream.stop();
-        }
-        if let Some(mpv) = self.mpv.take() {
-            mpv.stop();
-        }
+        self.stop_stream_feed();
+        self.suspend_task = None;
+        self.mpv = None;
         if let Some(img) = self.current_frame.take() {
             cx.drop_image(img, None);
         }
@@ -579,34 +626,52 @@ impl PlayerTile {
         }
     }
 
+    fn desired_quality(&self, cx: &App) -> String {
+        if let Some(quality) = &self.quality_override {
+            return quality.clone();
+        }
+        let prefs = &UiPrefs::state(cx).player;
+        prefs
+            .unfocused_quality
+            .as_ref()
+            .filter(|quality| !self.focused_tile && !quality.is_empty())
+            .unwrap_or(&prefs.preferred_quality)
+            .clone()
+    }
+
     fn start_stream_feed(&mut self, cx: &mut Context<Self>) {
         let Some(ref mpv) = self.mpv else {
             return;
         };
         let prefs = UiPrefs::state(cx).player.clone();
-        let preferred_quality = self.quality_override.clone().unwrap_or_else(|| {
-            if self.focused_tile {
-                prefs.preferred_quality.clone()
-            } else {
-                prefs
-                    .unfocused_quality
-                    .clone()
-                    .filter(|q| !q.is_empty())
-                    .unwrap_or_else(|| prefs.preferred_quality.clone())
-            }
-        });
-
-        let bridge = ByteStreamBridge::new();
-        mpv.load_stream(bridge.clone());
+        let sink = Arc::new(BridgeSink::new(mpv.stream_loader()));
+        self.sink = Some(sink.clone());
+        self.feed_suspended = false;
+        if self.stats.paused {
+            self.schedule_feed_suspension(cx);
+        }
 
         let mut stream_cfg = StreamConfig::new(self.login.clone());
-        stream_cfg.preferred_quality = preferred_quality;
         stream_cfg.low_latency = prefs.low_latency;
         stream_cfg.ad_filtering_enabled = prefs.ad_filtering_enabled;
         stream_cfg.proxy = prefs.proxy_config();
-        stream_cfg.web_auth_token = load_web_auth_token();
+        self.telemetry = StreamTelemetry {
+            low_latency: stream_cfg.low_latency,
+            using_proxy: stream_cfg.proxy.is_proxied(),
+            ..Default::default()
+        };
 
-        let sink = Arc::new(BridgeSink(bridge));
+        stream_cfg.web_auth_token = load_web_auth_token();
+        self.spawn_stream(stream_cfg, sink, cx);
+    }
+
+    fn spawn_stream(
+        &mut self,
+        mut stream_cfg: StreamConfig,
+        sink: Arc<BridgeSink>,
+        cx: &Context<Self>,
+    ) {
+        stream_cfg.preferred_quality = self.desired_quality(cx);
         match StreamHandle::spawn(&crate::runtime::handle(), stream_cfg, sink) {
             Ok(handle) => {
                 self.telemetry = handle.telemetry();

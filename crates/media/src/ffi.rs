@@ -327,128 +327,126 @@ fn candidate_paths() -> Vec<Candidate> {
 fn load_inner() -> Result<Arc<MpvLibrary>, String> {
     let mut last_err = String::from("no candidate library found");
     for candidate in candidate_paths() {
-        let lib = match unsafe { Library::new(&candidate.path) } {
-            Ok(lib) => lib,
-            Err(err) => {
-                last_err = format!("{}: {err}", candidate.path);
-                continue;
-            }
-        };
-
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                let loaded: libloading::Symbol<'_, $ty> =
-                    unsafe { lib.get($name) }.map_err(|err| {
-                        format!("{}: missing symbol {:?}: {err}", candidate.path, $name)
-                    })?;
-                *loaded
-            }};
+        match load_candidate(&candidate) {
+            Ok(library) => return Ok(Arc::new(library)),
+            Err(err) => last_err = err,
         }
+    }
+    Err(last_err)
+}
 
-        let mpv_client_api_version: unsafe extern "C" fn() -> c_ulong = sym!(
-            b"mpv_client_api_version\0",
-            unsafe extern "C" fn() -> c_ulong
-        );
-        let raw_version = unsafe { mpv_client_api_version() };
-        let api_version = (
-            ((raw_version >> 16) & 0xFFFF) as u32,
-            (raw_version & 0xFFFF) as u32,
-        );
+fn load_candidate(candidate: &Candidate) -> Result<MpvLibrary, String> {
+    let lib = unsafe { Library::new(&candidate.path) }
+        .map_err(|err| format!("{}: {err}", candidate.path))?;
 
-        let loaded = MpvLibrary {
-            source: candidate.path.clone(),
-            bundled: candidate.bundled,
-            api_version,
-            mpv_error_string: sym!(
-                b"mpv_error_string\0",
-                unsafe extern "C" fn(c_int) -> *const c_char
-            ),
-            mpv_free: sym!(b"mpv_free\0", unsafe extern "C" fn(*mut c_void)),
-            mpv_create: sym!(b"mpv_create\0", unsafe extern "C" fn() -> *mut MpvHandle),
-            mpv_initialize: sym!(
-                b"mpv_initialize\0",
-                unsafe extern "C" fn(*mut MpvHandle) -> c_int
-            ),
-            mpv_terminate_destroy: sym!(
-                b"mpv_terminate_destroy\0",
-                unsafe extern "C" fn(*mut MpvHandle)
-            ),
-            mpv_set_option_string: sym!(
-                b"mpv_set_option_string\0",
-                unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
-            ),
-            mpv_set_property: sym!(
-                b"mpv_set_property\0",
-                unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
-            ),
-            mpv_set_property_string: sym!(
-                b"mpv_set_property_string\0",
-                unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
-            ),
-            mpv_get_property: sym!(
-                b"mpv_get_property\0",
-                unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
-            ),
-            mpv_get_property_string: sym!(
-                b"mpv_get_property_string\0",
-                unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char
-            ),
-            mpv_observe_property: sym!(
-                b"mpv_observe_property\0",
-                unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int
-            ),
-            mpv_command: sym!(
-                b"mpv_command\0",
-                unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int
-            ),
-            mpv_wait_event: sym!(
-                b"mpv_wait_event\0",
-                unsafe extern "C" fn(*mut MpvHandle, c_double) -> *const MpvEvent
-            ),
-            mpv_wakeup: sym!(b"mpv_wakeup\0", unsafe extern "C" fn(*mut MpvHandle)),
-            mpv_stream_cb_add_ro: sym!(
-                b"mpv_stream_cb_add_ro\0",
-                unsafe extern "C" fn(
-                    *mut MpvHandle,
-                    *const c_char,
-                    *mut c_void,
-                    MpvStreamCbOpenRoFn,
-                ) -> c_int
-            ),
-            mpv_render_context_create: sym!(
-                b"mpv_render_context_create\0",
-                unsafe extern "C" fn(
-                    *mut *mut MpvRenderContext,
-                    *mut MpvHandle,
-                    *mut MpvRenderParam,
-                ) -> c_int
-            ),
-            mpv_render_context_set_update_callback: sym!(
-                b"mpv_render_context_set_update_callback\0",
-                unsafe extern "C" fn(*mut MpvRenderContext, Option<MpvRenderUpdateFn>, *mut c_void)
-            ),
-            mpv_render_context_update: sym!(
-                b"mpv_render_context_update\0",
-                unsafe extern "C" fn(*mut MpvRenderContext) -> u64
-            ),
-            mpv_render_context_render: sym!(
-                b"mpv_render_context_render\0",
-                unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int
-            ),
-            mpv_render_context_report_swap: sym!(
-                b"mpv_render_context_report_swap\0",
-                unsafe extern "C" fn(*mut MpvRenderContext)
-            ),
-            mpv_render_context_free: sym!(
-                b"mpv_render_context_free\0",
-                unsafe extern "C" fn(*mut MpvRenderContext)
-            ),
-            _lib: lib,
-        };
-        return Ok(Arc::new(loaded));
+    macro_rules! sym {
+        ($name:literal, $ty:ty) => {{
+            let loaded: libloading::Symbol<'_, $ty> = unsafe { lib.get($name) }
+                .map_err(|err| format!("{}: missing symbol {:?}: {err}", candidate.path, $name))?;
+            *loaded
+        }};
     }
 
-    Err(last_err)
+    let mpv_client_api_version: unsafe extern "C" fn() -> c_ulong = sym!(
+        b"mpv_client_api_version\0",
+        unsafe extern "C" fn() -> c_ulong
+    );
+    let raw_version = unsafe { mpv_client_api_version() };
+    let api_version = (
+        ((raw_version >> 16) & 0xFFFF) as u32,
+        (raw_version & 0xFFFF) as u32,
+    );
+
+    Ok(MpvLibrary {
+        source: candidate.path.clone(),
+        bundled: candidate.bundled,
+        api_version,
+        mpv_error_string: sym!(
+            b"mpv_error_string\0",
+            unsafe extern "C" fn(c_int) -> *const c_char
+        ),
+        mpv_free: sym!(b"mpv_free\0", unsafe extern "C" fn(*mut c_void)),
+        mpv_create: sym!(b"mpv_create\0", unsafe extern "C" fn() -> *mut MpvHandle),
+        mpv_initialize: sym!(
+            b"mpv_initialize\0",
+            unsafe extern "C" fn(*mut MpvHandle) -> c_int
+        ),
+        mpv_terminate_destroy: sym!(
+            b"mpv_terminate_destroy\0",
+            unsafe extern "C" fn(*mut MpvHandle)
+        ),
+        mpv_set_option_string: sym!(
+            b"mpv_set_option_string\0",
+            unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
+        ),
+        mpv_set_property: sym!(
+            b"mpv_set_property\0",
+            unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
+        ),
+        mpv_set_property_string: sym!(
+            b"mpv_set_property_string\0",
+            unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
+        ),
+        mpv_get_property: sym!(
+            b"mpv_get_property\0",
+            unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
+        ),
+        mpv_get_property_string: sym!(
+            b"mpv_get_property_string\0",
+            unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char
+        ),
+        mpv_observe_property: sym!(
+            b"mpv_observe_property\0",
+            unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int
+        ),
+        mpv_command: sym!(
+            b"mpv_command\0",
+            unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int
+        ),
+        mpv_wait_event: sym!(
+            b"mpv_wait_event\0",
+            unsafe extern "C" fn(*mut MpvHandle, c_double) -> *const MpvEvent
+        ),
+        mpv_wakeup: sym!(b"mpv_wakeup\0", unsafe extern "C" fn(*mut MpvHandle)),
+        mpv_stream_cb_add_ro: sym!(
+            b"mpv_stream_cb_add_ro\0",
+            unsafe extern "C" fn(
+                *mut MpvHandle,
+                *const c_char,
+                *mut c_void,
+                MpvStreamCbOpenRoFn,
+            ) -> c_int
+        ),
+        mpv_render_context_create: sym!(
+            b"mpv_render_context_create\0",
+            unsafe extern "C" fn(
+                *mut *mut MpvRenderContext,
+                *mut MpvHandle,
+                *mut MpvRenderParam,
+            ) -> c_int
+        ),
+        mpv_render_context_set_update_callback: sym!(
+            b"mpv_render_context_set_update_callback\0",
+            unsafe extern "C" fn(*mut MpvRenderContext, Option<MpvRenderUpdateFn>, *mut c_void)
+        ),
+        mpv_render_context_update: sym!(
+            b"mpv_render_context_update\0",
+            unsafe extern "C" fn(*mut MpvRenderContext) -> u64
+        ),
+        mpv_render_context_render: sym!(
+            b"mpv_render_context_render\0",
+            unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int
+        ),
+        mpv_render_context_report_swap: sym!(
+            b"mpv_render_context_report_swap\0",
+            unsafe extern "C" fn(*mut MpvRenderContext)
+        ),
+        mpv_render_context_free: sym!(
+            b"mpv_render_context_free\0",
+            unsafe extern "C" fn(*mut MpvRenderContext)
+        ),
+        _lib: lib,
+    })
 }
 
 pub fn cstring(value: &str) -> Result<CString, MediaError> {

@@ -4,7 +4,7 @@ pub mod stream_bridge;
 pub mod surface;
 
 pub use ffi::{MpvAvailability, availability, is_available};
-pub use player::{MpvPlayer, PlayerConfig, PlayerStats};
+pub use player::{MpvPlayer, PlayerConfig, PlayerStats, StreamLoader};
 pub use stream_bridge::ByteStreamBridge;
 pub use surface::{SoftwareSurface, VideoFrame, VideoSurface};
 

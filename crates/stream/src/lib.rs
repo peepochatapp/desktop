@@ -27,5 +27,11 @@ pub enum StreamError {
     #[error("playlist parse error: {0}")]
     PlaylistParse(String),
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
+}
+
+impl From<reqwest::Error> for StreamError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
