@@ -582,16 +582,8 @@ fn run_player_thread(
             if (flags & MPV_RENDER_UPDATE_FRAME) != 0 {
                 let visible = surface.is_visible();
                 let max_fps = surface.max_fps();
-                let should_skip = if !visible || max_fps == 0 {
-                    true
-                } else if max_fps < 60 {
-                    let min_interval = Duration::from_micros(950_000 / u64::from(max_fps));
-                    last_render.elapsed() < min_interval
-                } else {
-                    false
-                };
-
-                if should_skip {
+                let source_fps = stats.lock().fps;
+                if !visible || !is_frame_due(last_render.elapsed(), source_fps, max_fps) {
                     skip_frame(&lib, render_ctx);
                 } else {
                     let (w, h) = surface.target_size();
@@ -630,6 +622,18 @@ fn run_player_thread(
     }
 
     drop(instance);
+}
+
+fn is_frame_due(since_last_shown: Duration, source_fps: f64, max_fps: u32) -> bool {
+    if max_fps == 0 {
+        return false;
+    }
+    if max_fps >= 60 || source_fps < 1.0 {
+        return true;
+    }
+    // mpv hands over a frame once the previous one is on screen, so it is shown one source frame
+    // from now. The extra half frame absorbs jitter.
+    since_last_shown.as_secs_f64() + 1.5 / source_fps >= 1.0 / f64::from(max_fps)
 }
 
 fn clear_captions(stats: &Mutex<PlayerStats>) {
@@ -671,7 +675,7 @@ fn configure_mpv(
         ("cache-pause-initial", "yes"),
         ("cache-pause-wait", "0.8"),
         ("video-sync", "audio"),
-        ("video-timing-offset", "0"),
+        ("video-timing-offset", "0.05"),
         ("audio-pitch-correction", "yes"),
         ("framedrop", "vo"),
         ("sws-scaler", "fast-bilinear"),
@@ -683,6 +687,11 @@ fn configure_mpv(
 
     for (key, value) in options {
         let _ = set_option_str(lib, mpv, key, value);
+    }
+
+    if cfg!(target_os = "linux") {
+        // PulseAudio on a PipeWire server reports its delay in steps longer than a 60 fps frame.
+        let _ = set_option_str(lib, mpv, "autosync", "30");
     }
 
     if !config.audio_enabled {
@@ -890,7 +899,7 @@ fn render_sw_frame(
     let mut buffer = vec![0u8; stride * (height as usize)];
     let mut size: [c_int; 2] = [width as c_int, height as c_int];
     let mut stride_val: usize = stride;
-    let mut block: c_int = 0;
+    let mut block: c_int = 1;
 
     let fmt_ptr = if *use_bgra_format {
         c"bgra".as_ptr()
@@ -1094,6 +1103,31 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         panic!("expected libmpv to render at least one BGRA frame");
+    }
+
+    fn shown_per_second(source_fps: f64, max_fps: u32) -> usize {
+        let mut last_shown = -1.0;
+        let mut shown = 0;
+        for frame in 0..source_fps as u32 {
+            let displayed_at = f64::from(frame) / source_fps;
+            let received_at = displayed_at - 1.0 / source_fps;
+            let since_last = Duration::from_secs_f64((received_at - last_shown).max(0.0));
+            if is_frame_due(since_last, source_fps, max_fps) {
+                last_shown = displayed_at;
+                shown += 1;
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn frame_cap_keeps_an_even_share_of_frames() {
+        assert_eq!(shown_per_second(60.0, 60), 60);
+        assert_eq!(shown_per_second(60.0, 30), 30);
+        assert_eq!(shown_per_second(50.0, 30), 25);
+        assert_eq!(shown_per_second(30.0, 30), 30);
+        assert_eq!(shown_per_second(60.0, 0), 0);
+        assert!(is_frame_due(Duration::ZERO, 0.0, 30));
     }
 
     #[test]
