@@ -133,6 +133,7 @@ pub struct Workspace {
     fullscreen_login: Option<String>,
     player_tiles: HashMap<String, Entity<crate::player::PlayerTile>>,
     popout_windows: HashMap<String, AnyWindowHandle>,
+    opening_popouts: HashSet<String>,
     player_details: Option<Entity<crate::player::PlayerDetails>>,
     player_split_drag: Option<player::PlayerSplitResize>,
     player_area_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -166,6 +167,14 @@ impl Workspace {
             }),
             cx.observe_global::<crate::updates::Status>(|_, cx| cx.notify()),
             cx.observe_global::<crate::player::StreamPopouts>(|_, cx| cx.notify()),
+            cx.on_window_closed({
+                let workspace = cx.weak_entity();
+                move |cx, id| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.player_window_closed(id, cx);
+                    });
+                }
+            }),
             cx.observe(&session, |workspace, session, cx| {
                 let center = &session.read(cx).pings;
                 if center.entries(workspace.live_tab).rows.is_empty() {
@@ -230,6 +239,7 @@ impl Workspace {
             fullscreen_login: None,
             player_tiles: HashMap::new(),
             popout_windows: HashMap::new(),
+            opening_popouts: HashSet::new(),
             player_details: None,
             player_split_drag: None,
             player_area_bounds: Rc::default(),
@@ -337,8 +347,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let beside_player =
-            self.watch.view_active && self.watch.chat_login.as_deref() == Some(channel);
+        let beside_player = self.player_chat_login(cx).as_deref() == Some(channel);
         if beside_player {
             self.player_chat_hidden = false;
             self.close_menu(cx);
@@ -417,7 +426,7 @@ impl Workspace {
                 }
                 PaneEvent::Mention(token) => {
                     let login = pane.read(cx).login().to_owned();
-                    if !hotkeys::visible_logins(workspace.config(cx)).contains(&login) {
+                    if !workspace.displayed_logins(cx).contains(&login) {
                         workspace.show_channel(&login, cx);
                     }
                     workspace.pending_composer_focus = Some(login);

@@ -1,6 +1,6 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::{PlayerMode, PlayerMultiAudio};
@@ -91,6 +91,12 @@ fn unfocused_quality_label(pref: Option<&str>) -> &str {
         .unwrap_or("360p")
 }
 
+fn set_token_configured(configured: bool, cx: &mut App) {
+    UiPrefs::update(cx, |state| {
+        state.player.web_auth_token_configured = configured
+    });
+}
+
 impl Settings {
     pub(super) fn commit_player_proxy_url(&mut self, cx: &mut Context<Self>) {
         let value = self.player_proxy_url.read(cx).value().trim().to_owned();
@@ -106,48 +112,53 @@ impl Settings {
         if token.is_empty() {
             return;
         }
-        match save_web_auth_token(&token) {
-            Ok(()) => {
-                self.player_web_token.update(cx, |input, cx| {
-                    input.set_value(String::new(), window, cx);
-                });
-                UiPrefs::update(cx, |state| state.player.web_auth_token_configured = true);
-                self.notice(
-                    NoticeLevel::Success,
-                    "Saved Twitch web auth token to system keychain.",
-                    cx,
-                );
-                cx.notify();
+        let secrets = self.session.read(cx).secrets();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let saved = save_web_auth_token(&secrets, token).await;
+            if saved.is_ok() {
+                cx.update(|cx| set_token_configured(true, cx));
             }
-            Err(err) => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("Could not save token: {err}"),
-                    cx,
-                );
-            }
-        }
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |dialog, cx| match saved {
+                    Ok(()) => {
+                        dialog.player_web_token.update(cx, |input, cx| {
+                            input.set_value(String::new(), window, cx);
+                        });
+                        dialog.notice(NoticeLevel::Success, "Saved Twitch web auth token.", cx);
+                        cx.notify();
+                    }
+                    Err(err) => dialog.notice(
+                        NoticeLevel::Error,
+                        format!("Could not save token: {err}"),
+                        cx,
+                    ),
+                })
+            });
+        })
+        .detach();
     }
 
     pub(super) fn remove_player_web_token(&mut self, cx: &mut Context<Self>) {
-        match clear_web_auth_token() {
-            Ok(()) => {
-                UiPrefs::update(cx, |state| state.player.web_auth_token_configured = false);
-                self.notice(
-                    NoticeLevel::Success,
-                    "Removed Twitch web auth token from system keychain.",
-                    cx,
-                );
-                cx.notify();
+        let secrets = self.session.read(cx).secrets();
+        cx.spawn(async move |this, cx| {
+            let removed = clear_web_auth_token(&secrets).await;
+            if removed.is_ok() {
+                cx.update(|cx| set_token_configured(false, cx));
             }
-            Err(err) => {
-                self.notice(
+            let _ = this.update(cx, |dialog, cx| match removed {
+                Ok(()) => {
+                    dialog.notice(NoticeLevel::Success, "Removed Twitch web auth token.", cx);
+                    cx.notify();
+                }
+                Err(err) => dialog.notice(
                     NoticeLevel::Error,
                     format!("Could not remove token: {err}"),
                     cx,
-                );
-            }
-        }
+                ),
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_player(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -289,7 +300,7 @@ impl Settings {
                     prefs.low_latency,
                 )
                 .description(
-                    "Use Twitch prefetch segments and subtle 1.05× catch-up to stay close to the live edge.",
+                    "Use Twitch prefetch segments and subtle 1.04× catch-up to stay close to the live edge.",
                 )
                 .icon("zap")
                 .render(

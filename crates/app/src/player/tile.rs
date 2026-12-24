@@ -143,6 +143,7 @@ pub struct PlayerTile {
     mpv_error: Option<String>,
     stream: Option<StreamHandle>,
     sink: Option<Arc<BridgeSink>>,
+    feed_task: Option<Task<()>>,
     suspend_task: Option<Task<()>>,
     feed_suspended: bool,
     telemetry: StreamTelemetry,
@@ -235,6 +236,7 @@ impl PlayerTile {
             mpv_error: None,
             stream: None,
             sink: None,
+            feed_task: None,
             suspend_task: None,
             feed_suspended: false,
             telemetry: StreamTelemetry::default(),
@@ -332,6 +334,11 @@ impl PlayerTile {
     #[cfg(test)]
     pub(crate) fn is_paused(&self) -> bool {
         self.stats.paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_feed_suspended(&self) -> bool {
+        self.feed_suspended
     }
 
     #[cfg(test)]
@@ -450,6 +457,7 @@ impl PlayerTile {
     }
 
     fn stop_stream_feed(&mut self) {
+        self.feed_task = None;
         if let Some(sink) = self.sink.take() {
             sink.close();
         }
@@ -661,8 +669,18 @@ impl PlayerTile {
             ..Default::default()
         };
 
-        stream_cfg.web_auth_token = load_web_auth_token();
-        self.spawn_stream(stream_cfg, sink, cx);
+        if !prefs.web_auth_token_configured {
+            self.spawn_stream(stream_cfg, sink, cx);
+            return;
+        }
+        let secrets = self.session.read(cx).secrets();
+        self.feed_task = Some(cx.spawn(async move |this, cx| {
+            stream_cfg.web_auth_token = load_web_auth_token(&secrets).await;
+            let _ = this.update(cx, |tile, cx| {
+                tile.spawn_stream(stream_cfg, sink, cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn spawn_stream(
@@ -772,6 +790,10 @@ impl PlayerTile {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "space" | "k" => {
                 self.toggle_paused(cx);
@@ -797,11 +819,11 @@ impl PlayerTile {
                 self.reload_stream(cx);
                 cx.stop_propagation();
             }
-            "c" if self.stats.captions_available && !event.keystroke.modifiers.modified() => {
+            "c" if self.stats.captions_available && !modifiers.modified() => {
                 self.toggle_captions(cx);
                 cx.stop_propagation();
             }
-            "f" if !event.keystroke.modifiers.modified() => {
+            "f" if !modifiers.modified() => {
                 cx.emit(PlayerTileEvent::ToggleFullscreen(self.login.clone()));
                 cx.stop_propagation();
             }

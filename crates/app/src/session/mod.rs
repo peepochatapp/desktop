@@ -2439,6 +2439,10 @@ impl Session {
         })
     }
 
+    pub(crate) fn secrets(&self) -> Arc<SecretStore> {
+        self.secrets.clone()
+    }
+
     #[cfg(test)]
     pub fn cache_user(&mut self, user: TwitchUser) {
         self.user_cache.insert(user.login.clone(), Arc::new(user));
