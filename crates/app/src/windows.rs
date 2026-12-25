@@ -17,6 +17,7 @@ pub fn options(bounds: WindowBounds, minimum: Size<Pixels>) -> WindowOptions {
         window_min_size: Some(minimum),
         app_id: Some("lol.rcw.peepochat".into()),
         window_decorations: Some(WindowDecorations::Client),
+        inactive_frame_interval: None,
         ..TitleBar::window_options()
     }
 }
@@ -65,7 +66,7 @@ pub fn secondary_options(
 pub struct WindowFrame {
     title: SharedString,
     tooltips: Entity<TooltipLayer>,
-    _owner_release: Subscription,
+    _owner_release: Option<Subscription>,
 }
 
 impl WindowFrame {
@@ -75,13 +76,21 @@ impl WindowFrame {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        let owner_release =
+            cx.observe_release_in(owner, window, |_, window, _| window.remove_window());
+        Self {
+            _owner_release: Some(owner_release),
+            ..Self::standalone(title, window, cx)
+        }
+    }
+
+    pub fn standalone(title: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
         let title = title.into();
         window.set_window_title(&title);
         Self {
             title,
             tooltips: TooltipLayer::new(window, cx),
-            _owner_release: cx
-                .observe_release_in(owner, window, |_, window, _| window.remove_window()),
+            _owner_release: None,
         }
     }
 
@@ -103,16 +112,7 @@ impl WindowFrame {
         cx: &App,
     ) -> Div {
         let palette = *cx.palette();
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(palette.popover)
-            .text_color(palette.popover_foreground)
-            .font_family(UI_FONT_FAMILY)
-            .line_height(relative(1.5))
+        self.base(cx)
             .child(crate::ui::scroll::smooth_wheel())
             .child(
                 TitleBar::new()
@@ -138,6 +138,24 @@ impl WindowFrame {
                     .children(trailing),
             )
             .child(self.tooltips.clone())
+    }
+
+    pub fn render_fullscreen(&self, cx: &App) -> Div {
+        self.base(cx).child(self.tooltips.clone())
+    }
+
+    fn base(&self, cx: &App) -> Div {
+        let palette = *cx.palette();
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(palette.popover)
+            .text_color(palette.popover_foreground)
+            .font_family(UI_FONT_FAMILY)
+            .line_height(relative(1.5))
     }
 }
 
@@ -1007,7 +1025,9 @@ pub(crate) mod tests {
         main_view.simulate_keystrokes("ctrl-u");
         cx.run_until_parked();
         let handle = secondary(cx, main);
-        click(&mut main_view, "pane-chatters");
+        click(&mut main_view, "pane-options");
+        cx.run_until_parked();
+        click(&mut main_view, "pane-options-menu-0-0");
         cx.run_until_parked();
         assert_eq!(secondary(cx, main), handle);
         let mut view = VisualTestContext::from_window(handle, cx);

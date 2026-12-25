@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::link_previews::LinkPreviewSettings;
+use crate::player::PlayerPrefs;
 use crate::session::write_private_atomic;
 use crate::spellcheck::SpellcheckSettings;
 use crate::theme::{ColorScheme, ThemeMode};
@@ -43,6 +44,7 @@ pub struct UiState {
     pub link_previews: LinkPreviewSettings,
     pub file_uploader: UploaderSettings,
     pub spellcheck: SpellcheckSettings,
+    pub player: PlayerPrefs,
     pub close_to_tray: bool,
     pub tray_icon: TrayIconStyle,
 }
@@ -86,6 +88,7 @@ impl Default for UiState {
             link_previews: LinkPreviewSettings::default(),
             file_uploader: UploaderSettings::default(),
             spellcheck: SpellcheckSettings::default(),
+            player: PlayerPrefs::default(),
             close_to_tray: false,
             tray_icon: TrayIconStyle::Auto,
         }
@@ -230,6 +233,7 @@ mod tests {
                 enabled: false,
                 words: ["zorp".to_owned()].into(),
             },
+            player: PlayerPrefs::default(),
             close_to_tray: true,
             tray_icon: TrayIconStyle::Dark,
         };
@@ -257,6 +261,7 @@ mod tests {
         assert!(!partial.link_previews.enabled);
         assert_eq!(partial.file_uploader, UploaderSettings::default());
         assert_eq!(partial.spellcheck, SpellcheckSettings::default());
+        assert_eq!(partial.player, PlayerPrefs::default());
         assert!(!partial.close_to_tray);
         assert_eq!(partial.tray_icon, TrayIconStyle::Auto);
     }

@@ -171,7 +171,7 @@ impl Settings {
         cx.notify();
     }
 
-    fn select_button(
+    pub(super) fn select_button(
         &mut self,
         id: &'static str,
         kind: SelectKind,
@@ -248,6 +248,77 @@ impl Settings {
                             patch_config(&session, cx, |config| {
                                 config.chat.gif_message_appearance = value
                             })
+                        }),
+                        value == current,
+                    ));
+                }
+            }
+            SelectKind::PlayerMode => {
+                let current =
+                    (!UiPrefs::state(cx).player.open_in_popout).then_some(config.player.mode);
+                for (value, label) in super::player::PLAYER_MODE_OPTIONS {
+                    let session = self.session.clone();
+                    menu = menu.entry(MenuEntry::Checkbox(
+                        MenuItem::new(label, move |_, cx| {
+                            UiPrefs::update(cx, |state| {
+                                state.player.open_in_popout = value.is_none()
+                            });
+                            if let Some(mode) = value {
+                                patch_config(&session, cx, |config| config.player.mode = mode);
+                            }
+                        }),
+                        value == current,
+                    ));
+                }
+            }
+            SelectKind::PlayerMultiAudio => {
+                let current = config.player.multi_audio;
+                for (value, label) in super::player::MULTI_AUDIO_OPTIONS {
+                    let session = self.session.clone();
+                    menu = menu.entry(MenuEntry::Checkbox(
+                        MenuItem::new(label, move |_, cx| {
+                            patch_config(&session, cx, |config| config.player.multi_audio = value)
+                        }),
+                        value == current,
+                    ));
+                }
+            }
+            SelectKind::PlayerPreferredQuality => {
+                let current = UiPrefs::state(cx).player.preferred_quality.clone();
+                for (value, label) in super::player::QUALITY_OPTIONS {
+                    let selected = current.eq_ignore_ascii_case(value);
+                    let next = value.to_owned();
+                    menu = menu.entry(MenuEntry::Checkbox(
+                        MenuItem::new(label, move |_, cx| {
+                            UiPrefs::update(cx, |state| {
+                                state.player.preferred_quality = next.clone()
+                            });
+                        }),
+                        selected,
+                    ));
+                }
+            }
+            SelectKind::PlayerUnfocusedQuality => {
+                let current = UiPrefs::state(cx).player.unfocused_quality.clone();
+                for (value, label) in super::player::UNFOCUSED_QUALITY_OPTIONS {
+                    let selected = current.as_deref() == value;
+                    let next = value.map(str::to_owned);
+                    menu = menu.entry(MenuEntry::Checkbox(
+                        MenuItem::new(label, move |_, cx| {
+                            UiPrefs::update(cx, |state| {
+                                state.player.unfocused_quality = next.clone()
+                            });
+                        }),
+                        selected,
+                    ));
+                }
+            }
+            SelectKind::PlayerProxyMode => {
+                let current = UiPrefs::state(cx).player.proxy_mode;
+                for (value, label) in super::player::PROXY_MODE_OPTIONS {
+                    menu = menu.entry(MenuEntry::Checkbox(
+                        MenuItem::new(label, move |_, cx| {
+                            UiPrefs::update(cx, |state| state.player.proxy_mode = value);
                         }),
                         value == current,
                     ));

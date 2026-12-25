@@ -146,7 +146,7 @@ fn closed(cx: &mut App) {
     cx.set_activation_policy(ActivationPolicy::Accessory);
 }
 
-fn stays_open(cx: &App) -> bool {
+pub fn stays_open(cx: &App) -> bool {
     UiPrefs::state(cx).close_to_tray && Tray::available(cx)
 }
 
@@ -247,14 +247,21 @@ fn deliver_alert(session: &Entity<Session>, alert: &Alert, cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui_kit::{SystemNotificationResponse, TestAppContext, VisualTestContext};
     use peepochat_config::HighlightPingRule;
 
     use super::*;
     use crate::windows::tests::{click, push_chat, workspace};
 
-    fn close_to_tray(cx: &mut TestAppContext) {
+    pub(crate) fn main_workspace(cx: &App) -> Option<Entity<Workspace>> {
+        match &cx.global::<Background>().main {
+            MainWindow::Open(_, workspace) => workspace.upgrade(),
+            MainWindow::Closed | MainWindow::Opening(_) => None,
+        }
+    }
+
+    pub(crate) fn close_to_tray(cx: &mut TestAppContext) {
         cx.update(|cx| UiPrefs::update(cx, |state| state.close_to_tray = true));
         cx.update(|cx| Tray::set_available(true, cx));
     }

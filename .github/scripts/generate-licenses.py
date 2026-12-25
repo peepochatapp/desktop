@@ -10,6 +10,7 @@ CARGO_ABOUT_VERSION = "0.9.3"
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "crates/app"
 OUTPUT = APP / "assets/licenses.json"
+LIBMPV_MANIFEST = ROOT / ".github/libmpv/manifest.json"
 PLACEHOLDER = re.compile(r"<year>|<copyright holders>|<owner>")
 COPYRIGHT_LINE = re.compile(r"<year> (?:<copyright holders>|<owner>)")
 TEMPLATE_TAG = re.compile(r"<<[^>]*>>\s?")
@@ -85,6 +86,45 @@ def complete_text(id, text, crate):
     return completed
 
 
+def media_components(text_index):
+    manifest = json.loads(LIBMPV_MANIFEST.read_text(encoding="utf-8"))
+    release_repo = manifest["release_repo"]
+    release_tag = manifest["release_tag"]
+    source_release_url = f"https://github.com/{release_repo}/releases/tag/{release_tag}"
+    lgpl_notice = (
+        "Peepochat bundles an LGPL-2.1-or-later build of libmpv that is loaded dynamically at "
+        "runtime. You can substitute a compatible libmpv library by setting the "
+        "PEEPOCHAT_LIBMPV_PATH environment variable. Corresponding source archives and build "
+        f"scripts are published at {source_release_url}."
+    )
+    components = []
+    for entry in manifest["sources"]:
+        license_path = ROOT / entry["license_file"]
+        license_text = normalize(license_path.read_text(encoding="utf-8"))
+        component_texts = []
+        if "LGPL" in entry["license"]:
+            component_texts.append(text_index(lgpl_notice))
+        elif entry["name"] == "freetype":
+            component_texts.append(
+                text_index(
+                    "Portions of this software are copyright © 2024 The FreeType Project "
+                    "(www.freetype.org). All rights reserved."
+                )
+            )
+        component_texts.append(text_index(license_text))
+        components.append(
+            {
+                "name": entry["name"],
+                "version": entry["version"],
+                "url": entry["homepage"],
+                "licenses": [entry["license"]],
+                "texts": component_texts,
+            }
+        )
+    components.sort(key=lambda item: item["name"].lower())
+    return components
+
+
 def main():
     about = run_cargo_about()
     texts = []
@@ -124,6 +164,7 @@ def main():
             }
             for name, url, id, path in assets
         ],
+        "media": media_components(text_index),
         "crates": [
             {
                 "name": name,
@@ -140,7 +181,10 @@ def main():
     }
     payload = json.dumps(result, ensure_ascii=False, indent=1) + "\n"
     OUTPUT.write_text(payload, encoding="utf-8", newline="\n")
-    print(f"Wrote {len(result['crates'])} crates and {len(texts)} license texts to {OUTPUT.relative_to(ROOT)}")
+    print(
+        f"Wrote {len(result['media'])} media libraries, {len(result['crates'])} crates, "
+        f"and {len(texts)} license texts to {OUTPUT.relative_to(ROOT)}"
+    )
 
 
 if __name__ == "__main__":

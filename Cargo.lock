@@ -6071,7 +6071,9 @@ dependencies = [
  "peepochat-config",
  "peepochat-emotes",
  "peepochat-irc",
+ "peepochat-media",
  "peepochat-model",
+ "peepochat-stream",
  "peepochat-twitch",
  "pretty_assertions",
  "regex",
@@ -6157,11 +6159,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "peepochat-media"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "parking_lot 0.13.0",
+ "pretty_assertions",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "peepochat-model"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
+]
+
+[[package]]
+name = "peepochat-stream"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot 0.13.0",
+ "pretty_assertions",
+ "rand 0.10.5",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

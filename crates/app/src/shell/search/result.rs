@@ -10,7 +10,7 @@ use peepochat_config::active_split;
 use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{ChatMessage, TimelineEntry};
 
-use super::super::{hotkeys, sidebar::channel_label};
+use super::super::sidebar::channel_label;
 use super::{CachedBody, CachedEnv, Search};
 use crate::chat::pane::ChatPane;
 use crate::chat::row::{
@@ -131,7 +131,7 @@ impl Search {
             move |message: Arc<ChatMessage>, _: &mut Window, cx: &mut App| {
                 let _ = main.update(cx, |_, window, cx| {
                     let _ = owner.update(cx, |workspace, cx| {
-                        if !hotkeys::visible_logins(workspace.config(cx)).contains(&login) {
+                        if !workspace.displayed_logins(cx).contains(&login) {
                             workspace.show_channel(&login, cx);
                         }
                         let removable = active_split(workspace.config(cx)).is_some();

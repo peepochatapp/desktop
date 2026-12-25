@@ -12,6 +12,7 @@ mod download;
 mod images;
 mod instance;
 mod link_previews;
+mod player;
 mod runtime;
 #[cfg(test)]
 mod screenshots;

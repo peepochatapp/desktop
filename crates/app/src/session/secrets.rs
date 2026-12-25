@@ -279,7 +279,11 @@ impl SecretBackend {
                 all_ids.push(id.clone());
             }
         }
-        if let Ok(fallback) = self.read_fallback_map() {
+        let mut retained = BTreeMap::new();
+        if let Ok(mut fallback) = self.read_fallback_map() {
+            if let Some(token) = fallback.remove(WEB_PLAYER_TOKEN_KEY) {
+                retained.insert(WEB_PLAYER_TOKEN_KEY.to_owned(), token);
+            }
             for id in fallback.into_keys() {
                 if seen.insert(id.clone()) {
                     all_ids.push(id);
@@ -295,10 +299,8 @@ impl SecretBackend {
                 tracing::warn!(%error, account_id = %id, "failed to delete keychain entry");
             }
         }
-        if let Err(error) = fs::remove_file(self.fallback_path())
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, "failed to remove fallback secrets file");
+        if let Err(error) = self.write_fallback_map(&retained) {
+            tracing::warn!(%error, "failed to clear the fallback secrets file");
         }
         taken
     }
@@ -404,6 +406,8 @@ pub fn migrate_legacy_credentials(
 
     Ok(MigrationOutcome { migrated: true })
 }
+
+pub const WEB_PLAYER_TOKEN_KEY: &str = "player-web-auth-token";
 
 type SecretWork = Box<dyn FnOnce(&SecretBackend) + Send>;
 
@@ -599,6 +603,27 @@ mod tests {
         backend.delete("1").unwrap();
         assert_eq!(backend.get("1").unwrap(), None);
         assert!(!backend.fallback_path().exists());
+    }
+
+    #[test]
+    fn signing_out_keeps_the_player_token_out_of_account_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SecretBackend::new(Arc::new(FailingKeychain), dir.path().to_path_buf());
+        let secret = |token: &str| AccountSecrets {
+            access_token: token.into(),
+            refresh_token: None,
+        };
+        backend.set("1", &secret("account")).unwrap();
+        backend
+            .set(WEB_PLAYER_TOKEN_KEY, &secret("player"))
+            .unwrap();
+        let taken = backend.take_all_and_clear(&["1".into()]);
+        assert_eq!(taken, [("1".to_owned(), secret("account"))]);
+        assert_eq!(backend.get("1").unwrap(), None);
+        assert_eq!(
+            backend.get(WEB_PLAYER_TOKEN_KEY).unwrap(),
+            Some(secret("player"))
+        );
     }
 
     #[test]

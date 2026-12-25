@@ -27,7 +27,7 @@ use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
-const SIDEBAR_WIDTH: Pixels = px(70.);
+pub(super) const SIDEBAR_WIDTH: Pixels = px(70.);
 const TILE: Pixels = px(44.);
 const TILE_DURATION: Duration = Duration::from_millis(200);
 const INDICATOR_DURATION: Duration = Duration::from_millis(200);
@@ -520,6 +520,7 @@ impl Workspace {
             let session = self.session.read(cx);
             let config = session.config();
             let split_active = is_split_view_active(config);
+            let player_active = self.watch.view_active && !self.watch.is_empty();
             let active_login = active_channel_login(config);
             let active_split_id = config.layout.active_split_id.as_deref();
             let live_indicators = config.highlights.live_indicators_enabled;
@@ -542,7 +543,9 @@ impl Workspace {
                             && is_unread_indicator_enabled_for_channel(config, &channel.login);
                         SidebarRow {
                             key,
-                            active: !split_active && channel.login == active_login,
+                            active: !player_active
+                                && !split_active
+                                && channel.login == active_login,
                             unread,
                             ping,
                             live,
@@ -576,7 +579,9 @@ impl Workspace {
                             unread && is_unread_indicator_enabled_for_split(config, &split.id);
                         SidebarRow {
                             key,
-                            active: split_active && active_split_id == Some(split.id.as_str()),
+                            active: !player_active
+                                && split_active
+                                && active_split_id == Some(split.id.as_str()),
                             unread,
                             ping,
                             live,
@@ -775,6 +780,7 @@ impl Workspace {
             )
             .child(lucide("plus").size(px(20.)).text_color(palette.foreground));
 
+        let player_section = self.render_sidebar_players(window, cx);
         let scroll = crate::ui::scroll::scroll_handle("sidebar-scroll", window, cx);
         div()
             .w(SIDEBAR_WIDTH)
@@ -786,6 +792,7 @@ impl Workspace {
             .border_color(palette.sidebar_border)
             .bg(palette.sidebar)
             .text_color(palette.sidebar_foreground)
+            .children(player_section)
             .child(
                 div()
                     .relative()
@@ -862,6 +869,7 @@ impl Workspace {
     }
 
     pub(super) fn select_sidebar_entry(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.hide_player(cx);
         if let Some(split_id) = key.strip_prefix(SPLIT_ORDER_PREFIX) {
             let split_id = split_id.to_owned();
             self.update_config(cx, |config| ops::select_split(config, &split_id));
@@ -959,6 +967,7 @@ impl Workspace {
                         });
                     }
                 };
+                let player_active = self.watch.view_active && !self.watch.is_empty();
                 let split_view = is_split_view_active(&config);
                 let active_login = active_channel_login(&config);
                 let in_active_split = peepochat_config::active_split(&config)
@@ -966,6 +975,7 @@ impl Workspace {
                 let can_add_to_split = split_view && !in_active_split;
                 let can_split = can_add_to_split
                     || (!split_view && !active_login.is_empty() && &active_login != login);
+                let split_disabled = player_active;
 
                 let mark = {
                     let weak = weak.clone();
@@ -1020,33 +1030,50 @@ impl Workspace {
                         });
                     }
                 };
-                let mut menu = Menu::new("channel-menu", dismiss)
+                let watch = {
+                    let weak = weak.clone();
+                    let login = login.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let login = login.clone();
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.open_player(&login, window, cx);
+                        });
+                    }
+                };
+                let watching = self.is_watching(login, cx);
+                let mut actions = Vec::new();
+                if can_split || split_disabled {
+                    actions.push(
+                        MenuItem::new(
+                            if can_add_to_split {
+                                "Add to Split"
+                            } else {
+                                "Split"
+                            },
+                            split,
+                        )
+                        .icon(if can_add_to_split {
+                            "circle-plus"
+                        } else {
+                            "columns-2"
+                        })
+                        .disabled(split_disabled),
+                    );
+                }
+                actions.push(
+                    MenuItem::new(if watching { "Go to stream" } else { "Watch" }, watch)
+                        .icon("play"),
+                );
+                let menu = Menu::new("channel-menu", dismiss)
                     .phase(phase)
                     .entry(
                         MenuItem::new("Mark as read", mark)
                             .icon("check-check")
                             .disabled(!has_news(login)),
                     )
+                    .separator()
+                    .entry(MenuEntry::Actions(actions))
                     .separator();
-                if can_split {
-                    menu = menu
-                        .entry(
-                            MenuItem::new(
-                                if can_add_to_split {
-                                    "Add to Split"
-                                } else {
-                                    "Split"
-                                },
-                                split,
-                            )
-                            .icon(if can_add_to_split {
-                                "circle-plus"
-                            } else {
-                                "columns-2"
-                            }),
-                        )
-                        .separator();
-                }
                 let mut remove = MenuItem::new(format!("Remove {label}"), remove)
                     .icon("trash")
                     .destructive();
@@ -1153,8 +1180,19 @@ impl Workspace {
                         });
                     }
                 };
+                let watch_all = {
+                    let weak = weak.clone();
+                    let logins = split.channels.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let logins = logins.clone();
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.open_split_players(&logins, window, cx);
+                        });
+                    }
+                };
                 let menu = Menu::new("split-menu", dismiss)
                     .phase(phase)
+                    .entry(MenuItem::new("Watch all streams", watch_all).icon("play"))
                     .entry(
                         MenuItem::new("Mark as read", mark)
                             .icon("check-check")
@@ -1180,7 +1218,261 @@ impl Workspace {
                     .render(cx);
                 Some(popup_at(*position, Anchor::TopLeft, menu))
             }
+            WorkspaceMenu::Player { login, position } => {
+                let mut menu = Menu::new("player-sidebar-menu", dismiss).phase(phase);
+                if let Some(target) = login {
+                    let close_one = {
+                        let weak = weak.clone();
+                        let target = target.clone();
+                        move |_: &mut Window, cx: &mut App| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                workspace.close_player(&target, cx);
+                            });
+                        }
+                    };
+                    let popout = {
+                        let weak = weak.clone();
+                        let target = target.clone();
+                        move |window: &mut Window, cx: &mut App| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                workspace.popout_player(&target, window, cx);
+                            });
+                        }
+                    };
+                    menu = menu
+                        .entry(MenuItem::new("Pop out stream", popout).icon("picture-in-picture-2"))
+                        .entry(
+                            MenuItem::new(format!("Close {target}"), close_one)
+                                .icon("x")
+                                .destructive(),
+                        );
+                } else {
+                    for instance in &self.watch.instances {
+                        let target = instance.login.clone();
+                        let close_one = {
+                            let weak = weak.clone();
+                            let target = target.clone();
+                            move |_: &mut Window, cx: &mut App| {
+                                let _ = weak.update(cx, |workspace, cx| {
+                                    workspace.close_player(&target, cx);
+                                });
+                            }
+                        };
+                        menu = menu
+                            .entry(MenuItem::new(format!("Close {target}"), close_one).icon("x"));
+                    }
+                }
+                let close_all = {
+                    let weak = weak.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| workspace.close_all_players(cx));
+                    }
+                };
+                let open_settings = {
+                    let weak = weak.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.open_settings_page(
+                                crate::settings::SettingsPage::Player,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                };
+                let menu = menu
+                    .separator()
+                    .entry(MenuItem::new("Player settings", open_settings).icon("settings"))
+                    .entry(
+                        MenuItem::new("Close all streams", close_all)
+                            .icon("trash")
+                            .destructive(),
+                    )
+                    .render(cx);
+                Some(popup_at(*position, Anchor::TopLeft, menu))
+            }
         }
+    }
+
+    fn render_sidebar_players(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.watch.is_empty() {
+            return None;
+        }
+        let palette = *cx.palette();
+        let (multi, avatar_map): (bool, std::collections::HashMap<String, Option<String>>) = {
+            let config = self.config(cx);
+            let multi = config.player.mode == peepochat_config::PlayerMode::Multi;
+            let map = config
+                .twitch
+                .channels
+                .iter()
+                .map(|c| (c.login.clone(), c.profile_image_url.clone()))
+                .collect();
+            (multi, map)
+        };
+        let avatar_of = |login: &str| avatar_map.get(login).cloned().flatten();
+
+        let mut tiles: Vec<AnyElement> = Vec::new();
+        if multi {
+            let avatars: Vec<(String, Option<String>)> = self
+                .watch
+                .instances
+                .iter()
+                .map(|i| (i.login.clone(), avatar_of(&i.login)))
+                .collect();
+            let active = self.watch.view_active;
+            let tooltip_text = if self.watch.instances.len() == 1 {
+                format!("Watching {}", self.watch.instances[0].login)
+            } else {
+                format!("Watching {} streams", self.watch.instances.len())
+            };
+            tiles.push(self.render_player_sidebar_tile(
+                "player-multi",
+                None,
+                &avatars,
+                active,
+                tooltip_text,
+                window,
+                cx,
+            ));
+        } else {
+            for instance in &self.watch.instances {
+                let active = self.watch.view_active
+                    && self.watch.focused_login.as_deref() == Some(instance.login.as_str());
+                let avatars = vec![(instance.login.clone(), avatar_of(&instance.login))];
+                tiles.push(self.render_player_sidebar_tile(
+                    &format!("player-{}", instance.login),
+                    Some(instance.login.clone()),
+                    &avatars,
+                    active,
+                    format!("Watching {}", instance.login),
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(ROW_GAP)
+                .pt(px(LIST_PADDING))
+                .pb_2()
+                .children(tiles)
+                .child(div().w(px(32.)).h_px().bg(palette.sidebar_border))
+                .into_any_element(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_player_sidebar_tile(
+        &self,
+        key: &str,
+        login: Option<String>,
+        avatars: &[(String, Option<String>)],
+        active: bool,
+        tooltip_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let row_hover = motion::hover(
+            ElementId::Name(format!("sidebar-row-{key}").into()),
+            motion::colors(),
+            window,
+            cx,
+        );
+        let tile_hover = motion::hover(
+            ElementId::Name(format!("sidebar-tile-hover-{key}").into()),
+            motion::colors(),
+            window,
+            cx,
+        );
+        let row_hovered = row_hover.hovered(cx);
+        let tile_hovered = tile_hover.hovered(cx);
+        let tile_policy = || motion::cubic_bezier(TILE_DURATION, 0.3, 0.7, 0.4, 1.);
+        let radius = px(motion::value(
+            SharedString::from(format!("sidebar-radius-{key}")),
+            if active {
+                15.2
+            } else if tile_hovered {
+                18.4
+            } else {
+                22.
+            },
+            tile_policy(),
+            window,
+            cx,
+        ));
+        let indicator = IndicatorShape::target(active, false, row_hovered)
+            .animate(key, window, cx)
+            .render(&palette);
+        let click_login = login.clone();
+        let menu_login = login;
+        let play_badge = div()
+            .absolute()
+            .right(px(-2.))
+            .bottom(px(-2.))
+            .size(px(18.))
+            .rounded_full()
+            .border_2()
+            .border_color(palette.sidebar)
+            .bg(palette.primary)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                lucide("play")
+                    .size(px(10.))
+                    .text_color(palette.primary_foreground),
+            );
+
+        div()
+            .id(SharedString::from(format!("sidebar-{key}")))
+            .relative()
+            .h(TILE)
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_hover(row_hover.listener())
+            .child(indicator)
+            .child(
+                div()
+                    .id(SharedString::from(format!("sidebar-tile-{key}")))
+                    .cursor_pointer()
+                    .on_hover(tile_hover.listener())
+                    .app_tooltip(Tooltip::text(tooltip_text).placement(Placement::Right))
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        workspace.show_player(click_login.as_deref(), cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
+                            workspace.set_menu(
+                                Some(WorkspaceMenu::Player {
+                                    login: menu_login.clone(),
+                                    position: event.position,
+                                }),
+                                cx,
+                            );
+                        }),
+                    )
+                    .relative()
+                    .size(TILE)
+                    .rounded(radius)
+                    .bg(palette.secondary)
+                    .child(tile_content(avatars, radius, &palette))
+                    .child(play_badge),
+            )
+            .into_any_element()
     }
 }
 

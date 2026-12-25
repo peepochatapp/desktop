@@ -7,7 +7,7 @@ mod picker;
 pub mod pings;
 mod room;
 mod roster;
-mod secrets;
+pub(crate) mod secrets;
 mod seventv;
 
 use std::collections::{HashMap, HashSet};
@@ -2437,6 +2437,15 @@ impl Session {
                 }
             });
         })
+    }
+
+    pub(crate) fn secrets(&self) -> Arc<SecretStore> {
+        self.secrets.clone()
+    }
+
+    #[cfg(test)]
+    pub fn cache_user(&mut self, user: TwitchUser) {
+        self.user_cache.insert(user.login.clone(), Arc::new(user));
     }
 
     pub fn fetch_user(

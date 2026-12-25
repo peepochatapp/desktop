@@ -416,7 +416,7 @@ impl Workspace {
                         workspace.update_config(cx, |config| ops::remove_channel(config, &login));
                         if focused {
                             workspace.pending_composer_focus =
-                                visible_logins(workspace.config(cx)).into_iter().next();
+                                workspace.displayed_logins(cx).into_iter().next();
                         }
                     }
                 }))
@@ -467,7 +467,7 @@ impl Workspace {
     }
 
     fn visible_panes(&self, cx: &App) -> Vec<(String, Entity<ChatPane>)> {
-        visible_logins(self.config(cx))
+        self.displayed_logins(cx)
             .into_iter()
             .filter_map(|login| {
                 let pane = self.panes.get(&login)?.clone();
@@ -529,7 +529,7 @@ impl Workspace {
         if self.dialog.is_some() {
             return;
         }
-        let logins = visible_logins(self.config(cx));
+        let logins = self.displayed_logins(cx);
         self.session.update(cx, |session, cx| {
             for login in &logins {
                 session.reload_room_emotes(login, cx);

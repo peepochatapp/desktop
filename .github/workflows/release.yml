@@ -231,6 +231,23 @@ jobs:
         if: needs.plan.outputs.channel == 'nightly'
         run: cp crates/app/packaging/icons/nightly/{icon.ico,icon.icns,512x512.png} crates/app/packaging/icons/
 
+      - name: Fetch prebuilt LGPL libmpv
+        run: .github/scripts/fetch-libmpv.sh --platform "$PLATFORM"
+
+      - name: Verify bundled libmpv is staged
+        run: |
+          case "$PLATFORM" in
+            windows-*) expected="crates/app/packaging/libmpv/libmpv-2.dll" ;;
+            macos-*) expected="crates/app/packaging/libmpv/libmpv.2.dylib" ;;
+            linux-*) expected="crates/app/packaging/libmpv/libmpv.so.2" ;;
+          esac
+          if [[ ! -s "$expected" ]]; then
+            echo "::error::Expected bundled $expected to be staged before packaging."
+            ls -la crates/app/packaging/libmpv || true
+            exit 1
+          fi
+          ls -lh "$expected"
+
       - name: Package
         run: |
           case "$PLATFORM" in

@@ -2,6 +2,7 @@ mod account_menu;
 pub(crate) mod hints;
 pub mod hotkeys;
 mod notifications;
+mod player;
 mod search;
 mod sidebar;
 mod split;
@@ -23,7 +24,7 @@ use gpui_kit::{
 use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
 
-use crate::chat::pane::{ChatPane, PaneEvent};
+use crate::chat::pane::{ChatPane, PaneEvent, PlayerPaneHeader};
 use crate::dialogs::add_channel::AddChannelDialog;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
@@ -44,6 +45,10 @@ pub enum WorkspaceMenu {
     },
     Split {
         split_id: String,
+        position: Point<Pixels>,
+    },
+    Player {
+        login: Option<String>,
         position: Point<Pixels>,
     },
     Account,
@@ -121,6 +126,20 @@ pub struct Workspace {
     sidebar_generation: u64,
     watched_rooms: HashMap<String, sidebar::WatchedRoom>,
     geometry: Rc<RefCell<Geometry>>,
+    watch: crate::player::WatchState,
+    theater_mode: bool,
+    player_chat_hidden: bool,
+    player_fullscreen: crate::player::Fullscreen,
+    fullscreen_login: Option<String>,
+    player_tiles: HashMap<String, Entity<crate::player::PlayerTile>>,
+    popout_windows: HashMap<String, AnyWindowHandle>,
+    opening_popouts: HashSet<String>,
+    player_details: Option<Entity<crate::player::PlayerDetails>>,
+    player_split_drag: Option<player::PlayerSplitResize>,
+    player_area_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    player_tile_resize: Option<player::PlayerTileResize>,
+    player_tile_drag: Option<player::PlayerTileDrag>,
+    player_geometry: Rc<RefCell<Geometry>>,
     toasts: Entity<ToastLayer>,
     hints: hints::ShortcutHints,
     bounds_task: Option<Task<()>>,
@@ -147,6 +166,15 @@ impl Workspace {
                 }
             }),
             cx.observe_global::<crate::updates::Status>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::player::StreamPopouts>(|_, cx| cx.notify()),
+            cx.on_window_closed({
+                let workspace = cx.weak_entity();
+                move |cx, id| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.player_window_closed(id, cx);
+                    });
+                }
+            }),
             cx.observe(&session, |workspace, session, cx| {
                 let center = &session.read(cx).pings;
                 if center.entries(workspace.live_tab).rows.is_empty() {
@@ -163,6 +191,7 @@ impl Workspace {
                     }
                     SessionEvent::ConfigChanged => {
                         workspace.prune_panes(cx);
+                        workspace.sync_player_visibility(cx);
                         cx.notify();
                     }
                     SessionEvent::AuthChanged => cx.notify(),
@@ -179,7 +208,8 @@ impl Workspace {
                 workspace.schedule_bounds_save(window, cx)
             }),
         ];
-        Self {
+        cx.on_release(Self::detach_popouts).detach();
+        let mut workspace = Self {
             title: String::new(),
             session,
             panes: HashMap::new(),
@@ -202,6 +232,20 @@ impl Workspace {
             sidebar_generation: 0,
             watched_rooms: HashMap::new(),
             geometry: Rc::default(),
+            watch: crate::player::WatchState::default(),
+            theater_mode: false,
+            player_chat_hidden: false,
+            player_fullscreen: Default::default(),
+            fullscreen_login: None,
+            player_tiles: HashMap::new(),
+            popout_windows: HashMap::new(),
+            opening_popouts: HashSet::new(),
+            player_details: None,
+            player_split_drag: None,
+            player_area_bounds: Rc::default(),
+            player_tile_resize: None,
+            player_tile_drag: None,
+            player_geometry: Rc::default(),
             toasts: cx.new(ToastLayer::workspace),
             hints: Default::default(),
             bounds_task: None,
@@ -212,7 +256,9 @@ impl Workspace {
             logo_bounds: Rc::default(),
             tooltips: TooltipLayer::new(window, cx),
             _subscriptions: subscriptions,
-        }
+        };
+        workspace.adopt_popouts(window, cx);
+        workspace
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -246,6 +292,9 @@ impl Workspace {
     }
 
     fn schedule_bounds_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player_fullscreen.controls_window() {
+            return;
+        }
         let (bounds, maximized) = match window.window_bounds() {
             WindowBounds::Windowed(bounds) => (bounds, false),
             WindowBounds::Maximized(bounds) => (bounds, true),
@@ -278,6 +327,7 @@ impl Workspace {
     }
 
     fn show_channel(&mut self, channel: &str, cx: &mut Context<Self>) {
+        self.hide_player(cx);
         self.update_config(cx, |config| {
             if let Some(split) =
                 peepochat_config::find_split_containing_channel(&config.layout.splits, channel)
@@ -297,11 +347,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if hotkeys::visible_logins(self.config(cx))
+        let beside_player = self.player_chat_login(cx).as_deref() == Some(channel);
+        if beside_player {
+            self.player_chat_hidden = false;
+            self.close_menu(cx);
+        } else if hotkeys::visible_logins(self.config(cx))
             .iter()
             .any(|login| login == channel)
         {
             self.close_menu(cx);
+            self.hide_player(cx);
         } else {
             self.show_channel(channel, cx);
         }
@@ -331,15 +386,36 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ChatPane>> {
+        let default_header = PlayerPaneHeader {
+            chat_switcher: Vec::new(),
+            can_watch: true,
+            is_watching: self.is_watching(login, cx),
+            close_player: false,
+        };
+        self.pane_with_header(login, removable, default_header, window, cx)
+    }
+
+    pub(super) fn pane_with_header(
+        &mut self,
+        login: &str,
+        removable: bool,
+        player_header: PlayerPaneHeader,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatPane>> {
         if let Some(pane) = self.panes.get(login) {
             let pane = pane.clone();
-            pane.update(cx, |pane, cx| pane.set_removable(removable, cx));
+            pane.update(cx, |pane, cx| {
+                pane.set_removable(removable, cx);
+                pane.set_player_header(player_header, cx);
+            });
             return Some(pane);
         }
         let room = self.session.read(cx).room(login)?;
         let session = self.session.clone();
         let login_owned = login.to_owned();
         let pane = cx.new(|cx| ChatPane::new(login_owned, session, room, removable, window, cx));
+        pane.update(cx, |pane, cx| pane.set_player_header(player_header, cx));
         cx.subscribe_in(
             &pane,
             window,
@@ -350,7 +426,7 @@ impl Workspace {
                 }
                 PaneEvent::Mention(token) => {
                     let login = pane.read(cx).login().to_owned();
-                    if !hotkeys::visible_logins(workspace.config(cx)).contains(&login) {
+                    if !workspace.displayed_logins(cx).contains(&login) {
                         workspace.show_channel(&login, cx);
                     }
                     workspace.pending_composer_focus = Some(login);
@@ -366,6 +442,16 @@ impl Workspace {
                 PaneEvent::HeaderPressed(position) => {
                     let login = pane.read(cx).login().to_owned();
                     workspace.begin_pane_drag(login, *position, cx);
+                }
+                PaneEvent::WatchStream(login) => {
+                    workspace.open_player(login, window, cx);
+                }
+                PaneEvent::SwitchChat(login) => {
+                    workspace.switch_player_chat(login, cx);
+                }
+                PaneEvent::ClosePlayer => {
+                    let login = pane.read(cx).login().to_owned();
+                    workspace.close_player(&login, cx);
                 }
             },
         )
@@ -394,9 +480,16 @@ impl Workspace {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            if self.resize.is_some() || self.pane_drag.is_some() || self.sidebar_drag.is_some() {
+            if self.resize.is_some()
+                || self.pane_drag.is_some()
+                || self.sidebar_drag.is_some()
+                || self.has_active_player_interaction()
+            {
                 self.finish_interaction(cx);
             }
+            return;
+        }
+        if self.update_player_interactions(event.position, cx) {
             return;
         }
         if self.resize.is_some() {
@@ -416,6 +509,7 @@ impl Workspace {
     }
 
     fn finish_interaction(&mut self, cx: &mut Context<Self>) {
+        self.finish_player_interactions(cx);
         self.finish_sidebar_drag(cx);
         if let Some(resize) = self.resize.take() {
             if resize.preview != resize.start_sizes {
@@ -633,6 +727,9 @@ impl Workspace {
     }
 
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.watch.view_active && !self.watch.is_empty() {
+            return self.render_player_workspace(window, cx);
+        }
         let palette = *cx.palette();
         enum MainTarget {
             Empty,
@@ -781,7 +878,11 @@ impl Render for Workspace {
         let palette = *cx.palette();
         self.geometry.borrow_mut().panes.clear();
         self.geometry.borrow_mut().containers.clear();
+        let fullscreen = self.sync_player_fullscreen(window, cx);
         let full_notifications = self.notifications_fill_window(window);
+        let fullscreen = fullscreen
+            .filter(|_| !full_notifications)
+            .map(|login| self.render_fullscreen_player(&login, window, cx));
         let reveal = motion::value(
             "workspace-main-reveal",
             if full_notifications { 0. } else { 1. },
@@ -789,7 +890,9 @@ impl Render for Workspace {
             window,
             cx,
         );
-        let main = if full_notifications {
+        let main = if fullscreen.is_some() {
+            None
+        } else if full_notifications {
             self.sync_visible_rooms(&[], cx);
             if !self.focus.is_focused(window) {
                 self.focus_return = window.focused(cx);
@@ -803,8 +906,7 @@ impl Render for Workspace {
         let chat = main.map(|main| {
             self.apply_pending_focus(window, cx);
             self.track_focused_pane(window, cx);
-            let sidebar = self
-                .sidebar_visible
+            let sidebar = (self.sidebar_visible && !self.is_theater_active())
                 .then(|| self.render_sidebar(window, cx));
             div()
                 .flex()
@@ -827,11 +929,15 @@ impl Render for Workspace {
                 )
         });
         self.sync_pane_hints(window, cx);
-        let title_bar = self.render_title_bar(window, cx);
+        let title_bar = fullscreen
+            .is_none()
+            .then(|| self.render_title_bar(window, cx));
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(window, cx);
         let chip = self.render_drag_chip(cx);
-        let cursor = if let Some(resize) = &self.resize {
+        let cursor = if let Some(cursor) = self.active_player_cursor() {
+            Some(cursor)
+        } else if let Some(resize) = &self.resize {
             Some(if resize.row {
                 gpui_kit::CursorStyle::ResizeLeftRight
             } else {
@@ -876,8 +982,9 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(crate::ui::scroll::smooth_wheel())
-            .child(title_bar)
+            .children(title_bar)
             .children(chat)
+            .children(fullscreen)
             .children(dialog.map(|dialog| deferred(dialog).with_priority(layers::DIALOG)))
             .children(menu)
             .child(self.toasts.clone())

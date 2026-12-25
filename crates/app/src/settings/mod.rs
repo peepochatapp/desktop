@@ -6,6 +6,7 @@ mod file_uploader;
 mod keybindings;
 mod link_previews;
 mod notifications;
+mod player;
 mod system;
 mod users;
 pub(crate) mod widgets;
@@ -48,6 +49,7 @@ pub enum SettingsPage {
     #[default]
     Appearance,
     Chat,
+    Player,
     Users,
     Notifications,
     LinkPreviews,
@@ -58,10 +60,11 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 10] = [
+    const ALL: [SettingsPage; 11] = [
         SettingsPage::Accounts,
         SettingsPage::Appearance,
         SettingsPage::Chat,
+        SettingsPage::Player,
         SettingsPage::Users,
         SettingsPage::Notifications,
         SettingsPage::System,
@@ -76,6 +79,7 @@ impl SettingsPage {
             SettingsPage::Accounts => "Accounts",
             SettingsPage::Appearance => "Appearance",
             SettingsPage::Chat => "Chat",
+            SettingsPage::Player => "Player",
             SettingsPage::Users => "Users",
             SettingsPage::Notifications => "Notifications",
             SettingsPage::LinkPreviews => "Link Previews",
@@ -91,6 +95,7 @@ impl SettingsPage {
             SettingsPage::Accounts
             | SettingsPage::Appearance
             | SettingsPage::Chat
+            | SettingsPage::Player
             | SettingsPage::Users
             | SettingsPage::Notifications => "Preferences",
             SettingsPage::LinkPreviews | SettingsPage::FileUploader => "Tools",
@@ -103,6 +108,7 @@ impl SettingsPage {
             SettingsPage::Accounts => "user-cog",
             SettingsPage::Appearance => "paintbrush",
             SettingsPage::Chat => "message-square",
+            SettingsPage::Player => "play",
             SettingsPage::Users => "users",
             SettingsPage::Notifications => "bell",
             SettingsPage::LinkPreviews => "link-2",
@@ -120,6 +126,9 @@ impl SettingsPage {
             }
             SettingsPage::Appearance => "Theme, colors, and the overall look of the client.",
             SettingsPage::Chat => "How chat panes behave and what appears in them.",
+            SettingsPage::Player => {
+                "Native video playback, low-latency tuning, ad filtering, and stream proxy options."
+            }
             SettingsPage::Users => {
                 "Nicknames for specific chatters. Nicknames only change what you see; mentions appear normally for everyone else."
             }
@@ -138,6 +147,11 @@ enum SelectKind {
     DeletedMessages,
     GifMessages,
     ChatModesVisibility,
+    PlayerMode,
+    PlayerMultiAudio,
+    PlayerPreferredQuality,
+    PlayerUnfocusedQuality,
+    PlayerProxyMode,
 }
 
 struct OpenSelect {
@@ -193,6 +207,8 @@ pub struct Settings {
     nickname_edit: Option<NicknameEdit>,
     new_link_site: Entity<InputState>,
     link_site_edit: Option<LinkSiteEdit>,
+    player_proxy_url: Entity<InputState>,
+    player_web_token: Entity<InputState>,
     uploader: file_uploader::UploaderForm,
     new_ping: Entity<InputState>,
     ping_inputs: HashMap<String, PingInput>,
@@ -285,6 +301,19 @@ impl Settings {
         let new_ping = cx.new(|cx| InputState::new(window, cx).placeholder("Keyword or RegEx"));
 
         let new_link_site = cx.new(|cx| InputState::new(window, cx).placeholder("example.com"));
+        let initial_proxy_url = UiPrefs::state(cx).player.proxy_url.clone();
+        let player_proxy_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(
+                    "socks5h://127.0.0.1:1080 or https://worker.dev/playlist/{channel}.m3u8",
+                )
+                .default_value(initial_proxy_url)
+        });
+        let player_web_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste Twitch web auth-token cookie")
+                .masked(true)
+        });
 
         let uploader = file_uploader::UploaderForm::new(window, cx);
 
@@ -409,6 +438,25 @@ impl Settings {
                     _ => {}
                 },
             ),
+            cx.subscribe_in(
+                &player_proxy_url,
+                window,
+                |dialog, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        dialog.commit_player_proxy_url(cx)
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &player_web_token,
+                window,
+                |dialog, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        dialog.save_player_web_token(window, cx);
+                    }
+                },
+            ),
         ];
 
         Self {
@@ -436,6 +484,8 @@ impl Settings {
             nickname_edit: None,
             new_link_site,
             link_site_edit: None,
+            player_proxy_url,
+            player_web_token,
             uploader,
             new_ping,
             ping_inputs: HashMap::new(),
@@ -673,6 +723,7 @@ impl Settings {
             SettingsPage::Accounts => self.render_accounts(cx),
             SettingsPage::Appearance => self.render_appearance(cx),
             SettingsPage::Chat => self.render_chat(cx),
+            SettingsPage::Player => self.render_player(cx),
             SettingsPage::Users => self.render_users(cx),
             SettingsPage::Notifications => self.render_notifications(window, cx),
             SettingsPage::LinkPreviews => self.render_link_previews(cx),

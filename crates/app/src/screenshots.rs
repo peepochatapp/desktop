@@ -119,6 +119,8 @@ fn fixture_lines(channel: &str) -> Vec<String> {
         .collect()
 }
 
+const PLAYER_MUTE: Point<Pixels> = point(px(130.), px(606.));
+
 fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(100));
@@ -1005,4 +1007,114 @@ fn render_screenshots() {
         .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
         .expect("add channel window");
     capture(&mut cx, add_channel, &output, "add-channel-light");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_player_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        _state_dir,
+    } = fixture();
+    cx.update(|cx| {
+        UiPrefs::update(cx, |state| state.player.open_in_popout = false);
+        session.update(cx, |session, cx| {
+            session.cache_user(peepochat_model::TwitchUser {
+                id: "1".into(),
+                login: "forsen".into(),
+                display_name: "Forsen".into(),
+                profile_image_url: String::new(),
+                description: "follow if you eat crayons. Business email: forsen@example.com".into(),
+                created_at: None,
+                broadcaster_type: "partner".into(),
+            });
+            let room = session.room("forsen").expect("room");
+            room.update(cx, |room, cx| {
+                room.stream = Some(peepochat_model::LiveStream {
+                    user_id: "1".into(),
+                    user_login: "forsen".into(),
+                    user_name: "Forsen".into(),
+                    title: "🎄 35% OFF SUBS 🎄 SUB BADGES ENABLED 🎄 12 Days - LAST DAY 🎄".into(),
+                    game_name: "Just Chatting".into(),
+                    viewer_count: 1_274,
+                    started_at: chrono::Utc::now() - chrono::Duration::hours(46),
+                    thumbnail_url: String::new(),
+                });
+                cx.notify();
+            });
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_player("forsen", window, cx)
+        });
+    })
+    .expect("open player");
+    capture(&mut cx, window, &output, "player-dark");
+    hover(&mut cx, window, PLAYER_MUTE);
+    capture(&mut cx, window, &output, "player-volume-dark");
+    unhover(&mut cx, window);
+    let tile = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .player_tile("forsen")
+            .expect("player tile")
+    });
+    let frame = image::RgbaImage::from_fn(1920, 1080, |x, y| {
+        let edge = x < 12 || y < 12 || x >= 1908 || y >= 1068;
+        image::Rgba(if edge {
+            [64, 64, 230, 255]
+        } else if (x / 120 + y / 120) % 2 == 0 {
+            [120, 96, 72, 255]
+        } else {
+            [96, 76, 56, 255]
+        })
+    });
+    cx.update(|cx| tile.update(cx, |tile, cx| tile.preview_frame(frame, cx)));
+    cx.update(|cx| {
+        UiPrefs::update(cx, |state| state.player.captions.enabled = true);
+        tile.update(cx, |tile, cx| {
+            tile.preview_caption(
+                Some("AND THAT IS HOW YOU SAVE THE RUN\nCHAT, DID YOU SEE THAT?"),
+                cx,
+            )
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_player_chat("forsen", window, cx)
+        });
+    })
+    .expect("hide chat");
+    capture(&mut cx, window, &output, "player-captions-dark");
+    cx.update(|cx| {
+        UiPrefs::update(cx, |state| {
+            state.player.captions.background = crate::player::prefs::CaptionBackground::Outline;
+            state.player.captions.color = crate::player::prefs::CaptionColor::Yellow;
+        });
+        tile.update(cx, |tile, cx| tile.open_caption_menu(cx));
+    });
+    capture(&mut cx, window, &output, "player-captions-menu-dark");
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_player_chat("forsen", window, cx)
+        });
+    })
+    .expect("show chat");
+    cx.update_window(window, |_, _, cx| {
+        workspace.update(cx, |workspace, cx| workspace.toggle_theater_mode(cx));
+    })
+    .expect("enter theater mode");
+    capture(&mut cx, window, &output, "player-theater-dark");
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_player_fullscreen("forsen", window, cx)
+        });
+    })
+    .expect("enter fullscreen");
+    capture(&mut cx, window, &output, "player-fullscreen-dark");
 }
