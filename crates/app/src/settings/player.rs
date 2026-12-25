@@ -342,7 +342,7 @@ impl Settings {
                     "Loudness normalization",
                     prefs.loudness_normalization,
                 )
-                .description("Even out quiet and loud streams with dynamic audio normalization.")
+                .description("Even out quiet and loud audio by default when a stream opens. Each player has its own toggle.")
                 .icon("volume-2")
                 .render(
                     |checked, _, cx| {

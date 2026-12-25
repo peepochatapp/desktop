@@ -1791,6 +1791,53 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn loudness_toggle_is_per_stream_and_keeps_the_slider_open(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            UiPrefs::update(cx, |state| state.player.loudness_normalization = true);
+        });
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        assert!(tile.read_with(cx, |tile, _| tile.is_loudness_normalized()));
+        cx.update(|cx| UiPrefs::update(cx, |state| state.player.loudness_normalization = false));
+        cx.run_until_parked();
+        assert!(tile.read_with(cx, |tile, _| tile.is_loudness_normalized()));
+        cx.update(|cx| UiPrefs::update(cx, |state| state.player.loudness_normalization = true));
+
+        let mut cx = VisualTestContext::from_window(main, cx);
+        let resting = cx.debug_bounds("player-loudness").unwrap();
+        cx.simulate_mouse_move(resting.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("player-loudness").unwrap(), resting);
+
+        let volume = cx.debug_bounds("player-volume").unwrap();
+        cx.simulate_mouse_move(volume.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let shifted = cx.debug_bounds("player-loudness").unwrap();
+        let slider = cx.debug_bounds("player-volume-slider").unwrap();
+        assert!(shifted.left() >= slider.right());
+
+        cx.simulate_mouse_move(shifted.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("player-loudness").unwrap(), shifted);
+        cx.simulate_click(shifted.center(), Modifiers::default());
+        assert!(!tile.read_with(&cx, |tile, _| tile.is_loudness_normalized()));
+        assert!(cx.update(|_, cx| UiPrefs::state(cx).player.loudness_normalization));
+
+        let away = Point::new(shifted.right() + px(80.), shifted.top() - px(80.));
+        cx.simulate_mouse_move(away, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("player-volume-slider").is_none());
+    }
+
+    #[gpui_kit::test]
     fn leaving_the_player_keeps_a_window_that_was_already_fullscreen(cx: &mut TestAppContext) {
         let (_dir, main, view, _) = docked_workspace(cx);
         main.update(cx, |_, window, cx| {

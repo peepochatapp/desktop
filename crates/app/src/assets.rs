@@ -10,7 +10,10 @@ macro_rules! embedded {
 }
 
 const EMBEDDED: &[(&str, &[u8])] = embedded![
+    "icons/audio-lines-filled.svg",
+    "icons/captions-filled.svg",
     "icons/pin-filled.svg",
+    "icons/rectangle-horizontal-filled.svg",
     "brand/7tv.svg",
     "brand/bttv.svg",
     "brand/ffz.svg",
@@ -35,12 +38,12 @@ gpui_kit::assets::icon_assets!(
         ArrowDownAZ,
         ArrowRightLeft,
         AtSign,
+        AudioLines,
         BellOff,
         BellRing,
         Music2,
         CalendarDays,
         Captions,
-        CaptionsOff,
         CheckCheck,
         CircleDot,
         CirclePlus,

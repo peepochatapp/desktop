@@ -1078,6 +1078,7 @@ fn render_player_screenshots() {
     cx.update(|cx| {
         UiPrefs::update(cx, |state| state.player.captions.enabled = true);
         tile.update(cx, |tile, cx| {
+            tile.toggle_loudness_normalization(cx);
             tile.preview_caption(
                 Some("AND THAT IS HOW YOU SAVE THE RUN\nCHAT, DID YOU SEE THAT?"),
                 cx,

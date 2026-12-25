@@ -120,7 +120,6 @@ enum TileMenu {
 #[derive(Clone, Copy, PartialEq)]
 struct LivePrefs {
     low_latency: bool,
-    loudness_normalization: bool,
     captions: CaptionPrefs,
 }
 
@@ -129,7 +128,6 @@ impl LivePrefs {
         let prefs = &UiPrefs::state(cx).player;
         Self {
             low_latency: prefs.low_latency,
-            loudness_normalization: prefs.loudness_normalization,
             captions: prefs.captions,
         }
     }
@@ -154,6 +152,8 @@ pub struct PlayerTile {
     last_target_size: Rc<Cell<(u32, u32)>>,
     volume_slider: Entity<SliderState>,
     volume_dragging: bool,
+    volume_open: bool,
+    loudness_normalization: bool,
     live_prefs: LivePrefs,
     caption: Option<Arc<str>>,
     presented_frames: u32,
@@ -253,6 +253,8 @@ impl PlayerTile {
             last_target_size: Rc::new(Cell::new((0, 0))),
             volume_slider,
             volume_dragging: false,
+            volume_open: false,
+            loudness_normalization: prefs.loudness_normalization,
             live_prefs: LivePrefs::read(cx),
             caption: None,
             presented_frames: 0,
@@ -345,6 +347,11 @@ impl PlayerTile {
     pub(crate) fn open_caption_menu(&mut self, cx: &mut Context<Self>) {
         self.menu.open(TileMenu::Captions);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loudness_normalized(&self) -> bool {
+        self.loudness_normalization
     }
 
     #[cfg(test)]
@@ -491,6 +498,14 @@ impl PlayerTile {
         self.set_volume(next, cx);
     }
 
+    pub fn toggle_loudness_normalization(&mut self, cx: &mut Context<Self>) {
+        self.loudness_normalization = !self.loudness_normalization;
+        if let Some(ref mpv) = self.mpv {
+            mpv.set_loudness_normalization(self.loudness_normalization);
+        }
+        cx.notify();
+    }
+
     pub fn toggle_stats(&mut self, cx: &mut Context<Self>) {
         self.stats_visible = !self.stats_visible;
         let visible = self.stats_visible;
@@ -539,9 +554,6 @@ impl PlayerTile {
             if next.low_latency != previous.low_latency {
                 mpv.set_low_latency_catchup(next.low_latency);
             }
-            if next.loudness_normalization != previous.loudness_normalization {
-                mpv.set_loudness_normalization(next.loudness_normalization);
-            }
             if next.captions.enabled != previous.captions.enabled {
                 mpv.set_captions_enabled(next.captions.enabled);
             }
@@ -573,7 +585,7 @@ impl PlayerTile {
             initial_muted: self.muted,
             initial_volume: self.stats.volume,
             low_latency_catchup: prefs.low_latency,
-            loudness_normalization: prefs.loudness_normalization,
+            loudness_normalization: self.loudness_normalization,
             hardware_decoding: prefs.hardware_decoding,
             audio_enabled: true,
             captions_enabled: prefs.captions.enabled,
@@ -713,12 +725,15 @@ impl PlayerTile {
                         let next = stream.telemetry();
                         if next.state != tile.telemetry.state
                             || next.active_quality != tile.telemetry.active_quality
-                            || next.ad_segments_skipped != tile.telemetry.ad_segments_skipped
-                            || next.using_backup_stream != tile.telemetry.using_backup_stream
-                            || next.estimated_latency_ms != tile.telemetry.estimated_latency_ms
                             || next.qualities.len() != tile.telemetry.qualities.len()
                             || (tile.stats_visible
-                                && next.bitrate_kbps != tile.telemetry.bitrate_kbps)
+                                && (next.bitrate_kbps != tile.telemetry.bitrate_kbps
+                                    || next.ad_segments_skipped
+                                        != tile.telemetry.ad_segments_skipped
+                                    || next.using_backup_stream
+                                        != tile.telemetry.using_backup_stream
+                                    || next.estimated_latency_ms
+                                        != tile.telemetry.estimated_latency_ms))
                         {
                             changed = true;
                         }
@@ -728,7 +743,6 @@ impl PlayerTile {
                         let next = mpv.stats();
                         if next.paused != tile.stats.paused
                             || next.buffering != tile.stats.buffering
-                            || next.catching_up != tile.stats.catching_up
                             || next.captions_available != tile.stats.captions_available
                             || tile.stats_visible
                         {
@@ -878,31 +892,13 @@ impl PlayerTile {
     fn render_status_pill(&self, cx: &App) -> AnyElement {
         let palette = *cx.palette();
         let (dot_color, text) = match &self.telemetry.state {
-            StreamState::Live => {
-                let mut label = if self.telemetry.using_backup_stream {
-                    "LIVE · BACKUP".to_owned()
-                } else {
-                    "LIVE".to_owned()
-                };
-                if let Some(ms) = self.telemetry.estimated_latency_ms {
-                    label.push_str(&format!(" · {:.1}s", ms as f64 / 1000.0));
-                }
-                if self.stats.catching_up {
-                    label.push_str(" · 1.04×");
-                }
-                (palette.live, label)
-            }
-            StreamState::AdSkipped => (
-                gpui_kit::rgb(0xf59e0b).into(),
-                format!("AD SKIPPED ({})", self.telemetry.ad_segments_skipped),
-            ),
-            StreamState::Connecting => (palette.muted_foreground, "CONNECTING".to_owned()),
-            StreamState::Reconnecting => {
-                (gpui_kit::rgb(0xf59e0b).into(), "RECONNECTING".to_owned())
-            }
-            StreamState::Offline => (palette.muted_foreground, "OFFLINE".to_owned()),
-            StreamState::Error(_) => (palette.destructive, "ERROR".to_owned()),
-            StreamState::Stopped => (palette.muted_foreground, "STOPPED".to_owned()),
+            StreamState::Live => (palette.live, "LIVE"),
+            StreamState::AdSkipped => (gpui_kit::rgb(0xf59e0b).into(), "AD SKIPPED"),
+            StreamState::Connecting => (palette.muted_foreground, "CONNECTING"),
+            StreamState::Reconnecting => (gpui_kit::rgb(0xf59e0b).into(), "RECONNECTING"),
+            StreamState::Offline => (palette.muted_foreground, "OFFLINE"),
+            StreamState::Error(_) => (palette.destructive, "ERROR"),
+            StreamState::Stopped => (palette.muted_foreground, "STOPPED"),
         };
 
         div()
@@ -1453,7 +1449,11 @@ impl PlayerTile {
         ))
     }
 
-    fn render_controls_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_controls_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ctrl_btn = |id: String, icon: &'static str, active: bool| {
             surface(ElementId::Name(id.into()))
                 .colors(
@@ -1489,10 +1489,18 @@ impl PlayerTile {
             window,
             cx,
         );
-        let volume_open = volume_hover.hovered(cx) || self.volume_dragging;
+        let audio_hover = motion::hover(
+            ElementId::Name(format!("player-audio-hover-{}", self.login).into()),
+            motion::colors(),
+            window,
+            cx,
+        );
+        self.volume_open = self.volume_dragging
+            || volume_hover.hovered(cx)
+            || (self.volume_open && audio_hover.hovered(cx));
         let reveal = motion::value(
             ElementId::Name(format!("player-volume-reveal-{}", self.login).into()),
-            if volume_open { 1. } else { 0. },
+            if self.volume_open { 1. } else { 0. },
             motion::tailwind(motion::POPOVER_DURATION),
             window,
             cx,
@@ -1549,6 +1557,32 @@ impl PlayerTile {
                         ),
                 )
             });
+
+        let loudness = ctrl_btn(
+            format!("player-loudness-{}", self.login),
+            if self.loudness_normalization {
+                "audio-lines-filled"
+            } else {
+                "audio-lines"
+            },
+            false,
+        )
+        .debug_selector(|| "player-loudness".into())
+        .app_tooltip(Tooltip::text(if self.loudness_normalization {
+            "Turn off loudness normalization"
+        } else {
+            "Turn on loudness normalization"
+        }))
+        .on_click(cx.listener(|tile, _, _, cx| tile.toggle_loudness_normalization(cx)));
+
+        let audio = div()
+            .id(SharedString::from(format!("player-audio-{}", self.login)))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .on_hover(audio_hover.listener())
+            .child(volume)
+            .child(loudness);
 
         let top_bar = div()
             .w_full()
@@ -1628,7 +1662,7 @@ impl PlayerTile {
                         }))
                         .on_click(cx.listener(|tile, _, _, cx| tile.toggle_paused(cx))),
                     )
-                    .child(volume),
+                    .child(audio),
             )
             .child(
                 div()
@@ -1640,8 +1674,12 @@ impl PlayerTile {
                         this.child(
                             ctrl_btn(
                                 format!("player-captions-{}", self.login),
-                                if enabled { "captions" } else { "captions-off" },
-                                enabled,
+                                if enabled {
+                                    "captions-filled"
+                                } else {
+                                    "captions"
+                                },
+                                false,
                             )
                             .app_tooltip(Tooltip::text(if enabled {
                                 "Hide captions (C)"
@@ -1684,8 +1722,12 @@ impl PlayerTile {
                         .child(
                             ctrl_btn(
                                 format!("player-theater-{}", self.login),
-                                "rectangle-horizontal",
-                                self.theater_mode,
+                                if self.theater_mode {
+                                    "rectangle-horizontal-filled"
+                                } else {
+                                    "rectangle-horizontal"
+                                },
+                                false,
                             )
                             .app_tooltip(Tooltip::text(if self.theater_mode {
                                 "Exit theater mode (T)"
