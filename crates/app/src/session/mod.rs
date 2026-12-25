@@ -7,7 +7,7 @@ mod picker;
 pub mod pings;
 mod room;
 mod roster;
-pub(crate) mod secrets;
+mod secrets;
 mod seventv;
 
 use std::collections::{HashMap, HashSet};
@@ -2437,10 +2437,6 @@ impl Session {
                 }
             });
         })
-    }
-
-    pub(crate) fn secrets(&self) -> Arc<SecretStore> {
-        self.secrets.clone()
     }
 
     #[cfg(test)]

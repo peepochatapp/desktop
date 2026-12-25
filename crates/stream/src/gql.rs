@@ -68,9 +68,8 @@ pub async fn fetch_playback_access_token(
     client: &Client,
     channel: &str,
     player_type: PlayerType,
-    web_auth_token: Option<&str>,
 ) -> Result<PlaybackAccessToken, StreamError> {
-    fetch_playback_access_token_at(client, GQL_ENDPOINT, channel, player_type, web_auth_token).await
+    fetch_playback_access_token_at(client, GQL_ENDPOINT, channel, player_type).await
 }
 
 pub async fn fetch_playback_access_token_at(
@@ -78,7 +77,6 @@ pub async fn fetch_playback_access_token_at(
     endpoint: &str,
     channel: &str,
     player_type: PlayerType,
-    web_auth_token: Option<&str>,
 ) -> Result<PlaybackAccessToken, StreamError> {
     let login = normalize_channel(channel)?;
     let body = json!({
@@ -93,21 +91,13 @@ pub async fn fetch_playback_access_token_at(
         }
     });
 
-    let mut request = client
+    let request = client
         .post(endpoint)
         .header("Client-ID", TWITCH_WEB_CLIENT_ID)
         .header("Accept", "*/*")
         .header("Origin", "https://www.twitch.tv")
         .header("Referer", format!("https://www.twitch.tv/{login}"))
         .json(&body);
-
-    if let Some(token) = web_auth_token.map(str::trim).filter(|t| !t.is_empty()) {
-        let bare = token
-            .strip_prefix("OAuth ")
-            .or_else(|| token.strip_prefix("oauth:"))
-            .unwrap_or(token);
-        request = request.header("Authorization", format!("OAuth {bare}"));
-    }
 
     let response = request.send().await?;
     let status = response.status();

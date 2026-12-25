@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
-use std::io;
 
 use peepochat_stream::ProxyConfig;
 use serde::{Deserialize, Serialize};
-
-use crate::session::secrets::{AccountSecrets, SecretStore, WEB_PLAYER_TOKEN_KEY};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,7 +141,6 @@ pub struct PlayerPrefs {
     pub proxy_mode: PlayerProxyMode,
     pub proxy_url: String,
     pub show_stats_overlay: bool,
-    pub web_auth_token_configured: bool,
 }
 
 impl Default for PlayerPrefs {
@@ -163,7 +159,6 @@ impl Default for PlayerPrefs {
             proxy_mode: PlayerProxyMode::Direct,
             proxy_url: String::new(),
             show_stats_overlay: false,
-            web_auth_token_configured: false,
         }
     }
 }
@@ -194,38 +189,4 @@ impl PlayerPrefs {
             PlayerProxyMode::PlaylistRelay => ProxyConfig::PlaylistRelay { url_template: url },
         }
     }
-}
-
-pub async fn load_web_auth_token(secrets: &SecretStore) -> Option<String> {
-    match secrets.get(WEB_PLAYER_TOKEN_KEY.to_owned()).await {
-        Ok(stored) => stored
-            .map(|stored| stored.access_token)
-            .filter(|token| !token.trim().is_empty()),
-        Err(error) => {
-            tracing::warn!(%error, "could not read the player web auth token");
-            None
-        }
-    }
-}
-
-pub async fn save_web_auth_token(secrets: &SecretStore, token: String) -> io::Result<()> {
-    secrets
-        .run(move |backend| {
-            backend.set(
-                WEB_PLAYER_TOKEN_KEY,
-                &AccountSecrets {
-                    access_token: token,
-                    refresh_token: None,
-                },
-            )
-        })
-        .await
-        .map_err(io::Error::other)?
-}
-
-pub async fn clear_web_auth_token(secrets: &SecretStore) -> io::Result<()> {
-    secrets
-        .run(|backend| backend.delete(WEB_PLAYER_TOKEN_KEY))
-        .await
-        .map_err(io::Error::other)?
 }

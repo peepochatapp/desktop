@@ -1,14 +1,14 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::{PlayerMode, PlayerMultiAudio};
 
 use super::widgets::{SwitchRow, group, row_text, section, select_row, tab};
 use super::{SelectKind, Settings, toggle};
 use crate::chat::row::lucide;
-use crate::player::{PlayerProxyMode, clear_web_auth_token, save_web_auth_token};
+use crate::player::PlayerProxyMode;
 use crate::session::NoticeLevel;
 use crate::theme::ActivePalette;
 use crate::ui::button::{ButtonSize, ButtonVariant, button};
@@ -91,12 +91,6 @@ fn unfocused_quality_label(pref: Option<&str>) -> &str {
         .unwrap_or("360p")
 }
 
-fn set_token_configured(configured: bool, cx: &mut App) {
-    UiPrefs::update(cx, |state| {
-        state.player.web_auth_token_configured = configured
-    });
-}
-
 impl Settings {
     pub(super) fn commit_player_proxy_url(&mut self, cx: &mut Context<Self>) {
         let value = self.player_proxy_url.read(cx).value().trim().to_owned();
@@ -105,60 +99,6 @@ impl Settings {
         }
         UiPrefs::update(cx, |state| state.player.proxy_url = value);
         cx.notify();
-    }
-
-    pub(super) fn save_player_web_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let token = self.player_web_token.read(cx).value().trim().to_owned();
-        if token.is_empty() {
-            return;
-        }
-        let secrets = self.session.read(cx).secrets();
-        let handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let saved = save_web_auth_token(&secrets, token).await;
-            if saved.is_ok() {
-                cx.update(|cx| set_token_configured(true, cx));
-            }
-            let _ = handle.update(cx, |_, window, cx| {
-                this.update(cx, |dialog, cx| match saved {
-                    Ok(()) => {
-                        dialog.player_web_token.update(cx, |input, cx| {
-                            input.set_value(String::new(), window, cx);
-                        });
-                        dialog.notice(NoticeLevel::Success, "Saved Twitch web auth token.", cx);
-                        cx.notify();
-                    }
-                    Err(err) => dialog.notice(
-                        NoticeLevel::Error,
-                        format!("Could not save token: {err}"),
-                        cx,
-                    ),
-                })
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn remove_player_web_token(&mut self, cx: &mut Context<Self>) {
-        let secrets = self.session.read(cx).secrets();
-        cx.spawn(async move |this, cx| {
-            let removed = clear_web_auth_token(&secrets).await;
-            if removed.is_ok() {
-                cx.update(|cx| set_token_configured(false, cx));
-            }
-            let _ = this.update(cx, |dialog, cx| match removed {
-                Ok(()) => {
-                    dialog.notice(NoticeLevel::Success, "Removed Twitch web auth token.", cx);
-                    cx.notify();
-                }
-                Err(err) => dialog.notice(
-                    NoticeLevel::Error,
-                    format!("Could not remove token: {err}"),
-                    cx,
-                ),
-            });
-        })
-        .detach();
     }
 
     pub(super) fn render_player(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -447,70 +387,12 @@ impl Settings {
             );
         }
 
-        let token_status = if prefs.web_auth_token_configured {
-            "Stored securely in your system keychain. Used only for subscriber ad-free playback token requests."
-        } else {
-            "Optional. Paste your Twitch web auth-token cookie to receive subscriber ad-free streams. Stored in your system keychain, never exported in backups. Note: this cookie grants full access to your Twitch account."
-        };
-        let token_row = div()
-            .px_4()
-            .py_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(row_text(
-                "Twitch web auth-token (subscriber no-ads)",
-                Some(token_status),
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.player_web_token).h(px(32.))),
-                    )
-                    .child(
-                        button(
-                            "settings-player-token-save",
-                            ButtonVariant::Outline,
-                            ButtonSize::Sm,
-                            cx,
-                        )
-                        .child("Save token")
-                        .on_click(cx.listener(|dialog, _, window, cx| {
-                            dialog.save_player_web_token(window, cx);
-                        })),
-                    )
-                    .when(prefs.web_auth_token_configured, |this| {
-                        this.child(
-                            button(
-                                "settings-player-token-clear",
-                                ButtonVariant::Destructive,
-                                ButtonSize::Sm,
-                                cx,
-                            )
-                            .child("Clear")
-                            .on_click(cx.listener(
-                                |dialog, _, _, cx| {
-                                    dialog.remove_player_web_token(cx);
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .into_any_element();
-
         tab(vec![
             engine_banner,
             section("Watching", None, group(watching_rows, cx), cx),
             section("Playback", None, playback_group, cx),
             section("Quality", None, quality_group, cx),
             section("Stream Proxy & Ads", None, group(proxy_rows, cx), cx),
-            section("Subscriber Playback", None, group(vec![token_row], cx), cx),
         ])
     }
 }

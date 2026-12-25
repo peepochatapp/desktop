@@ -34,10 +34,7 @@ use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
-use super::prefs::{
-    CaptionBackground, CaptionColor, CaptionPosition, CaptionPrefs, CaptionSize,
-    load_web_auth_token,
-};
+use super::prefs::{CaptionBackground, CaptionColor, CaptionPosition, CaptionPrefs, CaptionSize};
 
 const CONTROLS_HIDE_DELAY: Duration = Duration::from_millis(2500);
 const TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -141,7 +138,6 @@ pub struct PlayerTile {
     mpv_error: Option<String>,
     stream: Option<StreamHandle>,
     sink: Option<Arc<BridgeSink>>,
-    feed_task: Option<Task<()>>,
     suspend_task: Option<Task<()>>,
     feed_suspended: bool,
     telemetry: StreamTelemetry,
@@ -236,7 +232,6 @@ impl PlayerTile {
             mpv_error: None,
             stream: None,
             sink: None,
-            feed_task: None,
             suspend_task: None,
             feed_suspended: false,
             telemetry: StreamTelemetry::default(),
@@ -464,7 +459,6 @@ impl PlayerTile {
     }
 
     fn stop_stream_feed(&mut self) {
-        self.feed_task = None;
         if let Some(sink) = self.sink.take() {
             sink.close();
         }
@@ -681,26 +675,6 @@ impl PlayerTile {
             ..Default::default()
         };
 
-        if !prefs.web_auth_token_configured {
-            self.spawn_stream(stream_cfg, sink, cx);
-            return;
-        }
-        let secrets = self.session.read(cx).secrets();
-        self.feed_task = Some(cx.spawn(async move |this, cx| {
-            stream_cfg.web_auth_token = load_web_auth_token(&secrets).await;
-            let _ = this.update(cx, |tile, cx| {
-                tile.spawn_stream(stream_cfg, sink, cx);
-                cx.notify();
-            });
-        }));
-    }
-
-    fn spawn_stream(
-        &mut self,
-        mut stream_cfg: StreamConfig,
-        sink: Arc<BridgeSink>,
-        cx: &Context<Self>,
-    ) {
         stream_cfg.preferred_quality = self.desired_quality(cx);
         match StreamHandle::spawn(&crate::runtime::handle(), stream_cfg, sink) {
             Ok(handle) => {

@@ -78,7 +78,6 @@ pub struct StreamConfig {
     pub low_latency: bool,
     pub ad_filtering_enabled: bool,
     pub proxy: ProxyConfig,
-    pub web_auth_token: Option<String>,
     pub gql_endpoint: Option<String>,
     pub usher_base: Option<String>,
 }
@@ -91,7 +90,6 @@ impl std::fmt::Debug for StreamConfig {
             .field("low_latency", &self.low_latency)
             .field("ad_filtering_enabled", &self.ad_filtering_enabled)
             .field("proxied", &self.proxy.is_proxied())
-            .field("authenticated", &self.web_auth_token.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -104,7 +102,6 @@ impl StreamConfig {
             low_latency: true,
             ad_filtering_enabled: true,
             proxy: ProxyConfig::Direct,
-            web_auth_token: None,
             gql_endpoint: None,
             usher_base: None,
         }
@@ -906,7 +903,6 @@ async fn fetch_master_qualities(
         gql_endpoint,
         &config.channel,
         player_type,
-        config.web_auth_token.as_deref(),
     )
     .await?;
 
@@ -938,11 +934,7 @@ async fn acquire_backup_variant(
     preferred_quality: &str,
 ) -> Option<String> {
     for player_type in PlayerType::BACKUP_CHAIN {
-        let backup_config = StreamConfig {
-            web_auth_token: None,
-            ..config.clone()
-        };
-        if let Ok(qualities) = fetch_master_qualities(&backup_config, clients, player_type).await
+        if let Ok(qualities) = fetch_master_qualities(config, clients, player_type).await
             && let Some(q) = select_quality(&qualities, preferred_quality)
         {
             match fetch_media_playlist(&clients.direct, &q.url).await {
@@ -1594,7 +1586,6 @@ mod tests {
     #[test]
     fn debug_output_hides_credentials() {
         let mut config = StreamConfig::new("channel");
-        config.web_auth_token = Some("secret-token".into());
         config.proxy = ProxyConfig::HttpProxy {
             url: "http://user:secret-pass@proxy".into(),
         };

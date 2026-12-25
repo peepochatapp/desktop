@@ -208,7 +208,6 @@ pub struct Settings {
     new_link_site: Entity<InputState>,
     link_site_edit: Option<LinkSiteEdit>,
     player_proxy_url: Entity<InputState>,
-    player_web_token: Entity<InputState>,
     uploader: file_uploader::UploaderForm,
     new_ping: Entity<InputState>,
     ping_inputs: HashMap<String, PingInput>,
@@ -309,12 +308,6 @@ impl Settings {
                 )
                 .default_value(initial_proxy_url)
         });
-        let player_web_token = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Paste Twitch web auth-token cookie")
-                .masked(true)
-        });
-
         let uploader = file_uploader::UploaderForm::new(window, cx);
 
         let subscriptions = vec![
@@ -448,15 +441,6 @@ impl Settings {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(
-                &player_web_token,
-                window,
-                |dialog, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        dialog.save_player_web_token(window, cx);
-                    }
-                },
-            ),
         ];
 
         Self {
@@ -485,7 +469,6 @@ impl Settings {
             new_link_site,
             link_site_edit: None,
             player_proxy_url,
-            player_web_token,
             uploader,
             new_ping,
             ping_inputs: HashMap::new(),
