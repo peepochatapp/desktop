@@ -39,7 +39,7 @@ use crate::theme::ActivePalette;
 use crate::ui::button::{shine_surface, surface};
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::motion;
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::UiPrefs;
 
 mod attachments;
@@ -1138,8 +1138,15 @@ impl Composer {
         &self,
         can_send: bool,
         palette: &crate::theme::Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let focused = can_send && self.focus_handle(cx).contains_focused(window, cx);
+        let tint = if palette.is_dark {
+            palette.input.opacity(0.3)
+        } else {
+            palette.background.opacity(0.4)
+        };
         let show_modes = self.show_modes_button(cx);
         let modes_button = show_modes.then(|| self.render_modes_button(palette, cx));
         let show_attach = UiPrefs::state(cx).file_uploader.enabled && can_send;
@@ -1150,15 +1157,17 @@ impl Composer {
             .capture_action(cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)))
             .tw_rounded_lg()
             .border_1()
-            .border_color(palette.border.opacity(0.5))
-            .bg(palette.background)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(RADIUS_LG_INNER)
-                    .bg(palette.input.opacity(0.3)),
-            )
+            .border_color(palette.border.opacity(if focused { 0.4 } else { 0.5 }))
+            .bg(palette.chat_background.blend(tint))
+            .when(focused, |this| {
+                this.shadow(vec![gpui_kit::BoxShadow {
+                    color: palette.border.opacity(0.4),
+                    offset: gpui_kit::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: false,
+                }])
+            })
             .child(
                 Textarea::new(&self.input)
                     .appearance(false)
@@ -1501,7 +1510,7 @@ impl Render for Composer {
                                     .relative()
                                     .mt(px(BANNER_OFFSET * banner_presence))
                                     .children(banner)
-                                    .child(self.render_input_box(can_send, &palette, cx)),
+                                    .child(self.render_input_box(can_send, &palette, window, cx)),
                             ),
                     )
                     .child({
