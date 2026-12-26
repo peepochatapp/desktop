@@ -861,6 +861,17 @@ impl RowEnv {
                 this.border_b_1().border_color(palette.chat_row_separator)
             })
             .when(historical, |this| this.opacity(0.4))
+            .when(pinged, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(palette.primary),
+                )
+            })
     }
 
     pub fn render_item(
