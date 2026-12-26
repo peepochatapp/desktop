@@ -1303,18 +1303,13 @@ impl Workspace {
             return None;
         }
         let palette = *cx.palette();
-        let (multi, avatar_map): (bool, std::collections::HashMap<String, Option<String>>) = {
-            let config = self.config(cx);
-            let multi = config.player.mode == peepochat_config::PlayerMode::Multi;
-            let map = config
-                .twitch
-                .channels
-                .iter()
-                .map(|c| (c.login.clone(), c.profile_image_url.clone()))
-                .collect();
-            (multi, map)
+        let multi = self.config(cx).player.mode == peepochat_config::PlayerMode::Multi;
+        let avatar_of = |login: &str, cx: &App| {
+            self.session
+                .read(cx)
+                .channel(login)
+                .and_then(|channel| channel.profile_image_url.clone())
         };
-        let avatar_of = |login: &str| avatar_map.get(login).cloned().flatten();
 
         let mut tiles: Vec<AnyElement> = Vec::new();
         if multi {
@@ -1322,7 +1317,7 @@ impl Workspace {
                 .watch
                 .instances
                 .iter()
-                .map(|i| (i.login.clone(), avatar_of(&i.login)))
+                .map(|i| (i.login.clone(), avatar_of(&i.login, cx)))
                 .collect();
             let active = self.watch.view_active;
             let tooltip_text = if self.watch.instances.len() == 1 {
@@ -1343,7 +1338,7 @@ impl Workspace {
             for instance in &self.watch.instances {
                 let active = self.watch.view_active
                     && self.watch.focused_login.as_deref() == Some(instance.login.as_str());
-                let avatars = vec![(instance.login.clone(), avatar_of(&instance.login))];
+                let avatars = vec![(instance.login.clone(), avatar_of(&instance.login, cx))];
                 tiles.push(self.render_player_sidebar_tile(
                     &format!("player-{}", instance.login),
                     Some(instance.login.clone()),

@@ -1009,13 +1009,7 @@ impl ChatPane {
     }
 
     fn channel<'a>(&self, cx: &'a App) -> Option<&'a peepochat_config::TwitchChannel> {
-        self.session
-            .read(cx)
-            .config()
-            .twitch
-            .channels
-            .iter()
-            .find(|channel| channel.login == self.login)
+        self.session.read(cx).channel(&self.login)
     }
 
     pub(crate) fn open_chatters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1699,14 +1693,13 @@ impl ChatPane {
             PaneMenu::ChatSwitcher(position) => {
                 let palette = *cx.palette();
                 let session = self.session.read(cx);
-                let config = session.config();
                 let mut menu = Menu::new("pane-chat-switcher-menu", dismiss)
                     .phase(phase)
                     .width(px(224.))
                     .trigger(self.switcher_trigger.get())
                     .entry(MenuEntry::Label("Show chat for".into()));
                 for login in &self.player_header.chat_switcher {
-                    let channel = config.twitch.channels.iter().find(|c| &c.login == login);
+                    let channel = session.channel(login);
                     let label = channel
                         .and_then(|c| c.display_name.clone())
                         .filter(|name| !name.is_empty())

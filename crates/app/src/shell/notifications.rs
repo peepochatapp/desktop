@@ -539,7 +539,7 @@ impl Workspace {
                 .find(|c| c.login == channel)
                 .and_then(|c| c.profile_image_url.as_deref())
         } else {
-            self.session.read(cx).ping_avatar(&ping.login)
+            self.session.read(cx).profile_image_url(&ping.login)
         };
         let highlight = HighlightStyle {
             background_color: Some(palette.primary.opacity(0.25)),

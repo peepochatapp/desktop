@@ -249,18 +249,14 @@ impl Session {
         }
     }
 
-    pub fn ping_avatar(&self, login: &str) -> Option<&str> {
+    pub fn profile_image_url(&self, login: &str) -> Option<&str> {
         self.user_cache
             .get(login)
             .map(|user| user.profile_image_url.as_str())
             .filter(|url| !url.is_empty())
             .or_else(|| self.pings.avatars.get(login)?.as_deref())
             .or_else(|| {
-                self.config
-                    .twitch
-                    .channels
-                    .iter()
-                    .find(|channel| channel.login == login)?
+                self.channel(login)?
                     .profile_image_url
                     .as_deref()
                     .filter(|url| !url.is_empty())
@@ -341,6 +337,7 @@ impl Session {
 
     pub(super) fn went_live(&self, channel: &str, stream: &LiveStream, cx: &mut Context<Self>) {
         if !self.config.highlights.live_indicators_enabled
+            || self.saved_channel(channel).is_none()
             || !peepochat_config::is_live_notifications_enabled_for_channel(&self.config, channel)
         {
             return;
@@ -937,7 +934,7 @@ mod tests {
         assert_eq!(alert.notification("owner").tag.as_ref(), "owner:other:ping");
         session.read_with(cx, |session, _| {
             assert_eq!(
-                session.ping_avatar(&alert.sender),
+                session.profile_image_url(&alert.sender),
                 Some("https://cdn.example/alice.png")
             );
             assert_eq!(session.pings.history.rows[0].login, alert.sender);

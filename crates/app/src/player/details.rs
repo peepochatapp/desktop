@@ -125,14 +125,7 @@ impl PlayerDetails {
             Profile::Loaded(user) => Some(user),
             Profile::Loading | Profile::Failed => None,
         };
-        let channel = self
-            .session
-            .read(cx)
-            .config()
-            .twitch
-            .channels
-            .iter()
-            .find(|channel| channel.login == self.login);
+        let channel = self.session.read(cx).channel(&self.login);
         let present = |value: &String| !value.is_empty();
         let display_name = channel
             .and_then(|channel| channel.display_name.clone())

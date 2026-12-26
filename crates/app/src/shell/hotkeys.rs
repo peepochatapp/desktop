@@ -5,7 +5,7 @@ use gpui_kit::{
     KeyBindingContextPredicate, Keystroke, Stateful, Window, actions,
 };
 use peepochat_config::{
-    AppConfig, active_channel_login, active_split, ops, split_layout::SplitLayoutEdge,
+    AppConfig, active_channel_login, active_split, split_layout::SplitLayoutEdge,
 };
 
 use super::Workspace;
@@ -413,7 +413,7 @@ impl Workspace {
                     {
                         let login = pane.read(cx).login().to_owned();
                         let focused = pane.read(cx).composer_focused(window, cx);
-                        workspace.update_config(cx, |config| ops::remove_channel(config, &login));
+                        workspace.leave_channel(&login, cx);
                         if focused {
                             workspace.pending_composer_focus =
                                 workspace.displayed_logins(cx).into_iter().next();

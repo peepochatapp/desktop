@@ -846,12 +846,7 @@ impl PlayerTile {
 
     fn channel_display_info(&self, cx: &App) -> (String, Option<String>, Option<u64>) {
         let session = self.session.read(cx);
-        let channel = session
-            .config()
-            .twitch
-            .channels
-            .iter()
-            .find(|c| c.login == self.login);
+        let channel = session.channel(&self.login);
         let label = channel
             .and_then(|c| c.display_name.clone())
             .filter(|n| !n.is_empty())

@@ -169,6 +169,13 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn watch_channel(&mut self, login: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_player(login, window, cx);
+        if self.watch.is_watching(login) {
+            window.activate_window();
+        }
+    }
+
     pub fn open_split_players(
         &mut self,
         logins: &[String],
@@ -199,7 +206,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn is_watching(&self, login: &str, cx: &App) -> bool {
+    pub fn is_watching(&self, login: &str, cx: &App) -> bool {
         self.watch.is_watching(login) || StreamPopouts::contains(login, cx)
     }
 
@@ -279,6 +286,7 @@ impl Workspace {
         for (_, handle) in self.popout_windows.drain() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
+        self.sync_player_visibility(cx);
         cx.notify();
     }
 
@@ -401,6 +409,20 @@ impl Workspace {
         selected
             .clone()
             .or_else(|| self.watch.logins().into_iter().next())
+    }
+
+    pub(super) fn search_logins(&self, cx: &App) -> Vec<String> {
+        match self.player_chat_login(cx) {
+            Some(login) => vec![login],
+            None => super::hotkeys::visible_logins(self.config(cx)),
+        }
+    }
+
+    fn sync_watched_channels(&mut self, cx: &mut Context<Self>) {
+        let logins = self.watch.logins();
+        self.session
+            .update(cx, |session, cx| session.set_watched_channels(&logins, cx));
+        self.prune_panes(cx);
     }
 
     pub(super) fn displayed_logins(&self, cx: &App) -> Vec<String> {
@@ -582,10 +604,25 @@ impl Workspace {
                 .copied()
                 .filter(|handle| cx.windows().contains(handle));
             match (handle, self.player_tiles.get(&login)) {
-                (Some(handle), Some(tile)) => popouts.push((login, handle, tile.downgrade())),
+                (Some(handle), Some(tile)) => {
+                    let session = self.session.clone();
+                    let released = login.clone();
+                    cx.observe_release(tile, move |_, cx| {
+                        if cx.has_global::<DetachedPlayers>() {
+                            session.update(cx, |session, cx| {
+                                session.release_watched_channel(&released, cx)
+                            });
+                        }
+                    })
+                    .detach();
+                    popouts.push((login, handle, tile.downgrade()));
+                }
                 _ => watch = watch_reduce(&watch, WatchAction::Close { login }),
             }
         }
+        let logins = watch.logins();
+        self.session
+            .update(cx, |session, cx| session.set_watched_channels(&logins, cx));
         if !popouts.is_empty() {
             cx.set_global(DetachedPlayers { watch, popouts });
         }
@@ -648,6 +685,8 @@ impl Workspace {
                 }
             }
         }
+
+        self.sync_watched_channels(cx);
 
         let open_popouts: Vec<String> = self
             .popout_windows
@@ -1686,6 +1725,52 @@ mod tests {
         cx.update(|cx| {
             let workspace = main_workspace(cx).unwrap();
             assert!(workspace.read(cx).watch.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn temporary_chats_end_with_popouts_closed_from_the_tray(cx: &mut TestAppContext) {
+        let (_dir, main, view, session) = docked_workspace(cx);
+        close_to_tray(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("stranger", window, cx);
+                workspace.popout_player("stranger", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        drop(view);
+        main.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let joined = |cx: &mut TestAppContext| {
+            session.read_with(cx, |session, _| session.room("stranger").is_some())
+        };
+        assert!(joined(cx));
+        cx.windows()[0]
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!joined(cx));
+    }
+
+    #[gpui_kit::test]
+    fn old_pings_from_temporary_chats_never_save_the_channel(cx: &mut TestAppContext) {
+        let (_dir, main, view, session) = docked_workspace(cx);
+        let before = session.read_with(cx, |session, _| session.config().clone());
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("stranger", window, cx);
+                workspace.close_player("stranger", cx);
+                workspace.open_notification("stranger", Some("ping"), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.config().twitch, before.twitch);
+            assert!(session.room("stranger").is_none());
         });
     }
 

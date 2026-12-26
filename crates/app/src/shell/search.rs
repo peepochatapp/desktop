@@ -46,6 +46,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.close_menu(cx);
+        let defaults = self.search_logins(cx);
         match &mut self.search {
             Some(SearchWindow::Opening(pending)) => {
                 if initial.is_some() {
@@ -56,7 +57,9 @@ impl Workspace {
             Some(SearchWindow::Open(handle, view))
                 if handle
                     .update(cx, |_, window, cx| {
-                        view.update(cx, |search, cx| search.focus(initial.clone(), window, cx))
+                        view.update(cx, |search, cx| {
+                            search.focus(initial.clone(), defaults, window, cx)
+                        })
                     })
                     .is_ok_and(|result| result.is_ok()) =>
             {
@@ -84,11 +87,14 @@ impl Workspace {
                 let Some(SearchWindow::Opening(initial)) = workspace.search.take() else {
                     return;
                 };
+                let defaults = workspace.search_logins(cx);
                 match opened {
                     Ok((handle, view)) => {
                         workspace.search = Some(SearchWindow::Open(handle, view.downgrade()));
                         let _ = handle.update(cx, |_, window, cx| {
-                            view.update(cx, |search, cx| search.focus(initial, window, cx))
+                            view.update(cx, |search, cx| {
+                                search.focus(initial, defaults, window, cx)
+                            })
                         });
                     }
                     Err(error) => {
@@ -219,6 +225,7 @@ pub(super) struct Search {
     environments: HashMap<String, CachedEnv>,
     bodies: HashMap<SharedString, CachedBody>,
     prefs: Option<Preferences>,
+    defaults: Vec<String>,
     scope: Vec<String>,
     sources: HashMap<String, Source>,
     rows: Vec<(SharedString, TimelineItem)>,
@@ -302,6 +309,13 @@ impl Search {
                 });
             }),
             cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe(owner, |search, owner, cx| {
+                let defaults = owner.read(cx).search_logins(cx);
+                if search.defaults != defaults {
+                    search.defaults = defaults;
+                    cx.notify();
+                }
+            }),
             cx.observe(&input, |search, input, cx| {
                 if search.cursor != input.read(cx).cursor() {
                     cx.notify();
@@ -334,6 +348,7 @@ impl Search {
             environments: HashMap::new(),
             bodies: HashMap::new(),
             prefs: None,
+            defaults: Vec::new(),
             scope: Vec::new(),
             sources: HashMap::new(),
             rows: Vec::new(),
@@ -349,8 +364,15 @@ impl Search {
         }
     }
 
-    fn focus(&mut self, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus(
+        &mut self,
+        initial: Option<String>,
+        defaults: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.activate_window();
+        self.defaults = defaults;
         self.input.update(cx, |input, cx| {
             if let Some(text) = initial {
                 input.set_value(text, window, cx);
@@ -398,7 +420,11 @@ impl Search {
                     || prefs.deleted != config.chat.deleted_messages_behavior
                     || prefs.gifs != config.chat.gif_message_appearance
             });
-            (prefs_changed, self.query.scope(config), hidden)
+            (
+                prefs_changed,
+                self.query.scope(session_ref.channels(), &self.defaults),
+                hidden,
+            )
         };
         let reset = changed || prefs_changed || self.scope != scope;
         if reset {
@@ -554,7 +580,7 @@ impl Search {
             };
             match key {
                 "in" => {
-                    for channel in &config.twitch.channels {
+                    for channel in session.channels() {
                         if add(
                             &channel.login,
                             channel.display_name.as_deref().unwrap_or_default(),
@@ -726,11 +752,12 @@ impl Search {
 
     fn header(&self, cx: &App) -> AnyElement {
         let palette = *cx.palette();
-        let config = self.session.read(cx).config();
+        let session = self.session.read(cx);
+        let no_channels = session.channels().next().is_none();
         let channels = self
             .scope
             .iter()
-            .filter_map(|login| config.twitch.channels.iter().find(|c| &c.login == login))
+            .filter_map(|login| session.channel(login))
             .take(8)
             .collect::<Vec<_>>();
         let names = channels
@@ -740,7 +767,7 @@ impl Search {
             .join(", ");
         let count = self.scope.len();
         let description = match count {
-            0 if config.twitch.channels.is_empty() => "Add a channel to search chat".to_owned(),
+            0 if no_channels => "Add a channel to search chat".to_owned(),
             0 => "No channels match these in: filters".to_owned(),
             1..=8 => format!("Searching {names}"),
             _ => format!("Searching {names} and {} more", count - 8),
@@ -762,7 +789,7 @@ impl Search {
             .items_center()
             .px_1()
             .when(count == 0, |el| {
-                el.child(if config.twitch.channels.is_empty() {
+                el.child(if no_channels {
                     "No channels"
                 } else {
                     "No matching channel"
@@ -906,7 +933,12 @@ impl Render for Search {
                                                 } else {
                                                     format!("{tag} ")
                                                 };
-                                                view.focus(Some(text), window, cx);
+                                                view.focus(
+                                                    Some(text),
+                                                    view.defaults.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                     }),
                             ),

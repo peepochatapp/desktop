@@ -4,7 +4,7 @@ use gpui_kit::{
     MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
     prelude::FluentBuilder, px, svg,
 };
-use peepochat_config::AppConfig;
+use peepochat_config::TwitchChannel;
 
 use super::hotkeys;
 use super::{SecondaryWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
@@ -58,13 +58,12 @@ pub(super) fn icon_button(
         .child(lucide(icon).size(px(16.)))
 }
 
-fn window_title(config: &AppConfig, logins: &[String]) -> String {
+fn window_title<'a>(
+    channel: impl Fn(&str) -> Option<&'a TwitchChannel>,
+    logins: &[String],
+) -> String {
     let label = |login: &String| {
-        config
-            .twitch
-            .channels
-            .iter()
-            .find(|channel| channel.login == *login)
+        channel(login)
             .map(channel_label)
             .unwrap_or_else(|| login.clone())
     };
@@ -78,7 +77,8 @@ fn window_title(config: &AppConfig, logins: &[String]) -> String {
 
 impl Workspace {
     pub(super) fn update_title(&mut self, logins: &[String], window: &mut Window, cx: &App) {
-        let title = window_title(self.config(cx), logins);
+        let session = self.session.read(cx);
+        let title = window_title(|login| session.channel(login), logins);
         if self.title != title {
             window.set_window_title(&title);
             self.title = title;
@@ -417,8 +417,7 @@ fn draws_end_window_controls(window: &Window, cx: &App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use peepochat_config::ops;
+    use peepochat_config::{AppConfig, ops};
 
     #[test]
     fn title_uses_visible_channels_in_split_order() {
@@ -428,15 +427,15 @@ mod tests {
             config = ops::set_active_channel(&config, login);
         }
         config.twitch.channels[0].display_name = Some("One".into());
-        assert_eq!(window_title(&config, &[]), "Peepochat");
-        assert_eq!(window_title(&config, &logins[..1]), "One - Peepochat");
-        assert_eq!(
-            window_title(&config, &logins[..2]),
-            "One and two - Peepochat"
-        );
-        assert_eq!(
-            window_title(&config, &logins),
-            "One and 3 more... - Peepochat"
-        );
+        let window_title = |logins: &[String]| {
+            super::window_title(
+                |login| config.twitch.channels.iter().find(|c| c.login == login),
+                logins,
+            )
+        };
+        assert_eq!(window_title(&[]), "Peepochat");
+        assert_eq!(window_title(&logins[..1]), "One - Peepochat");
+        assert_eq!(window_title(&logins[..2]), "One and two - Peepochat");
+        assert_eq!(window_title(&logins), "One and 3 more... - Peepochat");
     }
 }

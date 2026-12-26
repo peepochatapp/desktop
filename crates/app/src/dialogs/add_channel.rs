@@ -1,11 +1,9 @@
-use std::collections::HashMap;
-
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ListAlignment, ListState, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px,
+    AnyElement, AnyWindowHandle, AppContext, ClickEvent, Context, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListState, Modifiers,
+    ModifiersChangedEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, WeakEntity, Window, div, list, prelude::FluentBuilder, px,
 };
 use peepochat_config::ops;
 use peepochat_twitch::channel::{
@@ -16,10 +14,12 @@ use peepochat_twitch::channel::{
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
 use crate::session::Session;
+use crate::shell::Workspace;
 use crate::theme::ActivePalette;
-use crate::ui::button::{ButtonSize, ButtonVariant, button};
+use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
 use crate::ui::spinner::spinner;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::windows::WindowFrame;
 
 enum FollowsState {
@@ -28,14 +28,54 @@ enum FollowsState {
     Unavailable(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    Add { keep_open: bool },
+    Watch,
+    AddAndWatch,
+}
+
+impl RowAction {
+    const ADD: Self = Self::Add { keep_open: false };
+
+    fn from_modifiers(modifiers: Modifiers) -> Option<Self> {
+        match (modifiers.shift, modifiers.control || modifiers.platform) {
+            (true, true) => Some(Self::AddAndWatch),
+            (true, false) => Some(Self::Watch),
+            (false, true) => Some(Self::Add { keep_open: true }),
+            (false, false) => None,
+        }
+    }
+
+    fn icon(self, added: bool) -> &'static str {
+        match self {
+            Self::Watch | Self::AddAndWatch => "play",
+            Self::Add { .. } if added => "arrow-right-left",
+            Self::Add { .. } => "plus",
+        }
+    }
+
+    fn label(self, added: bool) -> &'static str {
+        match self {
+            Self::AddAndWatch if !added => "Add & Watch",
+            Self::Watch | Self::AddAndWatch => "Watch",
+            Self::Add { .. } if added => "Switch",
+            Self::Add { .. } => "Add",
+        }
+    }
+}
+
 pub struct AddChannelDialog {
     frame: WindowFrame,
+    owner: WeakEntity<Workspace>,
+    main: AnyWindowHandle,
     session: Entity<Session>,
     input: Entity<InputState>,
     follows: FollowsState,
-    avatars: HashMap<String, String>,
     rows: Vec<FollowedChannelListRow>,
     active: Option<String>,
+    focused_action: RowAction,
+    held_action: Option<RowAction>,
     list: ListState,
     query: String,
     submitting: bool,
@@ -57,7 +97,8 @@ pub fn format_compact_count(count: u64) -> String {
 
 impl AddChannelDialog {
     pub fn new(
-        owner: &Entity<crate::shell::Workspace>,
+        owner: &Entity<Workspace>,
+        main: AnyWindowHandle,
         session: Entity<Session>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -65,27 +106,34 @@ impl AddChannelDialog {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search follows or add a channel"));
         input.update(cx, |input, cx| input.focus(window, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        let weak = cx.weak_entity();
         let subscriptions = vec![
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if focus.is_focused(window) {
+                    let _ = weak.update(cx, |dialog, cx| {
+                        dialog.on_keystroke(&event.keystroke, window, cx)
+                    });
+                }
+            }),
             cx.observe(&session, |_, _, cx| cx.notify()),
-            cx.subscribe_in(
-                &input,
-                window,
-                |dialog, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => dialog.on_query_changed(cx),
-                    InputEvent::PressEnter { .. } => dialog.submit_active(window, cx),
-                    _ => {}
-                },
-            ),
+            cx.observe_window_activation(window, |dialog, window, cx| {
+                if !window.is_window_active() {
+                    dialog.set_held_action(None, cx);
+                }
+            }),
+            cx.subscribe(&input, |dialog, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    dialog.on_query_changed(cx);
+                }
+            }),
         ];
         let load = session.update(cx, |session, cx| session.load_follows(cx));
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |dialog, cx| {
                 match result {
-                    Ok(follows) => {
-                        dialog.avatars = follows.avatars;
-                        dialog.follows = FollowsState::Ready(follows.rows);
-                    }
+                    Ok(rows) => dialog.follows = FollowsState::Ready(rows),
                     Err(message) => dialog.follows = FollowsState::Unavailable(message),
                 }
                 dialog.rebuild_rows();
@@ -94,12 +142,15 @@ impl AddChannelDialog {
         });
         let mut dialog = Self {
             frame: WindowFrame::new(owner, "Add channel", window, cx),
+            owner: owner.downgrade(),
+            main,
             session,
             input,
             follows: FollowsState::Loading,
-            avatars: HashMap::new(),
             rows: Vec::new(),
             active: None,
+            focused_action: RowAction::ADD,
+            held_action: None,
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             query: String::new(),
             submitting: false,
@@ -128,6 +179,7 @@ impl AddChannelDialog {
             .is_none_or(|key| !selectable.contains(key))
         {
             self.active = selectable.first().cloned();
+            self.focused_action = RowAction::ADD;
         }
         self.list.reset(self.rows.len());
     }
@@ -151,39 +203,61 @@ impl AddChannelDialog {
         }
     }
 
-    fn submit_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let login = self
-            .active
-            .as_ref()
-            .and_then(|key| {
-                self.rows
-                    .iter()
-                    .find(|row| &followed_channel_list_row_key(row) == key)
-            })
+    fn active_login(&self) -> Option<String> {
+        let key = self.active.as_ref()?;
+        self.rows
+            .iter()
+            .find(|row| &followed_channel_list_row_key(row) == key)
             .and_then(Self::row_login)
-            .map(str::to_owned);
-        if let Some(login) = login {
-            self.add(login, window, cx);
+            .map(str::to_owned)
+    }
+
+    fn set_active(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(key) {
+            self.active = Some(key.to_owned());
+            self.focused_action = RowAction::ADD;
+            cx.notify();
         }
     }
 
-    fn add(&mut self, login: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_focused_action(&mut self, action: RowAction, cx: &mut Context<Self>) {
+        if self.focused_action != action {
+            self.focused_action = action;
+            cx.notify();
+        }
+    }
+
+    fn set_held_action(&mut self, action: Option<RowAction>, cx: &mut Context<Self>) {
+        if self.held_action != action {
+            self.held_action = action;
+            cx.notify();
+        }
+    }
+
+    fn run(
+        &mut self,
+        login: String,
+        action: RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.submitting {
             return;
         }
-        let exists = self
-            .session
-            .read(cx)
-            .config()
-            .twitch
-            .channels
-            .iter()
-            .any(|channel| channel.login == login);
-        if exists {
+        if action == RowAction::Watch {
+            self.watch(&login, window, cx);
+            return;
+        }
+        if matches!(action, RowAction::Add { .. }) {
+            let _ = self
+                .owner
+                .update(cx, |workspace, cx| workspace.hide_player(cx));
+        }
+        if self.session.read(cx).saved_channel(&login).is_some() {
             self.session.update(cx, |session, cx| {
                 session.update_config(cx, |config| ops::set_active_channel(config, &login))
             });
-            window.remove_window();
+            self.finish_add(&login, action, window, cx);
             return;
         }
         self.submitting = true;
@@ -193,9 +267,41 @@ impl AddChannelDialog {
             .update(cx, |session, cx| session.add_channel(&login, cx));
         cx.spawn_in(window, async move |this, cx| {
             task.await;
-            let _ = this.update_in(cx, |_, window, _| window.remove_window());
+            let _ = this.update_in(cx, |dialog, window, cx| {
+                dialog.submitting = false;
+                dialog.finish_add(&login, action, window, cx);
+            });
         })
         .detach();
+    }
+
+    fn finish_add(
+        &mut self,
+        login: &str,
+        action: RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            RowAction::Add { keep_open: true } => {
+                self.input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
+                self.on_query_changed(cx);
+                cx.notify();
+            }
+            RowAction::Add { keep_open: false } => window.remove_window(),
+            RowAction::Watch | RowAction::AddAndWatch => self.watch(login, window, cx),
+        }
+    }
+
+    fn watch(&self, login: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner.clone();
+        let _ = self.main.update(cx, |_, main, cx| {
+            let _ = owner.update(cx, |workspace, cx| workspace.watch_channel(login, main, cx));
+        });
+        window.remove_window();
     }
 
     fn move_active(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -218,29 +324,121 @@ impl AddChannelDialog {
                     .position(|(_, candidate)| candidate == key)
             })
             .unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, selectable.len() as isize - 1) as usize;
-        let (index, key) = selectable[next].clone();
-        self.active = Some(key);
-        self.list.scroll_to_reveal_item(index);
-        cx.notify();
+        let next = (current + delta).rem_euclid(selectable.len() as isize) as usize;
+        let (index, key) = &selectable[next];
+        self.set_active(key, cx);
+        self.list.scroll_to_reveal_item(*index);
+    }
+
+    fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let held = RowAction::from_modifiers(keystroke.modifiers);
+        self.set_held_action(held, cx);
+        if keystroke.modifiers.alt {
+            return;
+        }
+        match keystroke.key.as_str() {
+            "down" => self.move_active(1, cx),
+            "up" => self.move_active(-1, cx),
+            "left" if held.is_none() && self.active.is_some() => {
+                self.set_focused_action(RowAction::Watch, cx)
+            }
+            "right" if held.is_none() && self.active.is_some() => {
+                self.set_focused_action(RowAction::ADD, cx)
+            }
+            "enter" => {
+                if let Some(login) = self.active_login() {
+                    self.run(login, held.unwrap_or(self.focused_action), window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "down" => {
-                cx.stop_propagation();
-                self.move_active(1, cx);
-            }
-            "up" => {
-                cx.stop_propagation();
-                self.move_active(-1, cx);
-            }
-            "escape" => {
-                cx.stop_propagation();
-                window.remove_window();
-            }
-            _ => {}
+        if event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            window.remove_window();
         }
+    }
+
+    fn render_actions(&self, login: &str, added: bool, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let container = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .tw_rounded_md()
+            .bg(palette.background.opacity(0.8))
+            .shadow_sm()
+            .border_1()
+            .border_color(palette.border.opacity(0.4));
+        if let Some(action) = self.held_action {
+            return container
+                .gap_1p5()
+                .py(px(2.))
+                .pl_1()
+                .pr_2p5()
+                .text_color(palette.foreground)
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lucide(action.icon(added)).size(px(14.))),
+                )
+                .child(
+                    div()
+                        .tw_text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(action.label(added)),
+                )
+                .into_any_element();
+        }
+        let action_button = |id: &'static str, action: RowAction, cx: &mut Context<Self>| {
+            let focused = self.focused_action == action;
+            let login = login.to_owned();
+            surface(id)
+                .colors(
+                    if focused {
+                        palette.muted
+                    } else {
+                        gpui_kit::transparent_black()
+                    },
+                    palette.muted,
+                )
+                .foreground(
+                    if focused {
+                        palette.foreground
+                    } else {
+                        palette.muted_foreground
+                    },
+                    palette.foreground,
+                )
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .tw_rounded_md()
+                .cursor_pointer()
+                .disabled(self.submitting)
+                .on_mouse_move(
+                    cx.listener(move |dialog, _, _, cx| dialog.set_focused_action(action, cx)),
+                )
+                .on_click(cx.listener(move |dialog, _, window, cx| {
+                    cx.stop_propagation();
+                    dialog.run(login.clone(), action, window, cx);
+                }))
+                .app_tooltip(Tooltip::text(action.label(added)))
+                .child(lucide(action.icon(added)).size(px(14.)))
+        };
+        container
+            .gap_1()
+            .p(px(2.))
+            .child(action_button("add-channel-watch", RowAction::Watch, cx))
+            .child(action_button("add-channel-add", RowAction::ADD, cx))
+            .into_any_element()
     }
 
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -250,17 +448,9 @@ impl AddChannelDialog {
         };
         let key = followed_channel_list_row_key(&row);
         let active = self.active.as_deref() == Some(key.as_str());
-        let is_added = |login: &str, cx: &Context<Self>| {
-            self.session
-                .read(cx)
-                .config()
-                .twitch
-                .channels
-                .iter()
-                .any(|channel| channel.login == login)
-        };
-        let row_shell = |id: String| {
+        let row_shell = |id: String, login: &str| {
             let hover_key = key.clone();
+            let login = login.to_owned();
             div()
                 .id(SharedString::from(id))
                 .flex()
@@ -278,45 +468,13 @@ impl AddChannelDialog {
                 .when(!active, |this| {
                     this.hover(move |style| style.bg(palette.muted))
                 })
-                .on_mouse_move(cx.listener(move |dialog, _, _, cx| {
-                    if dialog.active.as_deref() != Some(hover_key.as_str()) {
-                        dialog.active = Some(hover_key.clone());
-                        cx.notify();
-                    }
+                .on_mouse_move(
+                    cx.listener(move |dialog, _, _, cx| dialog.set_active(&hover_key, cx)),
+                )
+                .on_click(cx.listener(move |dialog, event: &ClickEvent, window, cx| {
+                    let action = RowAction::from_modifiers(event.modifiers());
+                    dialog.run(login.clone(), action.unwrap_or(RowAction::ADD), window, cx)
                 }))
-        };
-        let action = |is_added: bool| {
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_1p5()
-                .tw_rounded_md()
-                .bg(palette.background.opacity(0.8))
-                .py(px(2.))
-                .pl_1()
-                .pr_2p5()
-                .shadow_sm()
-                .border_1()
-                .border_color(palette.border.opacity(0.4))
-                .child(
-                    div()
-                        .size(px(24.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            lucide(if is_added { "arrow-right-left" } else { "plus" })
-                                .size(px(14.)),
-                        ),
-                )
-                .child(
-                    div()
-                        .tw_text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.foreground)
-                        .child(if is_added { "Switch" } else { "Add" }),
-                )
         };
         match row {
             FollowedChannelListRow::Header { id, label, count } => div()
@@ -341,11 +499,8 @@ impl AddChannelDialog {
                 )
                 .into_any_element(),
             FollowedChannelListRow::Add { login } => {
-                let click_login = login.clone();
-                row_shell(format!("add-row-{login}"))
-                    .on_click(cx.listener(move |dialog, _, window, cx| {
-                        dialog.add(click_login.clone(), window, cx)
-                    }))
+                let is_added = self.session.read(cx).saved_channel(&login).is_some();
+                row_shell(format!("add-row-{login}"), &login)
                     .child(
                         div()
                             .size(px(32.))
@@ -368,13 +523,15 @@ impl AddChannelDialog {
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!("Add {login}")),
                     )
-                    .when(active, |this| this.child(action(is_added(&login, cx))))
+                    .when(active, |this| {
+                        this.child(self.render_actions(&login, is_added, cx))
+                    })
                     .into_any_element()
             }
             FollowedChannelListRow::Channel(channel) => {
-                let is_added = is_added(&channel.login, cx);
-                let click_login = channel.login.clone();
-                let avatar = self.avatars.get(&channel.login).cloned();
+                let session = self.session.read(cx);
+                let is_added = session.saved_channel(&channel.login).is_some();
+                let avatar = session.profile_image_url(&channel.login).map(str::to_owned);
                 let game = channel.game_name.trim().to_owned();
                 let title = channel.title.trim().to_owned();
                 let meta = (channel.live && (!game.is_empty() || !title.is_empty())).then(|| {
@@ -402,10 +559,7 @@ impl AddChannelDialog {
                             this.child(div().flex_1().min_w_0().truncate().child(title.clone()))
                         })
                 });
-                row_shell(format!("channel-row-{}", channel.login))
-                    .on_click(cx.listener(move |dialog, _, window, cx| {
-                        dialog.add(click_login.clone(), window, cx)
-                    }))
+                row_shell(format!("channel-row-{}", channel.login), &channel.login)
                     .child(channel_avatar(
                         &channel.login,
                         avatar.as_deref(),
@@ -453,7 +607,9 @@ impl AddChannelDialog {
                                 .child(format_compact_count(channel.viewer_count)),
                         )
                     })
-                    .when(active, |this| this.child(action(is_added)))
+                    .when(active, |this| {
+                        this.child(self.render_actions(&channel.login, is_added, cx))
+                    })
                     .into_any_element()
             }
         }
@@ -605,6 +761,9 @@ impl Render for AddChannelDialog {
         self.frame
             .render(None, cx)
             .capture_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|dialog, event: &ModifiersChangedEvent, _, cx| {
+                dialog.set_held_action(RowAction::from_modifiers(event.modifiers), cx)
+            }))
             .child(search)
             .children(notice)
             .child(div().relative().flex_1().min_h_0().child(body).when(

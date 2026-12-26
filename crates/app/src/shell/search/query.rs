@@ -1,7 +1,8 @@
 use std::ops::Range;
 
 use peepochat_config::{
-    AppConfig, DeletedMessagesBehavior, GifMessageAppearance, nicknames::find_nickname_by_login,
+    AppConfig, DeletedMessagesBehavior, GifMessageAppearance, TwitchChannel,
+    nicknames::find_nickname_by_login,
 };
 use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_emotes::tokens::{find_message_urls, text_has_chat_mention};
@@ -174,12 +175,12 @@ impl Query {
         query
     }
 
-    pub fn scope(&self, config: &AppConfig) -> Vec<String> {
-        let defaults = super::super::hotkeys::visible_logins(config);
-        config
-            .twitch
-            .channels
-            .iter()
+    pub fn scope<'a>(
+        &self,
+        channels: impl Iterator<Item = &'a TwitchChannel>,
+        defaults: &[String],
+    ) -> Vec<String> {
+        channels
             .filter(|channel| {
                 self.channels.accepts(
                     !self.channels.exclude.is_empty() || defaults.contains(&channel.login),
@@ -423,7 +424,12 @@ mod tests {
             .find(|c| c.login == "other")
             .unwrap()
             .display_name = Some("Other Name".into());
-        let scope = |text| Query::parse(text).scope(&config);
+        let scope = |text| {
+            Query::parse(text).scope(
+                config.twitch.channels.iter(),
+                &super::super::super::hotkeys::visible_logins(&config),
+            )
+        };
         assert_eq!(scope("hello"), ["one", "two"]);
         assert_eq!(scope("in:#* !in:ONE"), ["two", "other"]);
         assert_eq!(scope("!in:two"), ["one", "other"]);

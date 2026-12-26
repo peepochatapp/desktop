@@ -166,7 +166,7 @@ pub(crate) mod tests {
 
     use gpui_kit::{
         AnyWindowHandle, AppContext, Context, Entity, IntoElement, Modifiers, Render,
-        TestAppContext, VisualTestContext, Window,
+        TestAppContext, VisualContext, VisualTestContext, Window,
     };
     use peepochat_config::{AppConfig, ops};
 
@@ -840,6 +840,165 @@ pub(crate) mod tests {
         session.read_with(cx, |s, _| {
             assert_eq!(s.config().twitch.active_channel_login, "other")
         });
+    }
+
+    fn open_picker(
+        main: AnyWindowHandle,
+        workspace: &Entity<Workspace>,
+        cx: &mut TestAppContext,
+    ) -> VisualTestContext {
+        main.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_add_channel(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        VisualTestContext::from_window(secondary(cx, main), cx)
+    }
+
+    fn saved_logins(session: &Entity<Session>, cx: &TestAppContext) -> Vec<String> {
+        session.read_with(cx, |session, _| {
+            session
+                .config()
+                .twitch
+                .channels
+                .iter()
+                .map(|channel| channel.login.clone())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn picker_watches_in_a_popout_without_joining_the_chat(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        let saved = saved_logins(&session, cx);
+        let mut picker = open_picker(main, &workspace, cx);
+        picker.simulate_input("stranger");
+        picker.simulate_keystrokes("shift-enter");
+        picker.run_until_parked();
+        let popout = secondary(cx, main);
+        assert_ne!(popout, picker.window_handle());
+        cx.update(|cx| assert!(crate::player::StreamPopouts::contains("stranger", cx)));
+        assert_eq!(saved_logins(&session, cx), saved);
+        session.read_with(cx, |session, _| {
+            assert!(session.room("stranger").is_none());
+            assert!(session.channel("stranger").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picker_joins_docked_streams_until_they_are_closed(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        cx.update(|cx| UiPrefs::update(cx, |state| state.player.open_in_popout = false));
+        cx.update(|cx| {
+            crate::images::ImageStore::install_failed_for_tests(
+                &["https://cdn.example/stranger.png"],
+                std::time::Instant::now(),
+                cx,
+            )
+        });
+        let saved = saved_logins(&session, cx);
+        session.update(cx, |session, _| {
+            session.cache_user(peepochat_model::TwitchUser {
+                id: "42".into(),
+                login: "stranger".into(),
+                display_name: "Stranger".into(),
+                profile_image_url: "https://cdn.example/stranger.png".into(),
+                description: String::new(),
+                broadcaster_type: String::new(),
+                created_at: None,
+            })
+        });
+        let mut picker = open_picker(main, &workspace, cx);
+        picker.simulate_input("stranger");
+        picker.simulate_keystrokes("left enter");
+        picker.run_until_parked();
+        assert_eq!(cx.windows(), vec![main]);
+        assert_eq!(saved_logins(&session, cx), saved);
+        let room = session.read_with(cx, |session, _| {
+            let channel = session.channel("stranger").unwrap();
+            assert_eq!(channel.display_name.as_deref(), Some("Stranger"));
+            assert_eq!(
+                channel.profile_image_url.as_deref(),
+                Some("https://cdn.example/stranger.png")
+            );
+            session.room("stranger").unwrap()
+        });
+        seed_chat(&session, "stranger", cx);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.update_config(cx, |config| ops::set_active_channel(config, "third"))
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.pane_for("stranger").is_some())
+        });
+
+        let mut view = VisualTestContext::from_window(main, cx);
+        view.simulate_keystrokes("ctrl-f");
+        view.run_until_parked();
+        let mut search = VisualTestContext::from_window(secondary(cx, main), cx);
+        search.simulate_input("number42");
+        search.run_until_parked();
+        jump_from_search(&mut search, "search-result-stranger-ping42");
+        search.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.pane_for("stranger").unwrap();
+            assert_eq!(
+                pane.read(cx).jump_position().map(|(id, _)| id),
+                Some("ping42")
+            );
+        });
+
+        let set_saved = |added: bool, cx: &mut TestAppContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.update_config(cx, |config| {
+                    if added {
+                        ops::set_active_channel(config, "stranger")
+                    } else {
+                        ops::remove_channel(config, "stranger")
+                    }
+                })
+            });
+            cx.run_until_parked();
+        };
+        for added in [true, false] {
+            set_saved(added, cx);
+            session.read_with(cx, |session, _| {
+                assert_eq!(session.room("stranger").as_ref(), Some(&room))
+            });
+        }
+
+        cx.dispatch_action(main, hotkeys::CloseChannel);
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| {
+            assert!(session.room("stranger").is_none());
+            assert!(session.channel("stranger").is_none());
+        });
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.pane_for("stranger").is_none());
+            assert!(!workspace.is_watching("stranger", cx));
+        });
+        assert!(!saved_logins(&session, cx).contains(&"stranger".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn picker_adds_several_channels_and_can_watch_the_last(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        let mut picker = open_picker(main, &workspace, cx);
+        for login in ["first", "second"] {
+            picker.simulate_input(login);
+            picker.simulate_keystrokes("ctrl-enter");
+            picker.run_until_parked();
+            assert_eq!(secondary(cx, main), picker.window_handle());
+            assert!(saved_logins(&session, cx).contains(&login.to_owned()));
+        }
+        picker.simulate_input("third");
+        picker.simulate_keystrokes("ctrl-shift-enter");
+        picker.run_until_parked();
+        assert!(saved_logins(&session, cx).contains(&"third".to_owned()));
+        assert_ne!(secondary(cx, main), picker.window_handle());
+        cx.update(|cx| assert!(crate::player::StreamPopouts::contains("third", cx)));
+        session.read_with(cx, |session, _| assert!(session.room("third").is_some()));
     }
 
     #[gpui_kit::test]

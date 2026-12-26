@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Task, WeakEntity};
 use indexmap::IndexMap;
-use peepochat_config::{AppConfig, ConfigStore, TwitchAccount};
+use peepochat_config::{AppConfig, ConfigStore, TwitchAccount, TwitchChannel};
 use peepochat_config::{
     find_split_containing_channel, is_unread_indicator_enabled_for_channel,
     is_unread_indicator_enabled_for_split,
@@ -93,11 +93,6 @@ pub enum SessionEvent {
 pub enum NoticeLevel {
     Success,
     Error,
-}
-
-pub struct FollowedChannels {
-    pub rows: Vec<peepochat_twitch::channel::FollowedChannelRow>,
-    pub avatars: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,6 +189,23 @@ impl SessionFlush {
     }
 }
 
+fn channel_from_user(user: &TwitchUser) -> TwitchChannel {
+    peepochat_config::create_twitch_channel(
+        &user.login,
+        Some(user.display_name.clone()).filter(|name| !name.is_empty()),
+        Some(user.profile_image_url.clone()).filter(|url| !url.is_empty()),
+    )
+}
+
+fn apply_channel_profile(channel: &mut TwitchChannel, user: &TwitchUser) {
+    if !user.display_name.is_empty() {
+        channel.display_name = Some(user.display_name.clone());
+    }
+    if !user.profile_image_url.is_empty() {
+        channel.profile_image_url = Some(user.profile_image_url.clone());
+    }
+}
+
 pub struct Session {
     pub pings: pings::Center,
     dir: std::path::PathBuf,
@@ -208,6 +220,7 @@ pub struct Session {
     save_generation: u64,
     _read_task: Task<()>,
     rooms: IndexMap<String, Entity<Room>>,
+    watched_channels: IndexMap<String, TwitchChannel>,
     room_assets: HashMap<String, RoomAssets>,
     read: IrcHandle,
     send: Option<IrcHandle>,
@@ -359,6 +372,7 @@ impl Session {
             save_task: None,
             save_generation: 0,
             rooms: IndexMap::new(),
+            watched_channels: IndexMap::new(),
             room_assets: HashMap::new(),
             read,
             send: None,
@@ -623,6 +637,69 @@ impl Session {
         self.rooms.get(login).cloned()
     }
 
+    pub fn saved_channel(&self, login: &str) -> Option<&TwitchChannel> {
+        self.config
+            .twitch
+            .channels
+            .iter()
+            .find(|channel| channel.login == login)
+    }
+
+    pub fn channel(&self, login: &str) -> Option<&TwitchChannel> {
+        self.saved_channel(login)
+            .or_else(|| self.watched_channels.get(login))
+    }
+
+    pub fn channels(&self) -> impl Iterator<Item = &TwitchChannel> {
+        self.config.twitch.channels.iter().chain(
+            self.watched_channels
+                .values()
+                .filter(|channel| self.saved_channel(&channel.login).is_none()),
+        )
+    }
+
+    fn channel_logins(&self) -> Vec<String> {
+        self.channels()
+            .map(|channel| channel.login.clone())
+            .collect()
+    }
+
+    pub fn set_watched_channels(&mut self, logins: &[String], cx: &mut Context<Self>) {
+        if self.watched_channels.keys().eq(logins) {
+            return;
+        }
+        let previous = self.channel_logins();
+        self.watched_channels = logins
+            .iter()
+            .map(|login| {
+                let channel = self
+                    .channel(login)
+                    .cloned()
+                    .or_else(|| {
+                        self.user_cache
+                            .get(login)
+                            .map(|user| channel_from_user(user))
+                    })
+                    .unwrap_or_else(|| peepochat_config::create_twitch_channel(login, None, None));
+                (login.clone(), channel)
+            })
+            .collect();
+        if self.channel_logins() != previous {
+            self.sync_rooms(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn release_watched_channel(&mut self, login: &str, cx: &mut Context<Self>) {
+        let remaining: Vec<String> = self
+            .watched_channels
+            .keys()
+            .filter(|watched| *watched != login)
+            .cloned()
+            .collect();
+        self.set_watched_channels(&remaining, cx);
+    }
+
     pub fn member_badges(&self) -> Arc<HashMap<String, ResolvedMemberBadge>> {
         self.member_badges.clone()
     }
@@ -882,13 +959,7 @@ impl Session {
     }
 
     fn sync_rooms(&mut self, startup: bool, cx: &mut Context<Self>) {
-        let desired: Vec<String> = self
-            .config
-            .twitch
-            .channels
-            .iter()
-            .map(|channel| channel.login.clone())
-            .collect();
+        let desired = self.channel_logins();
         let desired_set: HashSet<&String> = desired.iter().collect();
         let departed_room_ids: Vec<String> = self
             .rooms
@@ -930,10 +1001,12 @@ impl Session {
         {
             send.probe_send_status(added.clone());
         }
-        for login in added {
-            self.rebuild_room_catalog(&login, cx);
-            self.request_recent_messages(&login, startup, cx);
+        for login in &added {
+            self.rebuild_room_catalog(login, cx);
+            self.rebuild_room_badges(login, cx);
+            self.request_recent_messages(login, startup, cx);
         }
+        self.poll_added_rooms(added, cx);
         self.sync_eventsub(cx);
         self.sync_seventv_live(cx);
     }
@@ -1947,6 +2020,30 @@ impl Session {
         ));
     }
 
+    fn poll_added_rooms(&self, logins: Vec<String>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.offline_mode {
+            return;
+        }
+        let Some(helix) = self.helix.clone().filter(|_| !logins.is_empty()) else {
+            return;
+        };
+        let generation = self.auth_generation;
+        cx.spawn(async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+            let Ok(poll) =
+                runtime::spawn(async move { poll_channels(&helix, &logins).await }).await
+            else {
+                return;
+            };
+            let _ = this.update(cx, |session, cx| {
+                if session.auth_generation == generation {
+                    session.apply_poll(poll, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_poll(&mut self, mut poll: ChannelPoll, cx: &mut Context<Self>) {
         if let Some(streams) = poll.streams {
             for (login, room) in &self.rooms {
@@ -2006,16 +2103,23 @@ impl Session {
                         .iter()
                         .find(|user| user.login.eq_ignore_ascii_case(&channel.login))
                     {
-                        if !user.display_name.is_empty() {
-                            channel.display_name = Some(user.display_name.clone());
-                        }
-                        if !user.profile_image_url.is_empty() {
-                            channel.profile_image_url = Some(user.profile_image_url.clone());
-                        }
+                        apply_channel_profile(channel, user);
                     }
                 }
                 next
             });
+            for user in &users {
+                let login = normalize_login(&user.login);
+                let Some(channel) = self.watched_channels.get_mut(&login) else {
+                    continue;
+                };
+                let previous = channel.clone();
+                apply_channel_profile(channel, user);
+                if *channel != previous {
+                    self.bump_room_picker_revision(&login, cx);
+                    cx.notify();
+                }
+            }
             if !updated_ids.is_empty() {
                 self.rebuild_affected_room_pickers(&updated_ids, &updated_logins, cx);
             }
@@ -2493,11 +2597,7 @@ impl Session {
             let user = lookup.await;
             let _ = this.update(cx, |session, cx| {
                 let profile = match user {
-                    Some(user) => peepochat_config::create_twitch_channel(
-                        &user.login,
-                        Some(user.display_name.clone()).filter(|name| !name.is_empty()),
-                        Some(user.profile_image_url.clone()).filter(|url| !url.is_empty()),
-                    ),
+                    Some(user) => channel_from_user(&user),
                     None => peepochat_config::create_twitch_channel(&login, None, None),
                 };
                 session.update_config(cx, |config| {
@@ -2510,7 +2610,7 @@ impl Session {
     pub fn load_follows(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Task<Result<FollowedChannels, String>> {
+    ) -> Task<Result<Vec<peepochat_twitch::channel::FollowedChannelRow>, String>> {
         let (Some(helix), Some(account)) = (self.helix.clone(), self.account().cloned()) else {
             return Task::ready(Err("Sign in to search channels you follow.".into()));
         };
@@ -2529,35 +2629,36 @@ impl Session {
                     .get_followed_live_streams(&account.id, None)
                     .await
                     .unwrap_or_default();
-                let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
-                let mut avatars = HashMap::new();
+                let rows =
+                    peepochat_twitch::channel::build_followed_channel_rows(&channels, &streams);
+                let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+                let mut users = Vec::new();
                 for chunk in ids.chunks(100) {
-                    let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-                    if let Ok(users) = helix.get_users_by_id(&refs).await {
-                        for user in users {
-                            avatars.insert(user.login.to_lowercase(), user.profile_image_url);
-                        }
+                    if let Ok(found) = helix.get_users_by_id(chunk).await {
+                        users.extend(found);
                     }
                 }
-                Ok::<_, peepochat_twitch::helix::HelixError>(FollowedChannels {
-                    rows: peepochat_twitch::channel::build_followed_channel_rows(
-                        &channels, &streams,
-                    ),
-                    avatars,
-                })
+                Ok::<_, peepochat_twitch::helix::HelixError>((rows, users))
             })
             .await;
-            let same_generation = this
-                .read_with(cx, |session, _| session.auth_generation == generation)
-                .unwrap_or(false);
-            if !same_generation {
-                return Err("Account changed.".into());
-            }
-            match result {
-                Ok(Ok(follows)) => Ok(follows),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("Could not load followed channels.".into()),
-            }
+            this.update(cx, |session, _| {
+                if session.auth_generation != generation {
+                    return Err("Account changed.".into());
+                }
+                match result {
+                    Ok(Ok((rows, users))) => {
+                        for user in users {
+                            session
+                                .user_cache
+                                .insert(normalize_login(&user.login), Arc::new(user));
+                        }
+                        Ok(rows)
+                    }
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("Could not load followed channels.".into()),
+                }
+            })
+            .unwrap_or_else(|_| Err("Account changed.".into()))
         })
     }
 
@@ -3101,6 +3202,45 @@ mod tests {
             None
         );
         assert!(!AccountRosterStore::new(dir.path().to_path_buf()).exists());
+    }
+
+    #[gpui_kit::test]
+    fn temporary_channels_load_profiles_and_stay_out_of_the_config(cx: &mut TestAppContext) {
+        runtime::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = ops::set_active_channel(&create_default_config(), "saved");
+        let session = cx.update(|cx| Session::offline(dir.path().into(), config, cx));
+        session.update(cx, |session, cx| {
+            let before = session.config.twitch.clone();
+            session.set_watched_channels(&["saved".into(), "guest".into()], cx);
+            let logins: Vec<_> = session.channels().map(|c| c.login.clone()).collect();
+            assert_eq!(logins, ["saved", "guest"]);
+            assert_eq!(session.rooms.len(), 2);
+
+            let user = login_fixture("7", "guest", "Guest", "token", None)
+                .2
+                .unwrap();
+            session.apply_poll(
+                super::ChannelPoll {
+                    offline_info: Default::default(),
+                    logins: ["guest".to_owned()].into(),
+                    streams: Some(Vec::new()),
+                    users: Some(vec![user]),
+                },
+                cx,
+            );
+            let guest = session.channel("guest").unwrap();
+            assert_eq!(guest.display_name.as_deref(), Some("Guest"));
+            assert_eq!(
+                guest.profile_image_url.as_deref(),
+                Some("https://example.com/guest.png")
+            );
+            assert_eq!(session.config.twitch, before);
+
+            session.set_watched_channels(&[], cx);
+            assert!(session.room("guest").is_none());
+            assert!(session.room("saved").is_some());
+        });
     }
 
     #[gpui_kit::test]

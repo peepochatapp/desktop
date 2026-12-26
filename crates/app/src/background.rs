@@ -190,7 +190,7 @@ fn deliver_alert(session: &Entity<Session>, alert: &Alert, cx: &mut App) {
     }
     let owner = state.active_account_id().unwrap_or_default().to_owned();
     let notification = alert.notification(&owner);
-    let cached = state.ping_avatar(&alert.sender).map(str::to_owned);
+    let cached = state.profile_image_url(&alert.sender).map(str::to_owned);
     let lookup = cached
         .is_none()
         .then(|| session.update(cx, |session, cx| session.fetch_user(&alert.sender, cx)));

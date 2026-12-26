@@ -1119,3 +1119,52 @@ fn render_player_screenshots() {
     .expect("enter fullscreen");
     capture(&mut cx, window, &output, "player-fullscreen-dark");
 }
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_add_channel_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        output,
+        ..
+    } = fixture();
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_add_channel(window, cx));
+    })
+    .expect("open add channel");
+    cx.run_until_parked();
+    let picker = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("add channel window");
+    let press = |cx: &mut HeadlessAppContext, key: &'static str| {
+        let keystroke = gpui_kit::Keystroke::parse(key)
+            .expect("keystroke")
+            .with_simulated_ime();
+        let _ = cx.update_window(picker, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx)
+        });
+        cx.run_until_parked();
+    };
+    for key in ["l", "i", "r", "i"] {
+        press(&mut cx, key);
+    }
+    press(&mut cx, "left");
+    capture(&mut cx, picker, &output, "add-channel-actions");
+    for (name, modifiers) in [
+        ("watch", Modifiers::shift()),
+        ("add", Modifiers::control()),
+        ("add-and-watch", Modifiers::control_shift()),
+    ] {
+        dispatch(
+            &mut cx,
+            picker,
+            PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+                modifiers,
+                capslock: Default::default(),
+            }),
+        );
+        capture(&mut cx, picker, &output, &format!("add-channel-{name}"));
+    }
+}

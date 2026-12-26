@@ -77,11 +77,7 @@ impl Search {
         let channel_label = (self.scope.len() > 1).then(|| {
             self.session
                 .read(cx)
-                .config()
-                .twitch
-                .channels
-                .iter()
-                .find(|c| c.login == channel)
+                .channel(channel)
                 .map(channel_label)
                 .unwrap_or_else(|| channel.to_owned())
         });
@@ -246,11 +242,7 @@ impl Search {
                     let expected = self
                         .session
                         .read(cx)
-                        .config()
-                        .twitch
-                        .channels
-                        .iter()
-                        .find(|c| c.login == channel.as_str())
+                        .channel(channel.as_str())
                         .map(channel_label);
                     match (&cached.channel_label, expected) {
                         (Some(current), Some(expected)) => *current == expected,

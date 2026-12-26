@@ -326,7 +326,34 @@ impl Workspace {
             .update(cx, |session, cx| session.update_config(cx, update));
     }
 
+    fn is_temporary(&self, login: &str, cx: &App) -> bool {
+        self.watch.is_watching(login) && self.session.read(cx).saved_channel(login).is_none()
+    }
+
+    fn leave_channel(&mut self, login: &str, cx: &mut Context<Self>) {
+        if self.is_temporary(login, cx) {
+            self.close_player(login, cx);
+        } else {
+            self.update_config(cx, |config| ops::remove_channel(config, login));
+        }
+    }
+
     fn show_channel(&mut self, channel: &str, cx: &mut Context<Self>) {
+        if self.is_temporary(channel, cx) {
+            self.player_chat_hidden = false;
+            self.switch_player_chat(channel, cx);
+            self.show_player(Some(channel), cx);
+            return;
+        }
+        if self.session.read(cx).saved_channel(channel).is_none() {
+            self.close_menu(cx);
+            self.push_toast(
+                NoticeLevel::Error,
+                format!("{channel} isn't in your channels."),
+                cx,
+            );
+            return;
+        }
         self.hide_player(cx);
         self.update_config(cx, |config| {
             if let Some(split) =
@@ -368,15 +395,9 @@ impl Workspace {
     }
 
     fn prune_panes(&mut self, cx: &App) {
-        let logins: HashSet<&str> = self
-            .config(cx)
-            .twitch
-            .channels
-            .iter()
-            .map(|channel| channel.login.as_str())
-            .collect();
+        let session = self.session.read(cx);
         self.panes
-            .retain(|login, _| logins.contains(login.as_str()));
+            .retain(|login, _| session.channel(login).is_some());
     }
 
     fn pane(
@@ -556,9 +577,10 @@ impl Workspace {
         );
         self.add_channel = Some(SecondaryWindow::Opening);
         let owner = cx.entity();
+        let main = window.window_handle();
         let session = self.session.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| AddChannelDialog::new(&owner, session, window, cx))
+            cx.new(|cx| AddChannelDialog::new(&owner, main, session, window, cx))
         });
         cx.spawn(async move |this, cx| {
             let result = opening.await;
