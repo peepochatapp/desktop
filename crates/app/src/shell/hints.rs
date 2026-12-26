@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use super::{Workspace, hotkeys};
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, radius};
 
 #[derive(Default)]
 pub(super) struct ShortcutHints {
@@ -135,7 +135,7 @@ impl HintKeys {
                         .min_w(px(16. * scale))
                         .h(px(16. * scale))
                         .px(px(3. * scale))
-                        .rounded(px(4. * scale))
+                        .rounded(radius(4. * scale))
                         .text_size(px(10. * scale))
                         .line_height(px(14. * scale));
                     if overlay {

@@ -56,6 +56,7 @@ fn main() -> anyhow::Result<()> {
             tracing::error!(%error, "failed to load bundled fonts");
         }
         UiPrefs::init(UiStateStore::new(runtime::config_dir()), cx);
+        theme::ThemeLibrary::init(runtime::config_dir().join("themes"), cx);
         spellcheck::init(runtime::config_dir().join("dictionaries"), cx);
         shell::hotkeys::bind_keys(cx);
         updates::init(cx);

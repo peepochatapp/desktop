@@ -8,20 +8,47 @@ use peepochat_config::{CHAT_EMOTE_SCALE_DEFAULT, MessageTimestampFormat};
 use super::widgets::{SwitchRow, field_row, group, section, segmented, slider_row, tab};
 use super::{Settings, toggle};
 use crate::chat::row::lucide;
-use crate::theme::{ActivePalette, ColorScheme, ThemeMode, apply_theme};
-use crate::ui::button::surface;
+use crate::theme::{ActivePalette, ColorScheme, ThemeLibrary, ThemeMode, sync_theme};
+use crate::ui::button::{Button, surface};
 use crate::ui::slider::Slider;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
-fn set_theme(mode: ThemeMode, scheme: ColorScheme, window: &mut Window, cx: &mut App) {
-    UiPrefs::update(cx, |state| {
-        state.theme_mode = mode;
-        state.color_scheme = scheme;
-    });
-    apply_theme(mode, scheme, window.appearance(), Some(window), cx);
-    window.refresh();
+pub(super) fn update_theme(
+    window: &mut Window,
+    cx: &mut App,
+    update: impl FnOnce(&mut crate::ui_state::UiState),
+) {
+    UiPrefs::update(cx, update);
+    sync_theme(window.appearance(), cx);
+}
+
+pub(super) fn theme_tile(id: SharedString, selected: bool, cx: &App) -> Button {
+    let palette = *cx.palette();
+    surface(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .tw_rounded_md()
+        .border_1()
+        .tw_text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .map(|this| {
+            if selected {
+                let fill = palette.primary.opacity(0.1);
+                this.colors(fill, fill)
+                    .border_colors(palette.primary, palette.primary)
+                    .foreground(palette.foreground, palette.foreground)
+            } else {
+                this.colors(gpui_kit::transparent_black(), palette.muted)
+                    .border_colors(palette.border, palette.border)
+                    .foreground(palette.muted_foreground, palette.foreground)
+            }
+        })
 }
 
 fn format_emote_scale(value: u32) -> String {
@@ -48,45 +75,25 @@ impl Settings {
             true,
             false,
             move |mode, window, cx| {
-                let scheme = UiPrefs::state(cx).color_scheme;
-                set_theme(mode, scheme, window, cx);
+                update_theme(window, cx, |state| state.theme_mode = mode);
             },
             cx,
         );
 
         let mut schemes = div().grid().grid_cols(2).gap_2();
         for scheme in ColorScheme::ALL {
-            let selected = prefs.color_scheme == scheme;
+            let selected = prefs.custom_theme.is_none() && prefs.color_scheme == scheme;
             schemes = schemes.child(
-                surface(SharedString::from(format!(
-                    "settings-scheme-{}",
-                    scheme.label()
-                )))
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .tw_rounded_md()
-                .border_1()
-                .tw_text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .map(|this| {
-                    if selected {
-                        let fill = palette.primary.opacity(0.1);
-                        this.colors(fill, fill)
-                            .border_colors(palette.primary, palette.primary)
-                            .foreground(palette.foreground, palette.foreground)
-                    } else {
-                        this.colors(gpui_kit::transparent_black(), palette.muted)
-                            .border_colors(palette.border, palette.border)
-                            .foreground(palette.muted_foreground, palette.foreground)
-                    }
-                })
+                theme_tile(
+                    SharedString::from(format!("settings-scheme-{}", scheme.label())),
+                    selected,
+                    cx,
+                )
                 .on_click(move |_, window, cx| {
-                    let mode = UiPrefs::state(cx).theme_mode;
-                    set_theme(mode, scheme, window, cx);
+                    update_theme(window, cx, |state| {
+                        state.color_scheme = scheme;
+                        state.custom_theme = None;
+                    });
                 })
                 .child(
                     div()
@@ -100,6 +107,14 @@ impl Settings {
                 .child(scheme.label()),
             );
         }
+
+        let mode_note = ThemeLibrary::selected(cx).and_then(|theme| {
+            let mode = theme.only_mode()?.label().to_lowercase();
+            Some(format!(
+                "{} is always {mode}. Your choice here applies to other themes.",
+                theme.name
+            ))
+        });
 
         let timestamps = segmented(
             "settings-timestamps",
@@ -314,8 +329,9 @@ impl Settings {
         );
 
         tab(vec![
-            section("Theme", None, theme, cx),
+            section("Theme", mode_note.as_deref(), theme, cx),
             section("Color scheme", None, schemes, cx),
+            self.render_custom_themes(cx),
             section("Timestamps", None, timestamps, cx),
             section("Message list", None, message_list, cx),
             section("Typography", None, typography, cx),

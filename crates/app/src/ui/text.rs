@@ -1,5 +1,7 @@
 use gpui_kit::{Pixels, Styled, px, relative, rems};
 
+use crate::theme::radius;
+
 pub trait TailwindText: Styled + Sized {
     fn tw_text_xs(self) -> Self {
         self.text_size(rems(0.75)).line_height(relative(1. / 0.75))
@@ -22,20 +24,26 @@ pub trait TailwindText: Styled + Sized {
 
 impl<T: Styled> TailwindText for T {}
 
-pub const RADIUS_LG_INNER: Pixels = px(9.);
+pub fn radius_inner(outer: f32) -> Pixels {
+    (radius(outer) - px(1.)).max(px(0.))
+}
+
+pub fn radius_lg_inner() -> Pixels {
+    radius_inner(10.)
+}
 
 pub trait ShadcnRadius: Styled + Sized {
     fn tw_rounded_sm(self) -> Self {
-        self.rounded(px(6.))
+        self.rounded(radius(6.))
     }
     fn tw_rounded_md(self) -> Self {
-        self.rounded(px(8.))
+        self.rounded(radius(8.))
     }
     fn tw_rounded_lg(self) -> Self {
-        self.rounded(px(10.))
+        self.rounded(radius(10.))
     }
     fn tw_rounded_xl(self) -> Self {
-        self.rounded(px(14.))
+        self.rounded(radius(14.))
     }
 }
 

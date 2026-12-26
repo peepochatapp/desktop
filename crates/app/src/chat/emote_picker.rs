@@ -369,7 +369,7 @@ impl EmotePicker {
                         .tw_rounded_md()
                         .bg(palette.muted.opacity(0.15))
                         .when(emote.zero_width, |this| {
-                            this.border_1().border_color(gpui_kit::rgb(0xdcaa32))
+                            this.border_1().border_color(palette.emote_zero_width)
                         })
                         .cursor_pointer()
                         .hover(move |style| style.bg(palette.muted.opacity(0.5)))

@@ -8,7 +8,7 @@ use gpui_kit::{
 
 use super::{LinkPreview, LinkPreviewSettings, PreviewRequest, PreviewStatus, hovered, status};
 use crate::images::{ImageStatus, ImageStore, remote_image};
-use crate::theme::{ActivePalette, Palette};
+use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::tooltip::Tooltip;
 use crate::ui_state::UiPrefs;
 
@@ -96,7 +96,7 @@ fn bar(width: f32, height: f32, palette: &Palette) -> Skeleton {
     Skeleton::new()
         .w(px(width))
         .h(px(height))
-        .rounded(px(4.))
+        .rounded(radius(4.))
         .bg(palette.background.opacity(0.2))
 }
 
@@ -202,13 +202,13 @@ fn thumbnail(url: SharedString, palette: &Palette, cx: &mut App) -> Option<AnyEl
                 div()
                     .w(px(WIDTH))
                     .h(px(THUMBNAIL_HEIGHT))
-                    .rounded(px(THUMBNAIL_RADIUS))
+                    .rounded(radius(THUMBNAIL_RADIUS))
                     .bg(palette.background.opacity(0.1))
                     .child(
                         remote_image(url)
                             .without_redirects()
                             .size_full()
-                            .corner_radius(px(THUMBNAIL_RADIUS))
+                            .corner_radius(radius(THUMBNAIL_RADIUS))
                             .object_fit(if covers {
                                 ObjectFit::Cover
                             } else {

@@ -18,7 +18,7 @@ use crate::chat::user_card::UserCard;
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::shell::Workspace;
-use crate::theme::{ColorScheme, ThemeMode, apply_theme};
+use crate::theme::{ColorScheme, ThemeLibrary, ThemeMode, apply_theme, sync_theme};
 use crate::tray::Tray;
 use crate::ui_state::{UiPrefs, UiStateStore};
 use crate::uploads::UploaderSettings;
@@ -228,7 +228,6 @@ fn fixture() -> Fixture {
             ThemeMode::Dark,
             ColorScheme::Gray,
             cx.window_appearance(),
-            None,
             cx,
         );
         images::ImageStore::init(cx);
@@ -310,13 +309,7 @@ fn render_upload_screenshots() {
                 ..Default::default()
             };
         });
-        apply_theme(
-            ThemeMode::Dark,
-            ColorScheme::Gray,
-            window.appearance(),
-            Some(window),
-            cx,
-        );
+        apply_theme(ThemeMode::Dark, ColorScheme::Gray, window.appearance(), cx);
         session.update(cx, |session, cx| session.mock_connection(cx));
     });
     let composer = cx.update(|cx| {
@@ -989,13 +982,7 @@ fn render_screenshots() {
         .expect("close settings");
     let _ = cx.update_window(window, |_, window, cx| {
         UiPrefs::update(cx, |state| state.theme_mode = ThemeMode::Light);
-        apply_theme(
-            ThemeMode::Light,
-            ColorScheme::Gray,
-            window.appearance(),
-            Some(window),
-            cx,
-        );
+        apply_theme(ThemeMode::Light, ColorScheme::Gray, window.appearance(), cx);
     });
     capture(&mut cx, window, &output, "workspace-light");
 
@@ -1166,5 +1153,64 @@ fn render_add_channel_screenshots() {
             }),
         );
         capture(&mut cx, picker, &output, &format!("add-channel-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_custom_theme_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        output,
+        ..
+    } = fixture();
+    let themes = tempfile::tempdir().expect("themes dir");
+    for (file, source) in [
+        (
+            "square.toml",
+            r##"
+name = "Rosé square"
+author = "rcw"
+radius = 0
+[fonts]
+size = 14
+ui = "No Such Font"
+[palette]
+rose = "#ebbcba"
+[dark]
+background = "#191724"
+foreground = "#e0def4"
+primary = "$rose"
+[light]
+background = "#faf4ed"
+foreground = "#575279"
+primary = "#d7827e"
+"##,
+        ),
+        (
+            "round.toml",
+            "name = \"Round and green\"\nradius = 20\n[light]\nbackground = \"#e8f5e9\"\nforeground = \"#1b3a1e\"\nprimary = \"#2e7d32\"",
+        ),
+        ("broken.toml", "[dark]\nprimary = \"reddish\""),
+    ] {
+        std::fs::write(themes.path().join(file), source).expect("write theme");
+    }
+    cx.update(|cx| ThemeLibrary::open(themes.path().into(), cx));
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
+    });
+    cx.run_until_parked();
+    let settings = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("settings window");
+    for id in ["square", "round"] {
+        cx.update(|cx| {
+            UiPrefs::update(cx, |state| state.custom_theme = Some(id.into()));
+            sync_theme(cx.window_appearance(), cx);
+        });
+        capture(&mut cx, window, &output, &format!("theme-{id}-workspace"));
+        capture(&mut cx, settings, &output, &format!("theme-{id}-settings"));
     }
 }

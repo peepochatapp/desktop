@@ -23,7 +23,7 @@ use crate::chat::row::lucide;
 use crate::images::preview_image;
 use crate::runtime;
 use crate::session::NoticeLevel;
-use crate::theme::{ActivePalette, Palette};
+use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::button::surface;
 use crate::ui::text::ShadcnRadius;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
@@ -758,7 +758,7 @@ fn render_chip(
         Some(image) => img(ImageSource::Render(image.clone()))
             .size(px(14.))
             .flex_shrink_0()
-            .rounded(px(2.))
+            .rounded(radius(2.))
             .object_fit(ObjectFit::Cover)
             .into_any_element(),
         None => {
@@ -784,7 +784,7 @@ fn render_chip(
         .h(token.line_height() - px(2.))
         .max_w(token.available_width().min(px(CHIP_MAX_WIDTH)))
         .px(px(3.))
-        .rounded(px(4.))
+        .rounded(radius(4.))
         .border_1()
         .map(|this| {
             if token.is_selected() {
@@ -833,7 +833,7 @@ fn render_preview(image: Option<Arc<RenderImage>>, label: SharedString) -> AnyEl
         img(ImageSource::Render(image))
             .w(px(width * scale))
             .h(px(height * scale))
-            .rounded(px(4.))
+            .rounded(radius(4.))
     });
     div()
         .max_w(px(PREVIEW_WIDTH))

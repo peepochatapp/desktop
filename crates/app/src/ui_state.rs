@@ -36,6 +36,7 @@ pub struct UiState {
     pub update_channel: crate::updates::Channel,
     pub theme_mode: ThemeMode,
     pub color_scheme: ColorScheme,
+    pub custom_theme: Option<String>,
     pub sidebar_visible: bool,
     pub window: Option<WindowGeometry>,
     pub stream_tooltip_preview: bool,
@@ -80,6 +81,7 @@ impl Default for UiState {
             update_channel: crate::updates::Channel::installed(),
             theme_mode: ThemeMode::System,
             color_scheme: ColorScheme::Gray,
+            custom_theme: None,
             sidebar_visible: true,
             window: None,
             stream_tooltip_preview: false,
@@ -203,6 +205,7 @@ mod tests {
             update_channel: crate::updates::Channel::Nightly,
             theme_mode: ThemeMode::Dark,
             color_scheme: ColorScheme::Purple,
+            custom_theme: Some("rose-pine".into()),
             sidebar_visible: false,
             window: Some(WindowGeometry {
                 x: 10.0,
@@ -252,6 +255,7 @@ mod tests {
         .expect("write");
         let partial = store.load();
         assert_eq!(partial.theme_mode, ThemeMode::Light);
+        assert_eq!(partial.custom_theme, None);
         assert!(partial.sidebar_visible);
         assert!(partial.automatic_update_checks);
         assert!(!partial.stream_tooltip_preview);

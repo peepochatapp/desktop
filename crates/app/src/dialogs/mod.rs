@@ -5,7 +5,7 @@ use gpui_kit::{
     App, Div, FontWeight, InteractiveElement, ParentElement, Stateful, Styled, div, px,
 };
 
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, radius};
 use crate::ui::text::TailwindText;
 
 pub const RING_WIDTH: f32 = 1.;
@@ -20,7 +20,7 @@ pub fn dialog_frame(id: &'static str, width: gpui_kit::Pixels, cx: &App) -> Stat
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(14. + RING_WIDTH))
+        .rounded(radius(14. + RING_WIDTH))
         .border(px(RING_WIDTH))
         .border_color(palette.foreground.opacity(0.1))
         .bg(palette.popover)

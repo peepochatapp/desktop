@@ -17,9 +17,9 @@ use super::{PendingImport, Settings};
 use crate::chat::row::lucide;
 use crate::runtime;
 use crate::session::NoticeLevel;
-use crate::theme::{ActivePalette, apply_theme};
+use crate::theme::{ActivePalette, sync_theme};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, surface};
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui::text::{ShadcnRadius, TailwindText, radius_lg_inner};
 use crate::ui_state::{UiPrefs, UiState};
 
 const MAX_VISIBLE_SIDEBAR_ITEMS: usize = 6;
@@ -338,19 +338,14 @@ impl Settings {
         UiPrefs::update(cx, |state| {
             state.theme_mode = defaults.theme_mode;
             state.color_scheme = defaults.color_scheme;
+            state.custom_theme = defaults.custom_theme;
             state.link_previews = defaults.link_previews;
             state.file_uploader = defaults.file_uploader;
             state.spellcheck = defaults.spellcheck;
         });
         crate::spellcheck::Spellcheck::remove_all(cx);
         crate::shell::hotkeys::save(Default::default(), cx);
-        apply_theme(
-            defaults.theme_mode,
-            defaults.color_scheme,
-            window.appearance(),
-            Some(window),
-            cx,
-        );
+        sync_theme(window.appearance(), cx);
         self.data_busy = false;
         self.confirming_delete = false;
         window.remove_window();
@@ -425,7 +420,7 @@ impl Settings {
                     .border_t_1()
                     .border_color(palette.border)
                     .bg(palette.muted.opacity(0.2))
-                    .rounded_b(RADIUS_LG_INNER)
+                    .rounded_b(radius_lg_inner())
                     .p_3()
                     .child(summary_label("What's included", cx))
                     .child(included)
@@ -479,7 +474,7 @@ impl Settings {
                         .border_t_1()
                         .border_color(palette.border)
                         .bg(palette.muted.opacity(0.2))
-                        .rounded_b(RADIUS_LG_INNER)
+                        .rounded_b(radius_lg_inner())
                         .px_3()
                         .py_2p5()
                         .child(
@@ -632,7 +627,7 @@ impl Settings {
                         .border_t_1()
                         .border_color(palette.destructive.opacity(0.2))
                         .bg(palette.destructive.opacity(0.05))
-                        .rounded_b(RADIUS_LG_INNER)
+                        .rounded_b(radius_lg_inner())
                         .px_3()
                         .py_2p5()
                         .child(

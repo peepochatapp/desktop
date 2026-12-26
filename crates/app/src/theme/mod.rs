@@ -1,13 +1,21 @@
 mod color;
+mod custom;
+mod derive;
+mod library;
 mod palette;
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px};
+use gpui_kit::{App, Global, Hsla, Pixels, SharedString, WindowAppearance, px};
 
 pub use color::parse_hex_color;
+pub use custom::CustomTheme;
+pub use library::ThemeLibrary;
 pub use palette::{ColorScheme, Palette, ThemeMode};
+
+use crate::ui_state::UiPrefs;
 
 pub const UI_FONT_FAMILY: &str = "Outfit";
 pub const GENERIC_MONOSPACE: &str = "monospace";
@@ -24,12 +32,56 @@ const MONO_FONT_CANDIDATES: [&str; 9] = [
     "Ubuntu Mono",
 ];
 
-#[derive(Debug, Clone, Copy)]
-pub struct AppTheme {
+const DEFAULT_RADIUS: f32 = 10.;
+const DEFAULT_FONT_SIZE: f32 = 16.;
+
+thread_local! {
+    static RADIUS: Cell<f32> = const { Cell::new(DEFAULT_RADIUS) };
+}
+
+pub fn radius(design: f32) -> Pixels {
+    px(design * RADIUS.get() / DEFAULT_RADIUS)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
     pub palette: Palette,
+    pub radius: f32,
+    pub font_size: f32,
+    pub ui_font: Option<SharedString>,
+    pub mono_font: Option<SharedString>,
+}
+
+impl Look {
+    pub fn built_in(scheme: ColorScheme, is_dark: bool) -> Self {
+        Self {
+            palette: Palette::build(scheme, is_dark),
+            radius: DEFAULT_RADIUS,
+            font_size: DEFAULT_FONT_SIZE,
+            ui_font: None,
+            mono_font: None,
+        }
+    }
+}
+
+struct AppTheme {
+    look: Look,
+    appearance: WindowAppearance,
+    missing_fonts: Vec<SharedString>,
 }
 
 impl Global for AppTheme {}
+
+pub fn missing_fonts(cx: &App) -> &[SharedString] {
+    &cx.global::<AppTheme>().missing_fonts
+}
+
+pub fn ui_font(cx: &App) -> SharedString {
+    cx.look()
+        .ui_font
+        .clone()
+        .unwrap_or_else(|| SharedString::new_static(UI_FONT_FAMILY))
+}
 
 struct FontFamilies {
     mono: OnceLock<SharedString>,
@@ -38,6 +90,12 @@ struct FontFamilies {
 impl Global for FontFamilies {}
 
 pub fn mono_font(cx: &App) -> SharedString {
+    if let Some(font) = cx
+        .try_global::<AppTheme>()
+        .and_then(|theme| theme.look.mono_font.clone())
+    {
+        return font;
+    }
     cx.try_global::<FontFamilies>()
         .map(|fonts| {
             fonts
@@ -78,11 +136,16 @@ fn ensure_font_families(cx: &mut App) {
 
 pub trait ActivePalette {
     fn palette(&self) -> &Palette;
+    fn look(&self) -> &Look;
 }
 
 impl ActivePalette for App {
     fn palette(&self) -> &Palette {
-        &self.global::<AppTheme>().palette
+        &self.look().palette
+    }
+
+    fn look(&self) -> &Look {
+        &self.global::<AppTheme>().look
     }
 }
 
@@ -101,17 +164,67 @@ pub fn resolve_is_dark(mode: ThemeMode, appearance: WindowAppearance) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn apply_theme(
     mode: ThemeMode,
     scheme: ColorScheme,
     appearance: WindowAppearance,
-    window: Option<&mut Window>,
     cx: &mut App,
 ) {
+    let look = Look::built_in(scheme, resolve_is_dark(mode, appearance));
+    apply_look(look, appearance, cx);
+}
+
+pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
+    let state = UiPrefs::state(cx);
+    let is_dark = resolve_is_dark(state.theme_mode, appearance);
+    let look = match ThemeLibrary::selected(cx) {
+        Some(theme) => theme.look(is_dark),
+        None => Look::built_in(state.color_scheme, is_dark),
+    };
+    apply_look(look, appearance, cx);
+}
+
+fn resync_theme(cx: &mut App) {
+    if let Some(appearance) = cx.try_global::<AppTheme>().map(|theme| theme.appearance) {
+        sync_theme(appearance, cx);
+    }
+}
+
+fn drop_missing_fonts(look: &mut Look, cx: &App) -> Vec<SharedString> {
+    if look.ui_font.is_none() && look.mono_font.is_none() {
+        return Vec::new();
+    }
+    let available = cx.text_system().all_font_names();
+    let mut missing = Vec::new();
+    for font in [&mut look.ui_font, &mut look.mono_font] {
+        let Some(name) = font.take() else {
+            continue;
+        };
+        match available
+            .iter()
+            .find(|candidate| candidate.eq_ignore_ascii_case(&name))
+        {
+            Some(installed) => *font = Some(installed.clone().into()),
+            None => missing.push(name),
+        }
+    }
+    missing
+}
+
+fn apply_look(mut look: Look, appearance: WindowAppearance, cx: &mut App) {
     ensure_font_families(cx);
-    let is_dark = resolve_is_dark(mode, appearance);
-    let palette = Palette::build(scheme, is_dark);
-    cx.set_global(AppTheme { palette });
+    let missing_fonts = drop_missing_fonts(&mut look, cx);
+    let palette = look.palette;
+    let is_dark = palette.is_dark;
+    let font_size = look.font_size;
+    RADIUS.set(look.radius);
+    cx.set_global(AppTheme {
+        look,
+        appearance,
+        missing_fonts,
+    });
+    let font = ui_font(cx);
 
     let component_mode = if is_dark {
         ComponentThemeMode::Dark
@@ -119,13 +232,13 @@ pub fn apply_theme(
         ComponentThemeMode::Light
     };
     if Theme::global(cx).mode != component_mode {
-        Theme::change(component_mode, window, cx);
+        Theme::change(component_mode, None, cx);
     }
     Theme::update(cx, |theme| {
-        theme.font_family = UI_FONT_FAMILY.into();
-        theme.font_size = px(16.);
-        theme.radius = px(8.);
-        theme.radius_lg = px(10.);
+        theme.font_family = font;
+        theme.font_size = px(font_size);
+        theme.radius = radius(8.);
+        theme.radius_lg = radius(10.);
         theme.shadow = true;
         let colors = &mut theme.colors;
         let p = &palette;
@@ -151,7 +264,7 @@ pub fn apply_theme(
         colors.popover = p.popover;
         colors.popover_foreground = p.popover_foreground;
         colors.danger = p.destructive;
-        colors.danger_foreground = Hsla::white();
+        colors.danger_foreground = p.destructive_foreground;
         colors.danger_hover = p.destructive.opacity(0.9);
         colors.danger_active = p.destructive.opacity(0.8);
         colors.button_primary = p.primary;
@@ -159,7 +272,7 @@ pub fn apply_theme(
         colors.button_primary_hover = p.primary.opacity(0.9);
         colors.button_primary_active = p.primary.opacity(0.8);
         colors.button_danger = p.destructive;
-        colors.button_danger_foreground = Hsla::white();
+        colors.button_danger_foreground = p.destructive_foreground;
         colors.button_danger_hover = p.destructive.opacity(0.9);
         colors.button_danger_active = p.destructive.opacity(0.8);
         colors.list = p.popover;
@@ -169,10 +282,10 @@ pub fn apply_theme(
         colors.sidebar = p.sidebar;
         colors.sidebar_foreground = p.sidebar_foreground;
         colors.sidebar_border = p.sidebar_border;
-        colors.sidebar_accent = p.sidebar_accent;
-        colors.sidebar_accent_foreground = p.sidebar_accent_foreground;
-        colors.sidebar_primary = p.sidebar_primary;
-        colors.sidebar_primary_foreground = p.sidebar_primary_foreground;
+        colors.sidebar_accent = p.accent;
+        colors.sidebar_accent_foreground = p.accent_foreground;
+        colors.sidebar_primary = p.primary;
+        colors.sidebar_primary_foreground = p.primary_foreground;
         colors.title_bar = p.sidebar;
         colors.title_bar_border = p.border;
         colors.window_border = p.border;

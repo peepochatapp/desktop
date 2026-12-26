@@ -11,7 +11,7 @@ use peepochat_irc::send::COMPOSER_NOTICE_AUTO_DISMISS_MS;
 
 use super::row::lucide;
 use crate::session::ComposerNotice;
-use crate::theme::Palette;
+use crate::theme::{Palette, radius};
 use crate::ui::motion;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
@@ -137,7 +137,7 @@ pub fn render_banner(
         .pb(px(BANNER_OVERLAP * (1. - lift)))
         .flex()
         .flex_col()
-        .rounded(px(8.))
+        .rounded(radius(8.))
         .border_1()
         .border_color(motion::mix(
             palette.border.opacity(0.5),

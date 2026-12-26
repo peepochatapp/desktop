@@ -5,7 +5,7 @@ use gpui_kit::base::Placement;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, ElementId, Entity, EntityId, FontWeight, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px, rgb,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::sidebar_order::{
     CHANNEL_ORDER_PREFIX, SPLIT_ORDER_PREFIX, normalize_sidebar_order,
@@ -20,7 +20,7 @@ use super::{Workspace, WorkspaceMenu};
 use crate::chat::row::lucide;
 use crate::images::remote_image;
 use crate::session::Room;
-use crate::theme::{ActivePalette, Palette};
+use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, popup_at};
 use crate::ui::motion;
@@ -152,6 +152,17 @@ pub(super) fn channel_label(channel: &TwitchChannel) -> String {
         .clone()
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| channel.login.clone())
+}
+
+fn tile_radius(active: bool, hovered: bool) -> f32 {
+    let design = if active {
+        15.2
+    } else if hovered {
+        18.4
+    } else {
+        22.
+    };
+    f32::from(radius(design)).min(22.)
 }
 
 fn avatar_fill(
@@ -289,7 +300,7 @@ fn split_tooltip_row(row: &SplitTooltipRow, palette: &Palette) -> AnyElement {
                             .justify_center()
                             .rounded_full()
                             .bg(palette.foreground)
-                            .child(div().size(px(10.)).rounded_full().bg(rgb(0xf23f43))),
+                            .child(div().size(px(10.)).rounded_full().bg(palette.ping_badge)),
                     )
                 }),
         )
@@ -305,7 +316,7 @@ fn split_tooltip_row(row: &SplitTooltipRow, palette: &Palette) -> AnyElement {
                     .text_size(px(8.))
                     .line_height(px(8.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(gpui_kit::white())
+                    .text_color(palette.live_foreground)
                     .child("LIVE"),
             )
         })
@@ -323,7 +334,7 @@ fn ping_badge(palette: &Palette) -> AnyElement {
         .justify_center()
         .rounded_full()
         .bg(palette.sidebar)
-        .child(div().size(px(10.)).rounded_full().bg(rgb(0xf23f43)))
+        .child(div().size(px(10.)).rounded_full().bg(palette.ping_badge))
         .into_any_element()
 }
 
@@ -337,7 +348,7 @@ fn live_badge(palette: &Palette) -> AnyElement {
         .justify_center()
         .child(
             div()
-                .rounded(px(8.))
+                .rounded(radius(8.))
                 .border_2()
                 .border_color(palette.sidebar)
                 .child(
@@ -349,7 +360,7 @@ fn live_badge(palette: &Palette) -> AnyElement {
                         .text_size(px(8.))
                         .line_height(px(8.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(gpui_kit::white())
+                        .text_color(palette.live_foreground)
                         .child("LIVE"),
                 ),
         )
@@ -631,13 +642,7 @@ impl Workspace {
             let tile_policy = || motion::cubic_bezier(TILE_DURATION, 0.3, 0.7, 0.4, 1.);
             let radius = px(motion::value(
                 SharedString::from(format!("sidebar-radius-{key}")),
-                if active {
-                    15.2
-                } else if tile_hovered {
-                    18.4
-                } else {
-                    22.
-                },
+                tile_radius(active, tile_hovered),
                 tile_policy(),
                 window,
                 cx,
@@ -1395,13 +1400,7 @@ impl Workspace {
         let tile_policy = || motion::cubic_bezier(TILE_DURATION, 0.3, 0.7, 0.4, 1.);
         let radius = px(motion::value(
             SharedString::from(format!("sidebar-radius-{key}")),
-            if active {
-                15.2
-            } else if tile_hovered {
-                18.4
-            } else {
-                22.
-            },
+            tile_radius(active, tile_hovered),
             tile_policy(),
             window,
             cx,

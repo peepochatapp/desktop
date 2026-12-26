@@ -99,60 +99,83 @@ impl ColorScheme {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Palette {
-    pub is_dark: bool,
-    pub background: Hsla,
-    pub foreground: Hsla,
-    pub card: Hsla,
-    pub card_foreground: Hsla,
-    pub popover: Hsla,
-    pub popover_foreground: Hsla,
-    pub primary: Hsla,
-    pub primary_foreground: Hsla,
-    pub secondary: Hsla,
-    pub secondary_foreground: Hsla,
-    pub muted: Hsla,
-    pub muted_foreground: Hsla,
-    pub accent: Hsla,
-    pub accent_foreground: Hsla,
-    pub destructive: Hsla,
-    pub border: Hsla,
-    pub input: Hsla,
-    pub ring: Hsla,
-    pub sidebar: Hsla,
-    pub sidebar_foreground: Hsla,
-    pub sidebar_primary: Hsla,
-    pub sidebar_primary_foreground: Hsla,
-    pub sidebar_accent: Hsla,
-    pub sidebar_accent_foreground: Hsla,
-    pub sidebar_border: Hsla,
-    pub chat_background: Hsla,
-    pub chat_row_alt: Hsla,
-    pub chat_row_hover: Hsla,
-    pub chat_row_alt_hover: Hsla,
-    pub chat_row_separator: Hsla,
-    pub chat_message_foreground: Hsla,
-    pub chat_timestamp: Hsla,
-    pub chat_colon: Hsla,
-    pub chat_link: Hsla,
-    pub chat_link_hover: Hsla,
-    pub chat_scrollbar_thumb: Hsla,
-    pub chat_notice_background: Hsla,
-    pub chat_announcement_background: Hsla,
-    pub chat_notice_sub_border: Hsla,
-    pub chat_notice_raid_border: Hsla,
-    pub chat_first_message_border: Hsla,
-    pub chat_automod_border: Hsla,
-    pub ping_highlight: Hsla,
-    pub ping_highlight_hover: Hsla,
-    pub ping_highlight_alt: Hsla,
-    pub ping_highlight_alt_hover: Hsla,
-    pub live: Hsla,
-    pub overlay: Hsla,
-    pub shine_base: Hsla,
-    pub shine: Hsla,
-    pub shine_foreground: Hsla,
+macro_rules! palette {
+    ($($token:ident),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub struct Palette {
+            pub is_dark: bool,
+            $(pub $token: Hsla),*
+        }
+
+        pub const TOKENS: &[&str] = &[$(stringify!($token)),*];
+
+        impl Palette {
+            pub fn tokens(&self) -> impl Iterator<Item = (&'static str, Hsla)> {
+                [$((stringify!($token), self.$token)),*].into_iter()
+            }
+
+            pub(super) fn set_token(&mut self, name: &str, color: Hsla) -> bool {
+                match name {
+                    $(stringify!($token) => self.$token = color,)*
+                    _ => return false,
+                }
+                true
+            }
+        }
+    };
+}
+
+palette! {
+    background,
+    foreground,
+    popover,
+    popover_foreground,
+    primary,
+    primary_foreground,
+    secondary,
+    secondary_foreground,
+    muted,
+    muted_foreground,
+    accent,
+    accent_foreground,
+    destructive,
+    destructive_foreground,
+    border,
+    input,
+    ring,
+    sidebar,
+    sidebar_foreground,
+    sidebar_border,
+    chat_background,
+    chat_row_alt,
+    chat_row_hover,
+    chat_row_alt_hover,
+    chat_row_separator,
+    chat_message_foreground,
+    chat_timestamp,
+    chat_colon,
+    chat_link,
+    chat_link_hover,
+    chat_scrollbar_thumb,
+    chat_notice_background,
+    chat_announcement_background,
+    chat_notice_sub_border,
+    chat_notice_raid_border,
+    chat_first_message_border,
+    chat_automod_border,
+    ping_highlight,
+    ping_highlight_hover,
+    ping_highlight_alt,
+    ping_highlight_alt_hover,
+    live,
+    live_foreground,
+    ping_badge,
+    warning,
+    emote_zero_width,
+    overlay,
+    shine_base,
+    shine,
+    shine_foreground,
 }
 
 struct Scheme {
@@ -183,19 +206,16 @@ impl Palette {
             let muted = s.color(0.263, 0.038, 320.12);
             let mut primary = s.color(0.438, 0.218, 303.724);
             let mut primary_foreground = s.color(0.977, 0.014, 308.299);
-            let mut sidebar_primary = s.color(0.627, 0.265, 303.9);
             let mut chat_link = s.color(0.72, 0.16, 303.0);
             let mut chat_link_hover = s.color(0.8, 0.14, 303.0);
             match scheme_kind {
                 ColorScheme::Gray => {
                     primary = Oklch::new(0.85, 0.0, 0.0);
                     primary_foreground = Oklch::new(0.145, 0.0, 0.0);
-                    sidebar_primary = primary;
                 }
                 ColorScheme::Yellow => {
                     primary = Oklch::new(0.76, 0.155, 90.724);
                     primary_foreground = Oklch::new(0.24, 0.06, 90.915);
-                    sidebar_primary = primary;
                     chat_link = Oklch::new(0.83, 0.16, 90.0);
                     chat_link_hover = Oklch::new(0.88, 0.14, 90.0);
                 }
@@ -222,7 +242,6 @@ impl Palette {
             Tokens {
                 background: s.color(0.145, 0.022, 326.0),
                 foreground: Oklch::new(0.985, 0.0, 0.0),
-                card,
                 popover: card,
                 primary,
                 primary_foreground,
@@ -237,7 +256,6 @@ impl Palette {
                 input: white.with_alpha(0.15),
                 ring: s.color(0.542, 0.05, 322.5),
                 sidebar: card,
-                sidebar_primary,
                 chat_background: s.color(0.17, 0.028, 322.12),
                 chat_row_alt: s.color(0.215, 0.032, 322.12),
                 chat_row_separator: s.color(0.285, 0.035, 322.12).with_alpha(0.7),
@@ -261,13 +279,11 @@ impl Palette {
             let muted = s.color(0.945, 0.028, 325.6);
             let mut primary = s.color(0.496, 0.265, 301.924);
             let mut primary_foreground = s.color(0.977, 0.014, 308.299);
-            let mut sidebar_primary = s.color(0.558, 0.288, 302.321);
             let mut chat_link = s.color(0.45, 0.22, 303.0);
             let mut chat_link_hover = s.color(0.38, 0.22, 303.0);
             if scheme_kind == ColorScheme::Yellow {
                 primary = Oklch::new(0.7, 0.145, 90.915);
                 primary_foreground = Oklch::new(0.24, 0.06, 90.915);
-                sidebar_primary = Oklch::new(0.74, 0.15, 92.0);
                 chat_link = Oklch::new(0.56, 0.125, 90.0);
                 chat_link_hover = Oklch::new(0.47, 0.12, 90.0);
             }
@@ -292,7 +308,6 @@ impl Palette {
             Tokens {
                 background: s.color(0.982, 0.012, 325.6),
                 foreground: s.color(0.145, 0.008, 326.0),
-                card: white,
                 popover: white,
                 primary,
                 primary_foreground,
@@ -307,7 +322,6 @@ impl Palette {
                 input: border,
                 ring: s.color(0.711, 0.05, 323.02),
                 sidebar: s.color(0.975, 0.014, 325.6),
-                sidebar_primary,
                 chat_background: s.color(0.98, 0.014, 325.6),
                 chat_row_alt: s.color(0.95, 0.03, 325.6),
                 chat_row_separator: s.color(0.885, 0.038, 325.6).with_alpha(0.65),
@@ -334,8 +348,6 @@ impl Palette {
             is_dark,
             background: tokens.background.to_hsla(),
             foreground: tokens.foreground.to_hsla(),
-            card: tokens.card.to_hsla(),
-            card_foreground: tokens.foreground.to_hsla(),
             popover: tokens.popover.to_hsla(),
             popover_foreground: tokens.foreground.to_hsla(),
             primary: tokens.primary.to_hsla(),
@@ -347,15 +359,12 @@ impl Palette {
             accent: tokens.accent.to_hsla(),
             accent_foreground: tokens.accent_foreground.to_hsla(),
             destructive: tokens.destructive.to_hsla(),
+            destructive_foreground: Hsla::white(),
             border: tokens.border.to_hsla(),
             input: tokens.input.to_hsla(),
             ring: tokens.ring.to_hsla(),
             sidebar: tokens.sidebar.to_hsla(),
             sidebar_foreground: tokens.foreground.to_hsla(),
-            sidebar_primary: tokens.sidebar_primary.to_hsla(),
-            sidebar_primary_foreground: tokens.primary_foreground.to_hsla(),
-            sidebar_accent: tokens.accent.to_hsla(),
-            sidebar_accent_foreground: tokens.accent_foreground.to_hsla(),
             sidebar_border: tokens.border.to_hsla(),
             chat_background: tokens.chat_background.to_hsla(),
             chat_row_alt: tokens.chat_row_alt.to_hsla(),
@@ -379,7 +388,11 @@ impl Palette {
             ping_highlight_alt: tokens.chat_row_alt.mix(tokens.primary, 0.14).to_hsla(),
             ping_highlight_alt_hover: tokens.chat_row_alt.mix(tokens.primary, 0.20).to_hsla(),
             live: hex("#ef4444").to_hsla(),
-            overlay: Oklch::new(0.0, 0.0, 0.0).with_alpha(0.5).to_hsla(),
+            live_foreground: Hsla::white(),
+            ping_badge: hex("#f23f43").to_hsla(),
+            warning: hex("#f59e0b").to_hsla(),
+            emote_zero_width: hex("#dcaa32").to_hsla(),
+            overlay: Oklch::new(0.0, 0.0, 0.0).with_alpha(0.35).to_hsla(),
             shine_base: tokens.shine_base.to_hsla(),
             shine: tokens.shine.to_hsla(),
             shine_foreground: tokens.shine_foreground.to_hsla(),
@@ -390,7 +403,6 @@ impl Palette {
 struct Tokens {
     background: Oklch,
     foreground: Oklch,
-    card: Oklch,
     popover: Oklch,
     primary: Oklch,
     primary_foreground: Oklch,
@@ -405,7 +417,6 @@ struct Tokens {
     input: Oklch,
     ring: Oklch,
     sidebar: Oklch,
-    sidebar_primary: Oklch,
     chat_background: Oklch,
     chat_row_alt: Oklch,
     chat_row_separator: Oklch,

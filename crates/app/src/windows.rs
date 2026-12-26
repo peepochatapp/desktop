@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use crate::assets;
-use crate::theme::{ActivePalette, UI_FONT_FAMILY};
+use crate::theme::{ActivePalette, ui_font};
 use crate::ui::text::TailwindText;
 use crate::ui::tooltip::TooltipLayer;
 
@@ -154,7 +154,7 @@ impl WindowFrame {
             .overflow_hidden()
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
-            .font_family(UI_FONT_FAMILY)
+            .font_family(ui_font(cx))
             .line_height(relative(1.5))
     }
 }
@@ -199,7 +199,6 @@ pub(crate) mod tests {
                 ThemeMode::Dark,
                 ColorScheme::Gray,
                 cx.window_appearance(),
-                None,
                 cx,
             );
             let session = Session::offline(dir.path().into(), config, cx);

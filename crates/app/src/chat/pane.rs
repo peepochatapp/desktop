@@ -34,7 +34,7 @@ use super::selection::{ChatSelection, SelectionController};
 use super::user_card::UserCard;
 use crate::images::{ImageStore, remote_image};
 use crate::session::{ModerationAction, NoticeLevel, Room, RoomStatus, Session, SessionEvent};
-use crate::theme::{ActivePalette, Palette, resolve_font_family};
+use crate::theme::{ActivePalette, Palette, radius, resolve_font_family, ui_font};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
 use crate::ui::menu::{
     Dismissible, Menu, MenuEntry, MenuItem, Phase, TriggerBounds, capture_bounds, popup_at,
@@ -381,7 +381,7 @@ enum PaneMenu {
 
 #[derive(Clone, PartialEq)]
 struct EnvKey {
-    palette: crate::theme::Palette,
+    look: crate::theme::Look,
     badges: usize,
     member_badges: usize,
     room_id: Option<String>,
@@ -820,7 +820,7 @@ impl ChatPane {
             search: None,
             palette: *cx.palette(),
             metrics: ChatMetrics::from_config(&config.chat),
-            font_family: resolve_font_family(&chat_font_family(&config.chat), cx),
+            font_family: resolve_font_family(&chat_font_family(&config.chat, ui_font(cx)), cx),
             timestamp_format: config.chat.message_timestamp_format,
             deleted_behavior: config.chat.deleted_messages_behavior,
             gif_appearance: config.chat.gif_message_appearance,
@@ -854,7 +854,7 @@ impl ChatPane {
             (None, None) => true,
             _ => false,
         };
-        current.palette == *cx.palette()
+        current.look == *cx.look()
             && current.badges == Arc::as_ptr(&room.badges) as usize
             && current.member_badges == Arc::as_ptr(&session.member_badges()) as usize
             && current.room_id.as_deref() == room.room_id.as_deref()
@@ -872,7 +872,7 @@ impl ChatPane {
         let room = self.room.read(cx);
         let session = self.session.read(cx);
         EnvKey {
-            palette: *cx.palette(),
+            look: cx.look().clone(),
             badges: Arc::as_ptr(&room.badges) as usize,
             member_badges: Arc::as_ptr(&session.member_badges()) as usize,
             room_id: room.room_id.clone(),
@@ -1345,7 +1345,7 @@ impl ChatPane {
                 .text_size(px(8.))
                 .line_height(px(8.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(gpui_kit::white())
+                .text_color(palette.live_foreground)
                 .child("LIVE")
                 .child(
                     lucide(if expanded {
@@ -1354,7 +1354,7 @@ impl ChatPane {
                         "chevron-down"
                     })
                     .size(px(12.))
-                    .text_color(gpui_kit::white()),
+                    .text_color(palette.live_foreground),
                 )
         });
 
@@ -2149,7 +2149,7 @@ fn stream_tooltip(headline: String, thumbnail: Option<String>) -> Tooltip {
                     remote_image(url)
                         .w(px(320.))
                         .h(px(180.))
-                        .corner_radius(px(4.)),
+                        .corner_radius(radius(4.)),
                 )
             })
             .child(headline.clone())
