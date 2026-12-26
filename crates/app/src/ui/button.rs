@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use crate::chat::row::lucide;
-use crate::theme::{ActivePalette, Palette};
+use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::motion::{self, brighten};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -246,11 +246,11 @@ pub fn button(
             .h(px(28.))
             .gap_1()
             .px_2p5()
-            .rounded(px(8.))
+            .rounded(radius(8.))
             .text_size(px(12.8)),
         ButtonSize::Default => base.h(px(32.)).gap_1p5().px_2p5(),
-        ButtonSize::IconXs => base.size(px(24.)).rounded(px(8.)),
-        ButtonSize::IconSm => base.size(px(28.)).rounded(px(8.)),
+        ButtonSize::IconXs => base.size(px(24.)).rounded(radius(8.)),
+        ButtonSize::IconSm => base.size(px(28.)).rounded(radius(8.)),
     };
     let mut colors = ButtonColors::for_variant(variant, &palette);
     if colors.border.is_none() {

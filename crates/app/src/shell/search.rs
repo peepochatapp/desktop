@@ -178,7 +178,7 @@ struct Preferences {
 }
 
 struct GlobalEnvKey {
-    palette: crate::theme::Palette,
+    look: crate::theme::Look,
     scale_factor: u32,
     chat: peepochat_config::ChatConfig,
     nicknames: NicknamesConfig,
@@ -839,7 +839,7 @@ impl Search {
             .into_any_element()
     }
     fn sync_env_cache(&mut self, window: &Window, cx: &App) {
-        let palette = *cx.palette();
+        let look = cx.look();
         let scale_factor = window.scale_factor().to_bits();
         let session = self.session.read(cx);
         let config = session.config();
@@ -850,7 +850,7 @@ impl Search {
         let query_ptr = Rc::as_ptr(&self.query) as usize;
         let multi_scope = self.scope.len() > 1;
         let matches = self.env_key.as_ref().is_some_and(|key| {
-            key.palette == palette
+            key.look == *look
                 && key.scale_factor == scale_factor
                 && key.chat == config.chat
                 && key.nicknames == config.nicknames
@@ -864,7 +864,7 @@ impl Search {
             return;
         }
         self.env_key = Some(GlobalEnvKey {
-            palette,
+            look: look.clone(),
             scale_factor,
             chat: config.chat.clone(),
             nicknames: config.nicknames.clone(),
@@ -875,6 +875,7 @@ impl Search {
             multi_scope,
         });
         self.environments.clear();
+        self.list.remeasure();
     }
 }
 

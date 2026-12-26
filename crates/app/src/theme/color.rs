@@ -138,6 +138,22 @@ pub fn parse_hex_color(value: &str) -> Option<Rgba> {
     })
 }
 
+pub fn format_hex_color(color: Hsla) -> String {
+    let color = Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (r, g, b, a) = (
+        channel(color.r),
+        channel(color.g),
+        channel(color.b),
+        channel(color.a),
+    );
+    if a == u8::MAX {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

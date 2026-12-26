@@ -10,7 +10,7 @@ use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{AuthState, SavedAccount};
-use crate::theme::{ActivePalette, mono_font};
+use crate::theme::{ActivePalette, mono_font, radius};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, icon_button};
 use crate::ui::motion;
 use crate::ui::text::TailwindText;
@@ -71,7 +71,7 @@ impl Settings {
                 .items_center()
                 .justify_center()
                 .p_4()
-                .bg(gpui_kit::black().opacity(0.35 * progress))
+                .bg(cx.palette().overlay.opacity(progress))
                 .when(!closing, |this| {
                     this.on_mouse_down(
                         MouseButton::Left,
@@ -102,7 +102,7 @@ impl Settings {
             div()
                 .flex_shrink_0()
                 .px_1p5()
-                .rounded(px(4.))
+                .rounded(radius(4.))
                 .bg(color.opacity(if palette.is_dark { 0.2 } else { 0.12 }))
                 .text_size(px(11.))
                 .line_height(px(18.))

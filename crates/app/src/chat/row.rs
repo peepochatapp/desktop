@@ -42,7 +42,7 @@ use super::selection::ChatSelection;
 use crate::images::{ImageStore, remote_image};
 use crate::link_previews;
 use crate::session::{Room, Session};
-use crate::theme::{Palette, parse_hex_color};
+use crate::theme::{Palette, parse_hex_color, radius};
 use crate::ui::button::surface;
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
@@ -585,13 +585,13 @@ impl RowEnv {
             div()
                 .w(width)
                 .h(height)
-                .rounded(px(4.))
+                .rounded(radius(4.))
                 .overflow_hidden()
                 .child(
                     remote_image(url.clone())
                         .w(width)
                         .h(height)
-                        .corner_radius(px(4.)),
+                        .corner_radius(radius(4.)),
                 ),
         )
         .copy_text(gif.url.clone())
@@ -1056,7 +1056,7 @@ impl RowEnv {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(radius(6.))
                     .cursor_pointer()
                     .text_color(palette.muted_foreground)
                     .hover(move |style| style.text_color(hover).bg(palette.accent))
@@ -1163,7 +1163,7 @@ impl RowEnv {
             .items_center()
             .gap_1()
             .p_0p5()
-            .rounded(px(6.))
+            .rounded(radius(6.))
             .bg(palette.background.opacity(0.9))
             .border_1()
             .border_color(palette.border.opacity(0.4))
@@ -1669,7 +1669,7 @@ impl RowEnv {
                 .px_1p5()
                 .flex()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(radius(6.))
                 .text_size(px(10.))
                 .font_weight(FontWeight::MEDIUM)
                 .when(pending.is_none(), |this| {

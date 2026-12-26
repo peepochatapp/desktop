@@ -23,7 +23,7 @@ use crate::ui::button::Button;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
 use crate::ui::slider::Slider;
 use crate::ui::switch::Switch;
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui::text::{ShadcnRadius, TailwindText, radius_lg_inner};
 use crate::ui_state::UiPrefs;
 
 const DELETED_OPTIONS: [(DeletedMessagesBehavior, &str); 3] = [
@@ -356,8 +356,8 @@ impl Settings {
                     .py_2p5()
                     .pr_3()
                     .pl_1p5()
-                    .when(index == 0, |this| this.rounded_t(RADIUS_LG_INNER))
-                    .when(index + 1 == count, |this| this.rounded_b(RADIUS_LG_INNER))
+                    .when(index == 0, |this| this.rounded_t(radius_lg_inner()))
+                    .when(index + 1 == count, |this| this.rounded_b(radius_lg_inner()))
                     .drag_over::<QuickActionDrag>(move |style, _, _, _| {
                         style.bg(palette.primary.opacity(0.06))
                     })

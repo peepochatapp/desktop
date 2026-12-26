@@ -8,6 +8,7 @@ mod link_previews;
 mod notifications;
 mod player;
 mod system;
+mod themes;
 mod users;
 pub(crate) mod widgets;
 
@@ -32,7 +33,7 @@ use crate::dialogs::login::LoginDialog;
 use crate::session::{NoticeLevel, Session};
 use crate::shell::{Workspace, hotkeys::ToggleSettings};
 use crate::spellcheck::Spellcheck;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, ThemeLibrary};
 use crate::tray::Tray;
 use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
@@ -261,6 +262,7 @@ impl Settings {
             })
             .detach();
         }
+        ThemeLibrary::refresh(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -411,6 +413,7 @@ impl Settings {
                 },
             ),
             cx.observe_global::<Spellcheck>(|_, cx| cx.notify()),
+            cx.observe_global::<ThemeLibrary>(|_, cx| cx.notify()),
             cx.observe_global::<Tray>(|_, cx| cx.notify()),
             cx.observe_global::<Autostart>(|_, cx| cx.notify()),
             cx.subscribe_in(
