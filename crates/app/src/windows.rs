@@ -1136,6 +1136,52 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn settings_assign_themes_to_light_and_dark_mode(cx: &mut TestAppContext) {
+        use crate::theme::{ActivePalette, Look, ThemeChoice};
+        let (_dir, main, _, _) = workspace(cx);
+        cx.dispatch_action(main, hotkeys::ToggleSettings);
+        let mut view = VisualTestContext::from_window(secondary(cx, main), cx);
+        let mut assigned = |ids: &[&'static str]| {
+            for id in ids {
+                click(&mut view, id);
+            }
+            view.update(|_, cx| {
+                let state = UiPrefs::state(cx);
+                (
+                    state.light_theme.clone(),
+                    state.dark_theme.clone(),
+                    cx.look().clone(),
+                )
+            })
+        };
+        let choice = ThemeChoice::BuiltIn;
+        assert_eq!(
+            assigned(&["settings-mode-Dark", "theme-dark-Blue"]),
+            (
+                choice(ColorScheme::Gray),
+                choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Blue, true)
+            )
+        );
+        assert_eq!(
+            assigned(&["theme-light-Red"]),
+            (
+                choice(ColorScheme::Red),
+                choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Blue, true)
+            )
+        );
+        assert_eq!(
+            assigned(&["settings-mode-Light"]),
+            (
+                choice(ColorScheme::Red),
+                choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Red, false)
+            )
+        );
+    }
+
+    #[gpui_kit::test]
     fn settings_reuses_its_window_and_reopens_after_close(cx: &mut TestAppContext) {
         let (_dir, main, workspace, _) = workspace(cx);
         main.update(cx, |_, window, cx| {

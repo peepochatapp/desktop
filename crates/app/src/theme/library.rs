@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{App, AppContext, Global};
 
-use super::custom::{CustomTheme, starter};
-use super::{ColorScheme, resync_theme};
+use super::custom::CustomTheme;
+use super::{ThemeChoice, resync_theme};
 use crate::ui_state::UiPrefs;
 
 const EXTENSION: &str = "toml";
@@ -49,8 +49,18 @@ impl ThemeLibrary {
         Self::install(loaded, cx);
     }
 
-    pub fn dir(cx: &App) -> Option<&Path> {
+    fn dir(cx: &App) -> Option<&Path> {
         cx.try_global::<Self>().map(|library| library.dir.as_path())
+    }
+
+    pub fn open_dir(cx: &App) {
+        let Some(dir) = Self::dir(cx) else {
+            return;
+        };
+        if let Err(error) = fs::create_dir_all(dir) {
+            tracing::error!(%error, "failed to create the themes folder");
+        }
+        cx.open_with_system(dir);
     }
 
     pub fn entries(cx: &App) -> Vec<(String, ThemeEntry)> {
@@ -65,9 +75,15 @@ impl ThemeLibrary {
             .unwrap_or_default()
     }
 
-    pub fn selected(cx: &App) -> Option<Arc<CustomTheme>> {
-        let id = UiPrefs::state(cx).custom_theme.as_ref()?;
+    pub fn get(id: &str, cx: &App) -> Option<Arc<CustomTheme>> {
         cx.try_global::<Self>()?.entries.get(id)?.theme.clone()
+    }
+
+    fn assigned(cx: &App) -> [Option<Arc<CustomTheme>>; 2] {
+        [false, true].map(|is_dark| match UiPrefs::state(cx).theme(is_dark) {
+            ThemeChoice::BuiltIn(_) => None,
+            ThemeChoice::Custom(id) => Self::get(id, cx),
+        })
     }
 
     pub fn refresh(cx: &mut App) {
@@ -79,15 +95,6 @@ impl ThemeLibrary {
             cx.update(|cx| Self::install(loaded, cx));
         })
         .detach();
-    }
-
-    pub fn create(base: ColorScheme, cx: &mut App) -> io::Result<(String, PathBuf)> {
-        let dir = Self::dir(cx)
-            .map(Path::to_path_buf)
-            .ok_or_else(|| io::Error::other("the themes folder is unavailable"))?;
-        let created = create_theme(&dir, base)?;
-        Self::install(read_themes(&dir), cx);
-        Ok(created)
     }
 
     fn install(loaded: Loaded, cx: &mut App) {
@@ -103,9 +110,9 @@ impl ThemeLibrary {
                 tracing::warn!(theme = %id, %error, "failed to load theme");
             }
         }
-        let before = Self::selected(cx);
+        let before = Self::assigned(cx);
         cx.global_mut::<Self>().entries = entries;
-        if Self::selected(cx) != before {
+        if Self::assigned(cx) != before {
             resync_theme(cx);
         }
     }
@@ -165,26 +172,6 @@ fn read_theme(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| error.to_string())
 }
 
-fn create_theme(dir: &Path, base: ColorScheme) -> io::Result<(String, PathBuf)> {
-    fs::create_dir_all(dir)?;
-    let mut number = 1;
-    loop {
-        let (id, name) = match number {
-            1 => ("my-theme".to_owned(), "My theme".to_owned()),
-            _ => (format!("my-theme-{number}"), format!("My theme {number}")),
-        };
-        let path = dir.join(format!("{id}.{EXTENSION}"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(starter(&name, base).as_bytes())?;
-                return Ok((id, path));
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 fn watch(dir: PathBuf, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut settled = None;
@@ -213,7 +200,9 @@ mod tests {
     use gpui_kit::{TestAppContext, WindowAppearance, px};
 
     use super::*;
-    use crate::theme::{ActivePalette, ThemeMode, missing_fonts, radius, sync_theme};
+    use crate::theme::{
+        ActivePalette, ColorScheme, Look, ThemeMode, missing_fonts, radius, sync_theme,
+    };
     use crate::ui_state::UiStateStore;
 
     #[test]
@@ -231,19 +220,6 @@ mod tests {
         assert!(read_themes(&dir.path().join("missing")).is_empty());
     }
 
-    #[test]
-    fn new_themes_never_replace_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let (first, path) = create_theme(dir.path(), ColorScheme::Gray).unwrap();
-        fs::write(&path, "name = \"kept\"").unwrap();
-        let (second, _) = create_theme(dir.path(), ColorScheme::Gray).unwrap();
-        assert_eq!(
-            (first.as_str(), second.as_str()),
-            ("my-theme", "my-theme-2")
-        );
-        assert_eq!(fs::read_to_string(path).unwrap(), "name = \"kept\"");
-    }
-
     #[gpui_kit::test]
     fn edits_reach_the_app_and_broken_files_keep_the_last_good_look(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
@@ -254,12 +230,11 @@ mod tests {
             gpui_kit::init(cx);
             UiPrefs::init(UiStateStore::new(state.path().into()), cx);
             UiPrefs::update(cx, |state| {
-                state.theme_mode = ThemeMode::Light;
-                state.custom_theme = Some("mine".into());
+                state.theme_mode = ThemeMode::Dark;
+                state.dark_theme = ThemeChoice::Custom("mine".into());
             });
             ThemeLibrary::open(themes.path().into(), cx);
             sync_theme(WindowAppearance::Light, cx);
-            assert!(cx.palette().is_dark);
             assert_eq!(radius(8.), px(0.));
             let first = *cx.palette();
 
@@ -283,8 +258,43 @@ mod tests {
 
             fs::remove_file(&path).unwrap();
             ThemeLibrary::install(read_themes(themes.path()), cx);
-            assert!(!cx.palette().is_dark);
-            assert_eq!(UiPrefs::state(cx).custom_theme.as_deref(), Some("mine"));
+            assert_eq!(*cx.look(), Look::built_in(ColorScheme::Gray, true));
+            assert_eq!(
+                *UiPrefs::state(cx).theme(true),
+                ThemeChoice::Custom("mine".into())
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn light_and_dark_mode_use_their_own_theme(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let themes = tempfile::tempdir().unwrap();
+        fs::write(
+            themes.path().join("night.toml"),
+            "[dark]\nbackground = \"#112233\"",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            UiPrefs::init(UiStateStore::new(state.path().into()), cx);
+            ThemeLibrary::open(themes.path().into(), cx);
+            let night = ThemeChoice::Custom("night".into());
+            UiPrefs::update(cx, |state| {
+                state.light_theme = ThemeChoice::BuiltIn(ColorScheme::Blue);
+                state.dark_theme = night.clone();
+            });
+            sync_theme(WindowAppearance::Light, cx);
+            assert_eq!(*cx.look(), Look::built_in(ColorScheme::Blue, false));
+            sync_theme(WindowAppearance::Dark, cx);
+            assert_eq!(
+                *cx.look(),
+                ThemeLibrary::get("night", cx).unwrap().look(true)
+            );
+
+            UiPrefs::update(cx, |state| state.light_theme = night);
+            sync_theme(WindowAppearance::Light, cx);
+            assert_eq!(*cx.look(), Look::built_in(ColorScheme::Gray, false));
         });
     }
 
@@ -297,7 +307,9 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             UiPrefs::init(UiStateStore::new(state.path().into()), cx);
-            UiPrefs::update(cx, |state| state.custom_theme = Some("live".into()));
+            UiPrefs::update(cx, |state| {
+                state.dark_theme = ThemeChoice::Custom("live".into())
+            });
             ThemeLibrary::init(themes.clone(), cx);
             sync_theme(WindowAppearance::Dark, cx);
         });

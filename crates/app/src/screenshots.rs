@@ -18,7 +18,7 @@ use crate::chat::user_card::UserCard;
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::shell::Workspace;
-use crate::theme::{ColorScheme, ThemeLibrary, ThemeMode, apply_theme, sync_theme};
+use crate::theme::{ColorScheme, ThemeChoice, ThemeLibrary, ThemeMode, apply_theme, sync_theme};
 use crate::tray::Tray;
 use crate::ui_state::{UiPrefs, UiStateStore};
 use crate::uploads::UploaderSettings;
@@ -1205,12 +1205,34 @@ primary = "#d7827e"
     let settings = cx
         .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
         .expect("settings window");
-    for id in ["square", "round"] {
+    for (id, mode) in [("square", ThemeMode::Dark), ("round", ThemeMode::Light)] {
         cx.update(|cx| {
-            UiPrefs::update(cx, |state| state.custom_theme = Some(id.into()));
+            UiPrefs::update(cx, |state| {
+                state.theme_mode = mode;
+                state.set_theme(mode == ThemeMode::Dark, ThemeChoice::Custom(id.into()));
+            });
             sync_theme(cx.window_appearance(), cx);
         });
         capture(&mut cx, window, &output, &format!("theme-{id}-workspace"));
         capture(&mut cx, settings, &output, &format!("theme-{id}-settings"));
     }
+    cx.update(|cx| {
+        UiPrefs::update(cx, |state| {
+            state.theme_mode = ThemeMode::Dark;
+            state.set_theme(true, ThemeChoice::Custom("round".into()));
+            state.set_theme(false, ThemeChoice::Custom("square".into()));
+        });
+        sync_theme(cx.window_appearance(), cx);
+    });
+    capture(&mut cx, settings, &output, "theme-fallback-settings");
+    let swatch = cx
+        .update_window(settings, |_, window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"theme-dark-Purple".into())
+                .expect("theme swatch")
+                .bounds()
+                .center()
+        })
+        .expect("settings window");
+    hover(&mut cx, settings, swatch);
+    capture(&mut cx, settings, &output, "theme-hover-settings");
 }

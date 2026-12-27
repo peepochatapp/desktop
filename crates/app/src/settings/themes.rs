@@ -1,163 +1,359 @@
 use gpui_kit::{
-    AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use super::Settings;
-use super::appearance::{theme_tile, update_theme};
-use super::widgets::section;
+use super::appearance::update_theme;
+use super::theme_preview::{split_theme_preview, theme_preview};
+use super::widgets::{group, row_text, section_with_actions};
 use crate::chat::row::lucide;
-use crate::session::NoticeLevel;
-use crate::theme::{ActivePalette, CustomTheme, ThemeLibrary, missing_fonts};
-use crate::ui::button::{ButtonSize, ButtonVariant, button};
-use crate::ui::text::TailwindText;
+use crate::theme::{
+    ActivePalette, ColorScheme, Look, ThemeChoice, ThemeLibrary, ThemeMode, missing_fonts,
+    theme_in_use,
+};
+use crate::ui::button::{Button, ButtonSize, ButtonVariant, button, surface};
+use crate::ui::text::{ShadcnRadius, TailwindText, radius_inner};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
-fn swatch(theme: &CustomTheme, prefers_dark: bool, border: Hsla) -> AnyElement {
-    let palette = theme.look(prefers_dark).palette;
-    div()
-        .size(px(20.))
-        .flex_shrink_0()
+const PREVIEW_HEIGHT: f32 = 132.;
+const PREVIEW_RADIUS: f32 = 6.;
+const THEME_NAME_WIDTH: f32 = 148.;
+
+fn mode_of(is_dark: bool) -> ThemeMode {
+    if is_dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    }
+}
+
+fn mode_tile(mode: ThemeMode, selected: bool, preview: Div, cx: &App) -> Button {
+    let palette = *cx.palette();
+    surface(SharedString::from(format!(
+        "settings-mode-{}",
+        mode.label()
+    )))
+    .min_w_0()
+    .flex()
+    .flex_col()
+    .gap_1p5()
+    .p_1p5()
+    .tw_rounded_lg()
+    .border_1()
+    .tw_text_sm()
+    .font_weight(FontWeight::MEDIUM)
+    .cursor_pointer()
+    .map(|this| {
+        if selected {
+            let fill = palette.primary.opacity(0.1);
+            this.colors(fill, fill)
+                .border_colors(palette.primary, palette.primary)
+                .foreground(palette.foreground, palette.foreground)
+        } else {
+            this.colors(gpui_kit::transparent_black(), palette.muted)
+                .border_colors(palette.border, palette.border)
+                .foreground(palette.muted_foreground, palette.foreground)
+        }
+    })
+    .on_click(move |_, window, cx| {
+        update_theme(window, cx, |state| state.theme_mode = mode);
+    })
+    .child(
+        div()
+            .h(px(PREVIEW_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .tw_rounded_sm()
+            .border_1()
+            .border_color(palette.border)
+            .child(preview),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .child(lucide(mode.icon()).size(px(14.)).flex_shrink_0())
+            .child(mode.label()),
+    )
+}
+
+struct ThemeOption {
+    choice: ThemeChoice,
+    name: SharedString,
+    author: Option<SharedString>,
+    look: Look,
+}
+
+fn theme_options(is_dark: bool, cx: &App) -> Vec<ThemeOption> {
+    let built_in = ColorScheme::ALL.into_iter().map(|scheme| ThemeOption {
+        choice: ThemeChoice::BuiltIn(scheme),
+        name: SharedString::new_static(scheme.label()),
+        author: None,
+        look: Look::built_in(scheme, is_dark),
+    });
+    let custom = ThemeLibrary::entries(cx)
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            let theme = entry.theme.filter(|theme| theme.supports(is_dark))?;
+            Some(ThemeOption {
+                choice: ThemeChoice::Custom(id),
+                name: theme.name.clone(),
+                author: theme.author.clone(),
+                look: theme.look(is_dark),
+            })
+        });
+    built_in.chain(custom).collect()
+}
+
+fn swatch(option: &ThemeOption, is_dark: bool, selected: bool, cx: &App) -> Button {
+    let palette = *cx.palette();
+    let clear = gpui_kit::transparent_black();
+    let mode = mode_of(is_dark).label().to_lowercase();
+    let id = match &option.choice {
+        ThemeChoice::BuiltIn(scheme) => format!("theme-{mode}-{}", scheme.label()),
+        ThemeChoice::Custom(id) => format!("theme-{mode}-file-{id}"),
+    };
+    let choice = option.choice.clone();
+    surface(SharedString::from(id))
+        .size(px(30.))
         .flex()
         .items_center()
         .justify_center()
         .rounded_full()
-        .border_1()
-        .border_color(border)
-        .bg(palette.background)
-        .child(div().size(px(10.)).rounded_full().bg(palette.primary))
-        .into_any_element()
+        .border_2()
+        .cursor_pointer()
+        .map(|this| {
+            if selected {
+                this.border_colors(palette.primary, palette.primary)
+            } else {
+                this.border_colors(clear, palette.foreground.opacity(0.25))
+            }
+        })
+        .on_click(move |_, window, cx| {
+            let choice = choice.clone();
+            update_theme(window, cx, |state| state.set_theme(is_dark, choice));
+        })
+        .child(
+            div()
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(palette.foreground.opacity(0.2))
+                .bg(option.look.palette.chat_background)
+                .child(
+                    div()
+                        .size(px(12.))
+                        .rounded_full()
+                        .bg(option.look.palette.primary),
+                ),
+        )
 }
 
-fn problems(cx: &gpui_kit::App) -> Vec<String> {
-    let selected = UiPrefs::state(cx).custom_theme.clone();
+fn problems(cx: &App) -> Vec<String> {
+    let state = UiPrefs::state(cx);
     let entries = ThemeLibrary::entries(cx);
+    let shown = theme_in_use(cx.palette().is_dark, cx);
     let mut problems = Vec::new();
-    if let Some(id) = &selected
-        && !entries.iter().any(|(candidate, _)| candidate == id)
-    {
-        problems.push(format!(
-            "{id}.toml is missing. It will be used again if the file comes back."
-        ));
-    }
+    let missing = |choice: &ThemeChoice| match choice {
+        ThemeChoice::Custom(id) if !entries.iter().any(|(candidate, _)| candidate == id) => {
+            Some(id.clone())
+        }
+        _ => None,
+    };
+    let mut missing: Vec<String> = [&state.light_theme, &state.dark_theme]
+        .into_iter()
+        .filter_map(missing)
+        .collect();
+    missing.dedup();
+    problems.extend(
+        missing.into_iter().map(|id| {
+            format!("{id}.toml is missing. It will be used again if the file comes back.")
+        }),
+    );
     for (id, entry) in entries {
-        let active = selected.as_ref() == Some(&id);
+        let choice = ThemeChoice::Custom(id.clone());
+        let assigned = [false, true]
+            .into_iter()
+            .any(|is_dark| *state.theme(is_dark) == choice);
         if let Some(error) = &entry.error {
-            let fallback = if active && entry.theme.is_some() {
+            let fallback = if assigned && entry.theme.is_some() {
                 " Still using the last version that worked."
             } else {
                 ""
             };
             problems.push(format!("{id}.toml has a mistake. {error}.{fallback}"));
-        } else if let Some(theme) = entry.theme.filter(|_| active) {
+        } else if let Some(theme) = entry.theme.filter(|_| assigned) {
             problems.extend(
                 theme
                     .warnings
                     .iter()
                     .map(|warning| format!("{id}.toml: {warning}")),
             );
-            problems.extend(
-                missing_fonts(cx)
-                    .iter()
-                    .map(|font| format!("{id}.toml: The font \"{font}\" isn't installed.")),
-            );
+            if shown == choice {
+                problems.extend(
+                    missing_fonts(cx)
+                        .iter()
+                        .map(|font| format!("{id}.toml: The font \"{font}\" isn't installed.")),
+                );
+            }
         }
     }
     problems
 }
 
 impl Settings {
-    fn create_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let base = UiPrefs::state(cx).color_scheme;
-        match ThemeLibrary::create(base, cx) {
-            Ok((id, path)) => {
-                self.notice(NoticeLevel::Success, format!("Created {id}.toml"), cx);
-                update_theme(window, cx, |state| state.custom_theme = Some(id));
-                cx.reveal_path(&path);
-            }
-            Err(error) => self.notice(
-                NoticeLevel::Error,
-                format!("Could not create a theme: {error}"),
-                cx,
-            ),
+    fn hover_theme(
+        &mut self,
+        is_dark: bool,
+        choice: &ThemeChoice,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target = (is_dark, choice.clone());
+        if hovered {
+            self.hovered_theme = Some(target);
+        } else if self.hovered_theme.as_ref() == Some(&target) {
+            self.hovered_theme = None;
+        } else {
+            return;
         }
         cx.notify();
     }
 
-    pub(super) fn render_custom_themes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = *cx.palette();
-        let selected = UiPrefs::state(cx).custom_theme.clone();
-        let mut tiles = div().grid().grid_cols(2).gap_2();
-        let mut count = 0;
-        for (id, entry) in ThemeLibrary::entries(cx) {
-            let Some(theme) = entry.theme else {
-                continue;
-            };
-            count += 1;
-            tiles = tiles.child(
-                theme_tile(
-                    SharedString::from(format!("settings-theme-file-{id}")),
-                    selected.as_ref() == Some(&id),
-                    cx,
-                )
-                .min_w_0()
-                .on_click(move |_, window, cx| {
-                    let id = id.clone();
-                    update_theme(window, cx, |state| state.custom_theme = Some(id));
-                })
-                .child(swatch(&theme, palette.is_dark, palette.border))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(theme.name.clone()),
-                )
-                .children(theme.author.clone().map(|author| {
-                    div()
-                        .min_w_0()
-                        .max_w(px(96.))
-                        .truncate()
-                        .tw_text_xs()
-                        .text_color(palette.muted_foreground)
-                        .child(author)
-                })),
-            );
-        }
-        let actions = div()
+    fn shown_theme<'a>(
+        &self,
+        options: &'a [ThemeOption],
+        is_dark: bool,
+        cx: &App,
+    ) -> Option<&'a ThemeOption> {
+        let find = |choice: &ThemeChoice| options.iter().find(|option| option.choice == *choice);
+        self.hovered_theme
+            .as_ref()
+            .filter(|(hovered_dark, _)| *hovered_dark == is_dark)
+            .and_then(|(_, choice)| find(choice))
+            .or_else(|| find(&theme_in_use(is_dark, cx)))
+    }
+
+    fn render_theme_row(
+        &self,
+        options: &[ThemeOption],
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let in_use = theme_in_use(is_dark, cx);
+        let name = self
+            .shown_theme(options, is_dark, cx)
+            .map(|option| match &option.author {
+                Some(author) => format!("{} by {author}", option.name),
+                None => option.name.to_string(),
+            });
+        let mode = mode_of(is_dark);
+        let title = format!("{} theme", mode.label());
+        let swatches: Vec<AnyElement> = options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let choice = option.choice.clone();
+                div()
+                    .id(("theme-swatch", index * 2 + usize::from(is_dark)))
+                    .flex_shrink_0()
+                    .on_hover(cx.listener(move |settings, hovered: &bool, _, cx| {
+                        settings.hover_theme(is_dark, &choice, *hovered, cx)
+                    }))
+                    .child(swatch(option, is_dark, option.choice == in_use, cx))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .px_3()
+            .py_2()
             .flex()
-            .gap_2()
+            .items_center()
+            .gap_3()
             .child(
-                button(
-                    "settings-theme-new",
-                    ButtonVariant::Outline,
-                    ButtonSize::Sm,
-                    cx,
-                )
-                .on_click(cx.listener(|settings, _, window, cx| settings.create_theme(window, cx)))
-                .child(lucide("plus").size(px(14.)))
-                .child("New theme"),
+                lucide(mode.icon())
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .text_color(cx.palette().muted_foreground),
             )
             .child(
-                button(
-                    "settings-theme-folder",
-                    ButtonVariant::Outline,
-                    ButtonSize::Sm,
-                    cx,
-                )
-                .on_click(|_, _, cx| {
-                    if let Some(dir) = ThemeLibrary::dir(cx) {
-                        cx.open_with_system(dir);
-                    }
-                })
-                .child(lucide("folder-open").size(px(14.)))
-                .child("Open folder"),
-            );
+                row_text(&title, name.as_deref(), cx)
+                    .flex_none()
+                    .w(px(THEME_NAME_WIDTH))
+                    .truncate(),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_0p5()
+                    .children(swatches),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_themes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let light_options = theme_options(false, cx);
+        let dark_options = theme_options(true, cx);
+        let look = |options: &[ThemeOption], is_dark| {
+            self.shown_theme(options, is_dark, cx)
+                .map(|option| option.look.clone())
+                .unwrap_or_else(|| Look::built_in(ColorScheme::default(), is_dark))
+        };
+        let light = look(&light_options, false);
+        let dark = look(&dark_options, true);
+        let corner = radius_inner(PREVIEW_RADIUS);
+        let current = UiPrefs::state(cx).theme_mode;
+        let modes = div()
+            .grid()
+            .grid_cols(3)
+            .gap_2()
+            .children(ThemeMode::ALL.map(|mode| {
+                let preview = match mode {
+                    ThemeMode::System => split_theme_preview(&light, &dark, corner),
+                    ThemeMode::Light => theme_preview(&light, corner),
+                    ThemeMode::Dark => theme_preview(&dark, corner),
+                };
+                mode_tile(mode, current == mode, preview, cx)
+            }));
+        let themes = group(
+            vec![
+                self.render_theme_row(&light_options, false, cx),
+                self.render_theme_row(&dark_options, true, cx),
+            ],
+            cx,
+        );
+        let open_folder = button(
+            "settings-theme-folder",
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            cx,
+        )
+        .on_click(|_, _, cx| ThemeLibrary::open_dir(cx))
+        .app_tooltip(Tooltip::text(
+            "Theme files go here. Edits show up as soon as you save.",
+        ))
+        .child(lucide("folder-open").size(px(14.)))
+        .child("Open folder")
+        .into_any_element();
         let content = div()
             .flex()
             .flex_col()
             .gap_2()
-            .children((count > 0).then_some(tiles))
+            .child(modes)
+            .child(themes)
             .children(problems(cx).into_iter().map(|problem| {
                 div()
                     .flex()
@@ -172,13 +368,7 @@ impl Settings {
                             .text_color(palette.warning),
                     )
                     .child(div().min_w_0().flex_1().child(problem))
-            }))
-            .child(actions);
-        section(
-            "Custom themes",
-            Some("Theme files in your themes folder. Edits show up as soon as you save."),
-            content,
-            cx,
-        )
+            }));
+        section_with_actions("Theme", None, Some(open_folder), content, cx)
     }
 }

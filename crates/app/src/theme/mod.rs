@@ -11,9 +11,8 @@ use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Global, Hsla, Pixels, SharedString, WindowAppearance, px};
 
 pub use color::parse_hex_color;
-pub use custom::CustomTheme;
 pub use library::ThemeLibrary;
-pub use palette::{ColorScheme, Palette, ThemeMode};
+pub use palette::{ColorScheme, Palette, ThemeChoice, ThemeMode};
 
 use crate::ui_state::UiPrefs;
 
@@ -64,9 +63,12 @@ impl Look {
     }
 }
 
+type RequestedFonts = [Option<SharedString>; 2];
+
 struct AppTheme {
     look: Look,
     appearance: WindowAppearance,
+    requested_fonts: RequestedFonts,
     missing_fonts: Vec<SharedString>,
 }
 
@@ -176,13 +178,28 @@ pub fn apply_theme(
 }
 
 pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
-    let state = UiPrefs::state(cx);
-    let is_dark = resolve_is_dark(state.theme_mode, appearance);
-    let look = match ThemeLibrary::selected(cx) {
-        Some(theme) => theme.look(is_dark),
-        None => Look::built_in(state.color_scheme, is_dark),
-    };
-    apply_look(look, appearance, cx);
+    let is_dark = resolve_is_dark(UiPrefs::state(cx).theme_mode, appearance);
+    apply_look(look_for(is_dark, cx), appearance, cx);
+}
+
+pub fn theme_in_use(is_dark: bool, cx: &App) -> ThemeChoice {
+    match UiPrefs::state(cx).theme(is_dark) {
+        ThemeChoice::Custom(id)
+            if !ThemeLibrary::get(id, cx).is_some_and(|theme| theme.supports(is_dark)) =>
+        {
+            ThemeChoice::default()
+        }
+        choice => choice.clone(),
+    }
+}
+
+pub fn look_for(is_dark: bool, cx: &App) -> Look {
+    match theme_in_use(is_dark, cx) {
+        ThemeChoice::BuiltIn(scheme) => Look::built_in(scheme, is_dark),
+        ThemeChoice::Custom(id) => ThemeLibrary::get(&id, cx)
+            .map(|theme| theme.look(is_dark))
+            .unwrap_or_else(|| Look::built_in(ColorScheme::default(), is_dark)),
+    }
 }
 
 fn resync_theme(cx: &mut App) {
@@ -214,7 +231,25 @@ fn drop_missing_fonts(look: &mut Look, cx: &App) -> Vec<SharedString> {
 
 fn apply_look(mut look: Look, appearance: WindowAppearance, cx: &mut App) {
     ensure_font_families(cx);
-    let missing_fonts = drop_missing_fonts(&mut look, cx);
+    let requested_fonts = [look.ui_font.clone(), look.mono_font.clone()];
+    let resolved = cx
+        .try_global::<AppTheme>()
+        .filter(|theme| theme.requested_fonts == requested_fonts)
+        .map(|theme| {
+            (
+                theme.look.ui_font.clone(),
+                theme.look.mono_font.clone(),
+                theme.missing_fonts.clone(),
+            )
+        });
+    let missing_fonts = match resolved {
+        Some((ui_font, mono_font, missing_fonts)) => {
+            look.ui_font = ui_font;
+            look.mono_font = mono_font;
+            missing_fonts
+        }
+        None => drop_missing_fonts(&mut look, cx),
+    };
     let palette = look.palette;
     let is_dark = palette.is_dark;
     let font_size = look.font_size;
@@ -222,6 +257,7 @@ fn apply_look(mut look: Look, appearance: WindowAppearance, cx: &mut App) {
     cx.set_global(AppTheme {
         look,
         appearance,
+        requested_fonts,
         missing_fonts,
     });
     let font = ui_font(cx);

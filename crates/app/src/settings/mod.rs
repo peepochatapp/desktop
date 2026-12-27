@@ -8,6 +8,7 @@ mod link_previews;
 mod notifications;
 mod player;
 mod system;
+mod theme_preview;
 mod themes;
 mod users;
 pub(crate) mod widgets;
@@ -33,7 +34,7 @@ use crate::dialogs::login::LoginDialog;
 use crate::session::{NoticeLevel, Session};
 use crate::shell::{Workspace, hotkeys::ToggleSettings};
 use crate::spellcheck::Spellcheck;
-use crate::theme::{ActivePalette, ThemeLibrary};
+use crate::theme::{ActivePalette, ThemeChoice, ThemeLibrary};
 use crate::tray::Tray;
 use crate::ui::button::surface;
 use crate::ui::menu::TriggerBounds;
@@ -195,6 +196,7 @@ pub struct Settings {
     select: crate::ui::menu::Dismissible<OpenSelect>,
     select_triggers: HashMap<SelectKind, TriggerBounds>,
     font_family: Entity<InputState>,
+    hovered_theme: Option<(bool, ThemeChoice)>,
     max_messages: Entity<SliderState>,
     max_messages_preview: Option<u32>,
     font_size: Entity<SliderState>,
@@ -458,6 +460,7 @@ impl Settings {
             select: Default::default(),
             select_triggers: HashMap::new(),
             font_family,
+            hovered_theme: None,
             max_messages,
             max_messages_preview: None,
             font_size,
@@ -564,6 +567,7 @@ impl Settings {
         }
         self.category = category;
         self.recording = None;
+        self.hovered_theme = None;
         self.select.clear();
         self.nickname_edit = None;
         self.link_site_edit = None;

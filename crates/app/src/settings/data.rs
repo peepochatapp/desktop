@@ -337,8 +337,8 @@ impl Settings {
         let defaults = UiState::default();
         UiPrefs::update(cx, |state| {
             state.theme_mode = defaults.theme_mode;
-            state.color_scheme = defaults.color_scheme;
-            state.custom_theme = defaults.custom_theme;
+            state.light_theme = defaults.light_theme;
+            state.dark_theme = defaults.dark_theme;
             state.link_previews = defaults.link_previews;
             state.file_uploader = defaults.file_uploader;
             state.spellcheck = defaults.spellcheck;

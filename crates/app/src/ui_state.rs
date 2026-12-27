@@ -11,7 +11,7 @@ use crate::link_previews::LinkPreviewSettings;
 use crate::player::PlayerPrefs;
 use crate::session::write_private_atomic;
 use crate::spellcheck::SpellcheckSettings;
-use crate::theme::{ColorScheme, ThemeMode};
+use crate::theme::{ThemeChoice, ThemeMode};
 use crate::tray::TrayIconStyle;
 use crate::uploads::UploaderSettings;
 
@@ -35,8 +35,8 @@ pub struct UiState {
     pub automatic_update_checks: bool,
     pub update_channel: crate::updates::Channel,
     pub theme_mode: ThemeMode,
-    pub color_scheme: ColorScheme,
-    pub custom_theme: Option<String>,
+    pub light_theme: ThemeChoice,
+    pub dark_theme: ThemeChoice,
     pub sidebar_visible: bool,
     pub window: Option<WindowGeometry>,
     pub stream_tooltip_preview: bool,
@@ -80,8 +80,8 @@ impl Default for UiState {
             automatic_update_checks: true,
             update_channel: crate::updates::Channel::installed(),
             theme_mode: ThemeMode::System,
-            color_scheme: ColorScheme::Gray,
-            custom_theme: None,
+            light_theme: ThemeChoice::default(),
+            dark_theme: ThemeChoice::default(),
             sidebar_visible: true,
             window: None,
             stream_tooltip_preview: false,
@@ -95,6 +95,40 @@ impl Default for UiState {
             tray_icon: TrayIconStyle::Auto,
         }
     }
+}
+
+impl UiState {
+    pub fn theme(&self, is_dark: bool) -> &ThemeChoice {
+        if is_dark {
+            &self.dark_theme
+        } else {
+            &self.light_theme
+        }
+    }
+
+    pub fn set_theme(&mut self, is_dark: bool, choice: ThemeChoice) {
+        if is_dark {
+            self.dark_theme = choice;
+        } else {
+            self.light_theme = choice;
+        }
+    }
+}
+
+fn migrate_single_theme(state: &mut serde_json::Value) {
+    let Some(state) = state.as_object_mut() else {
+        return;
+    };
+    if state.contains_key("lightTheme") || state.contains_key("darkTheme") {
+        return;
+    }
+    let choice = match (state.get("customTheme"), state.get("colorScheme")) {
+        (Some(serde_json::Value::String(id)), _) => serde_json::json!({ "custom": id }),
+        (_, Some(scheme)) => serde_json::json!({ "builtIn": scheme }),
+        _ => return,
+    };
+    state.insert("lightTheme".into(), choice.clone());
+    state.insert("darkTheme".into(), choice);
 }
 
 pub struct UiStateStore {
@@ -118,6 +152,10 @@ impl UiStateStore {
         fs::read(self.path())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|mut state| {
+                migrate_single_theme(&mut state);
+                serde_json::from_value(state).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -178,6 +216,7 @@ impl UiPrefs {
 mod tests {
     use super::*;
     use crate::link_previews::CustomSite;
+    use crate::theme::ColorScheme;
 
     #[test]
     fn legacy_bindings_keep_only_the_first_shortcut_and_explicit_unbinds() {
@@ -188,6 +227,33 @@ mod tests {
         assert_eq!(state.keybindings["SearchMessages"].as_deref(), Some("f8"));
         assert_eq!(state.keybindings["ToggleSidebar"], None);
         assert_eq!(state.keybindings.len(), 2);
+    }
+
+    #[test]
+    fn a_single_saved_theme_becomes_the_light_and_dark_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path().to_path_buf());
+        let load = |source: &str| {
+            fs::write(store.path(), source).unwrap();
+            let state = store.load();
+            (state.light_theme, state.dark_theme)
+        };
+        let blue = ThemeChoice::BuiltIn(ColorScheme::Blue);
+        let mine = ThemeChoice::Custom("mine".into());
+        assert_eq!(
+            load(r#"{"colorScheme":"blue","customTheme":null}"#),
+            (blue.clone(), blue.clone())
+        );
+        assert_eq!(
+            load(r#"{"colorScheme":"blue","customTheme":"mine"}"#),
+            (mine.clone(), mine.clone())
+        );
+        assert_eq!(
+            load(
+                r#"{"colorScheme":"red","lightTheme":{"builtIn":"blue"},"darkTheme":{"custom":"mine"}}"#
+            ),
+            (blue, mine)
+        );
     }
 
     #[test]
@@ -204,8 +270,8 @@ mod tests {
             automatic_update_checks: false,
             update_channel: crate::updates::Channel::Nightly,
             theme_mode: ThemeMode::Dark,
-            color_scheme: ColorScheme::Purple,
-            custom_theme: Some("rose-pine".into()),
+            light_theme: ThemeChoice::BuiltIn(ColorScheme::Purple),
+            dark_theme: ThemeChoice::Custom("rose-pine".into()),
             sidebar_visible: false,
             window: Some(WindowGeometry {
                 x: 10.0,
@@ -255,7 +321,8 @@ mod tests {
         .expect("write");
         let partial = store.load();
         assert_eq!(partial.theme_mode, ThemeMode::Light);
-        assert_eq!(partial.custom_theme, None);
+        assert_eq!(partial.light_theme, ThemeChoice::default());
+        assert_eq!(partial.dark_theme, ThemeChoice::default());
         assert!(partial.sidebar_visible);
         assert!(partial.automatic_update_checks);
         assert!(!partial.stream_tooltip_preview);

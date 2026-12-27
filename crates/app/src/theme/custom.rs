@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::fmt::Write;
 
 use gpui_kit::{Hsla, SharedString};
 use serde::Deserialize;
 
-use super::color::{format_hex_color, parse_hex_color};
+use super::color::parse_hex_color;
 use super::derive::with_overrides;
 use super::palette::TOKENS;
 use super::{ColorScheme, DEFAULT_FONT_SIZE, DEFAULT_RADIUS, Look, Palette, ThemeMode};
@@ -146,16 +145,15 @@ impl CustomTheme {
         })
     }
 
-    pub fn only_mode(&self) -> Option<ThemeMode> {
-        (self.mode != ThemeMode::System).then_some(self.mode)
+    pub fn supports(&self, is_dark: bool) -> bool {
+        match self.mode {
+            ThemeMode::Dark => is_dark,
+            ThemeMode::Light => !is_dark,
+            ThemeMode::System => true,
+        }
     }
 
-    pub fn look(&self, prefers_dark: bool) -> Look {
-        let is_dark = match self.mode {
-            ThemeMode::Dark => true,
-            ThemeMode::Light => false,
-            ThemeMode::System => prefers_dark,
-        };
+    pub fn look(&self, is_dark: bool) -> Look {
         let overrides = if is_dark { &self.dark } else { &self.light };
         Look {
             palette: with_overrides(Palette::build(self.base, is_dark), overrides),
@@ -232,45 +230,6 @@ fn parse_color(value: &str, named: &BTreeMap<&str, Hsla>) -> Result<Hsla, String
     Ok(color.opacity(percent / 100.))
 }
 
-pub fn starter(name: &str, base: ColorScheme) -> String {
-    let mut file = format!(
-        r##"# Peepochat theme. Changes show up in the app when you save this file.
-#
-# Every setting is optional. Remove the # in front of a line to use it.
-# Colors you leave out are worked out from the ones you set, or come from "base".
-# Colors are written as "#rrggbb", "#rrggbbaa", or "#rrggbb/50%" for half opacity.
-
-name = "{name}"
-# author = "You"
-
-# Built-in color scheme to start from:
-# gray, red, orange, yellow, green, blue, purple or pink
-base = "{base}"
-
-# Corner roundness, from 0 (square) to 24.
-# radius = 10
-
-[fonts]
-# ui = "Inter"
-# mono = "JetBrains Mono"
-# Size of interface text and spacing, from 12 to 20. Chat text has its own setting.
-# size = 16
-
-# Name a color here, then use it below as "$pink" or "$pink/50%".
-[palette]
-# pink = "#ff75e6"
-"##,
-        base = base.label().to_lowercase(),
-    );
-    for (section, is_dark) in [("dark", true), ("light", false)] {
-        let _ = writeln!(file, "\n[{section}]");
-        for (token, color) in Palette::build(base, is_dark).tokens() {
-            let _ = writeln!(file, "# {token} = \"{}\"", format_hex_color(color));
-        }
-    }
-    file
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,7 +242,7 @@ mod tests {
     fn an_empty_file_is_the_default_look() {
         let theme = CustomTheme::parse("plain", "").unwrap();
         assert_eq!(theme.name.as_ref(), "plain");
-        assert_eq!(theme.only_mode(), None);
+        assert!(theme.supports(true) && theme.supports(false));
         assert_eq!(theme.look(true), Look::built_in(ColorScheme::Gray, true));
         assert_eq!(theme.look(false), Look::built_in(ColorScheme::Gray, false));
     }
@@ -331,17 +290,21 @@ background = "#faf4ed"
     }
 
     #[test]
-    fn a_single_variant_pins_the_mode_unless_told_otherwise() {
-        let dark = CustomTheme::parse("a", "[dark]\nbackground = \"#000\"").unwrap();
-        assert_eq!(dark.only_mode(), Some(ThemeMode::Dark));
-        assert!(dark.look(false).palette.is_dark);
-        let light = CustomTheme::parse("a", "[light]\nbackground = \"#fff\"").unwrap();
-        assert!(!light.look(true).palette.is_dark);
-        let both =
-            CustomTheme::parse("a", "mode = \"system\"\n[dark]\nbackground = \"#000\"").unwrap();
-        assert!(!both.look(false).palette.is_dark);
-        let shared = CustomTheme::parse("a", "mode = \"dark\"\n[colors]\nprimary = \"#fff\"");
-        assert!(shared.unwrap().look(false).palette.is_dark);
+    fn a_single_variant_only_supports_its_mode_unless_told_otherwise() {
+        let supports = |source: &str| {
+            let theme = CustomTheme::parse("a", source).unwrap();
+            (theme.supports(false), theme.supports(true))
+        };
+        assert_eq!(supports("[dark]\nbackground = \"#000\""), (false, true));
+        assert_eq!(supports("[light]\nbackground = \"#fff\""), (true, false));
+        assert_eq!(
+            supports("mode = \"system\"\n[dark]\nbackground = \"#000\""),
+            (true, true)
+        );
+        assert_eq!(
+            supports("mode = \"dark\"\n[colors]\nprimary = \"#fff\""),
+            (false, true)
+        );
     }
 
     #[test]
@@ -367,30 +330,5 @@ background = "#faf4ed"
         .unwrap();
         assert_eq!(theme.warnings.len(), 4);
         assert_eq!(theme.look(true).radius, 24.);
-    }
-
-    #[test]
-    fn the_starter_file_changes_nothing_until_edited() {
-        let source = starter("Mine", ColorScheme::Blue);
-        let theme = CustomTheme::parse("mine", &source).unwrap();
-        assert_eq!(theme.warnings, Vec::<String>::new());
-        for is_dark in [true, false] {
-            assert_eq!(
-                theme.look(is_dark),
-                Look::built_in(ColorScheme::Blue, is_dark)
-            );
-        }
-        let uncommented = source
-            .lines()
-            .map(|line| match line.strip_prefix("# ") {
-                Some(rest) if rest.contains(" = \"#") => rest,
-                _ => line,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let theme = CustomTheme::parse("mine", &uncommented).unwrap();
-        assert_eq!(theme.warnings, Vec::<String>::new());
-        assert_eq!(theme.dark.len(), TOKENS.len());
-        assert_eq!(theme.light.len(), TOKENS.len());
     }
 }

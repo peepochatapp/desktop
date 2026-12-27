@@ -71,20 +71,6 @@ impl ColorScheme {
         }
     }
 
-    pub fn swatch(self) -> Hsla {
-        let hex = match self {
-            ColorScheme::Gray => "#737373",
-            ColorScheme::Red => "#ef4444",
-            ColorScheme::Orange => "#f97316",
-            ColorScheme::Yellow => "#eab308",
-            ColorScheme::Green => "#22c55e",
-            ColorScheme::Blue => "#3b82f6",
-            ColorScheme::Purple => "#a855f7",
-            ColorScheme::Pink => "#ec4899",
-        };
-        parse_hex_color(hex).map(Hsla::from).unwrap_or_default()
-    }
-
     fn chroma_and_hue_shift(self) -> (f32, f32) {
         match self {
             ColorScheme::Gray => (0.0, 0.0),
@@ -99,6 +85,19 @@ impl ColorScheme {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeChoice {
+    BuiltIn(ColorScheme),
+    Custom(String),
+}
+
+impl Default for ThemeChoice {
+    fn default() -> Self {
+        Self::BuiltIn(ColorScheme::default())
+    }
+}
+
 macro_rules! palette {
     ($($token:ident),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,10 +109,6 @@ macro_rules! palette {
         pub const TOKENS: &[&str] = &[$(stringify!($token)),*];
 
         impl Palette {
-            pub fn tokens(&self) -> impl Iterator<Item = (&'static str, Hsla)> {
-                [$((stringify!($token), self.$token)),*].into_iter()
-            }
-
             pub(super) fn set_token(&mut self, name: &str, color: Hsla) -> bool {
                 match name {
                     $(stringify!($token) => self.$token = color,)*
