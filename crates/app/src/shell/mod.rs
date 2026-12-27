@@ -161,7 +161,9 @@ impl Workspace {
     ) -> Self {
         let subscriptions = vec![
             cx.observe_window_activation(window, |workspace, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    crate::clock::refresh(cx);
+                } else {
                     workspace.update_hints(Default::default(), cx);
                 }
             }),

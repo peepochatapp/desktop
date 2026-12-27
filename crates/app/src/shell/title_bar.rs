@@ -289,8 +289,9 @@ impl Workspace {
         );
         self.about = Some(SecondaryWindow::Opening);
         let owner = cx.entity();
+        let session = self.session.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| crate::about::About::new(&owner, window, cx))
+            cx.new(|cx| crate::about::About::new(&owner, session, window, cx))
         });
         cx.spawn(async move |this, cx| match opening.await {
             Ok((handle, _)) => {

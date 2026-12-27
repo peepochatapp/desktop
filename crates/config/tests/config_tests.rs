@@ -2,16 +2,17 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+use chrono::TimeZone;
 use peepochat_config::{
     AppConfig, BackupExtras, BackupPreview, BackupPreviewSidebarItem, BackupSound,
-    ChatModesVisibility, ChatSplit, ChatSplitLayoutChild, ChatSplitLayoutNode, ConfigError,
-    ConfigStore, HighlightPingRule, MessageQuickActionId, MessageTimestampFormat, MessageUrlMatch,
-    NicknameEntry, PEEPOCHAT_SCHEMA_VERSION, PlayerMode, PlayerMultiAudio, SplitLayoutDirection,
-    TwitchAccount, TwitchChannel, active_channel_login, active_split, active_split_channels,
-    channels_used_in_splits, create_chat_split, create_default_config, create_split_id,
-    create_twitch_channel, export_config_backup, find_message_urls, find_split_by_channels,
-    find_split_containing_channel, format_backup_date, format_backup_meta, has_account,
-    import_config_backup, is_live_notifications_enabled_for_channel,
+    ChatModesVisibility, ChatSplit, ChatSplitLayoutChild, ChatSplitLayoutNode, ClockFormat,
+    ConfigError, ConfigStore, HighlightPingRule, MessageQuickActionId, MessageTimestampFormat,
+    MessageUrlMatch, NicknameEntry, PEEPOCHAT_SCHEMA_VERSION, PlayerMode, PlayerMultiAudio,
+    SplitLayoutDirection, TwitchAccount, TwitchChannel, active_channel_login, active_split,
+    active_split_channels, channels_used_in_splits, create_chat_split, create_default_config,
+    create_split_id, create_twitch_channel, export_config_backup, find_message_urls,
+    find_split_by_channels, find_split_containing_channel, format_backup_date, format_backup_meta,
+    has_account, import_config_backup, is_live_notifications_enabled_for_channel,
     is_live_notifications_enabled_for_split, is_logged_out_with_saved_setup, is_split_view_active,
     is_unread_indicator_enabled_for_channel, is_unread_indicator_enabled_for_split,
     merge_restored_config, needs_onboarding_for_config, parse_backup_payload, parse_backup_preview,
@@ -164,7 +165,7 @@ fn repairs_invalid_values_field_by_field_without_discarding_rest() {
     );
     assert_eq!(
         config.chat.message_timestamp_format,
-        MessageTimestampFormat::TwentyFourHour
+        MessageTimestampFormat::System
     );
     assert!(config.chat.emotes.bttv_enabled);
     assert!(!config.chat.emotes.seventv_enabled);
@@ -918,7 +919,12 @@ fn backup_export_envelope_carries_metadata_key_order_and_omits_credentials() {
     acc.access_token_expires_at = Some(123.0);
     config.twitch.account = Some(acc);
 
-    let payload = export_config_backup(&config, "1.2.3", &BackupExtras::default());
+    let payload = export_config_backup(
+        &config,
+        ClockFormat::TwentyFourHour,
+        "1.2.3",
+        &BackupExtras::default(),
+    );
 
     assert!(!payload.contains("super-secret-token"));
     assert!(!payload.contains("secret-client"));
@@ -978,7 +984,12 @@ fn backup_export_envelope_carries_metadata_key_order_and_omits_credentials() {
 #[test]
 fn backup_export_then_import_round_trips_every_setting_except_credentials() {
     let config = custom_config();
-    let payload = export_config_backup(&config, "0.9.0", &BackupExtras::default());
+    let payload = export_config_backup(
+        &config,
+        ClockFormat::TwentyFourHour,
+        "0.9.0",
+        &BackupExtras::default(),
+    );
     let result = parse_backup_payload(&payload).unwrap();
 
     assert!(result.exported_at.as_deref().unwrap().ends_with('Z'));
@@ -1015,7 +1026,7 @@ fn backup_round_trips_embedded_sounds_and_tts_extras() {
     let mut config = custom_config();
     config.highlights.ping_sound_custom_id = Some("sound-ping".into());
 
-    let exported = export_config_backup(&config, "1.0.0", &extras);
+    let exported = export_config_backup(&config, ClockFormat::TwentyFourHour, "1.0.0", &extras);
     let envelope: Value = serde_json::from_str(&exported).unwrap();
     let top_keys: Vec<&str> = envelope
         .as_object()
@@ -1064,11 +1075,14 @@ fn backup_works_without_account_and_accepts_bare_config() {
     }));
     let restored = import_config_backup(&export_config_backup(
         &config,
+        ClockFormat::TwentyFourHour,
         "1.0.0",
         &BackupExtras::default(),
     ))
     .unwrap();
-    assert_eq!(restored, config);
+    let mut expected = config.clone();
+    expected.chat.message_timestamp_format = MessageTimestampFormat::TwentyFourHour;
+    assert_eq!(restored, expected);
 
     let bare = parse_backup_payload(
         &serde_json::to_string(&json!({
@@ -1153,7 +1167,12 @@ fn backup_filters_malformed_embedded_sounds_and_ignores_malformed_tts() {
 
 #[test]
 fn backup_preview_builds_summary() {
-    let payload = export_config_backup(&custom_config(), "2.0.0", &BackupExtras::default());
+    let payload = export_config_backup(
+        &custom_config(),
+        ClockFormat::TwentyFourHour,
+        "2.0.0",
+        &BackupExtras::default(),
+    );
     let preview = parse_backup_preview(&payload).unwrap();
 
     assert_eq!(
@@ -1198,6 +1217,7 @@ fn merge_restored_config_cases() {
     let config = custom_config();
     let restored_from_export = import_config_backup(&export_config_backup(
         &config,
+        ClockFormat::TwentyFourHour,
         "1.0.0",
         &BackupExtras::default(),
     ))
@@ -1469,22 +1489,97 @@ fn find_message_urls_returns_http_urls_with_offsets() {
 
 #[test]
 fn backup_format_helpers() {
-    assert_eq!(format_backup_date(None), None);
-    assert_eq!(format_backup_date(Some("")), None);
-    assert_eq!(format_backup_date(Some("not a date")), None);
-    let formatted = format_backup_date(Some("2026-11-22T12:00:00.000Z"));
-    assert!(formatted.is_some());
+    let clock = ClockFormat::TwentyFourHour;
+    assert_eq!(format_backup_date(None, clock), None);
+    assert_eq!(format_backup_date(Some(""), clock), None);
+    assert_eq!(format_backup_date(Some("not a date"), clock), None);
+    let exported_at = chrono::Local
+        .with_ymd_and_hms(2026, 11, 22, 17, 5, 0)
+        .unwrap()
+        .to_rfc3339();
+    for (clock, expected) in [
+        (ClockFormat::TwentyFourHour, "Nov 22, 2026, 17:05"),
+        (ClockFormat::TwelveHour, "Nov 22, 2026, 5:05"),
+        (ClockFormat::TwelveHourMeridiem, "Nov 22, 2026, 5:05 PM"),
+    ] {
+        assert_eq!(
+            format_backup_date(Some(&exported_at), clock).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            format_backup_meta(Some(&exported_at), Some("1.4.0"), clock),
+            Some(format!("{expected} · v1.4.0"))
+        );
+    }
 
-    assert_eq!(format_backup_meta(None, None), None);
-    assert_eq!(format_backup_meta(Some("invalid"), None), None);
+    assert_eq!(format_backup_meta(None, None, clock), None);
+    assert_eq!(format_backup_meta(Some("invalid"), None, clock), None);
     assert_eq!(
-        format_backup_meta(None, Some("1.4.0")).as_deref(),
+        format_backup_meta(None, Some("1.4.0"), clock).as_deref(),
         Some("v1.4.0")
     );
+}
+
+#[test]
+fn clock_formats_handle_midnight_and_noon() {
+    let midnight = chrono::NaiveTime::from_hms_opt(0, 5, 0).unwrap();
+    let noon = chrono::NaiveTime::from_hms_opt(12, 5, 0).unwrap();
+    for (clock, at_midnight, at_noon) in [
+        (ClockFormat::TwentyFourHour, "00:05", "12:05"),
+        (ClockFormat::TwelveHour, "12:05", "12:05"),
+        (ClockFormat::TwelveHourMeridiem, "12:05 AM", "12:05 PM"),
+    ] {
+        assert_eq!(clock.format(midnight), at_midnight);
+        assert_eq!(clock.format(noon), at_noon);
+    }
+}
+
+#[test]
+fn timestamp_preference_falls_back_to_the_system_clock() {
+    let system = ClockFormat::TwelveHourMeridiem;
+    for (preference, messages, elsewhere) in [
+        (MessageTimestampFormat::System, Some(system), system),
+        (
+            MessageTimestampFormat::TwentyFourHour,
+            Some(ClockFormat::TwentyFourHour),
+            ClockFormat::TwentyFourHour,
+        ),
+        (
+            MessageTimestampFormat::TwelveHour,
+            Some(ClockFormat::TwelveHour),
+            ClockFormat::TwelveHour,
+        ),
+        (MessageTimestampFormat::None, None, system),
+    ] {
+        assert_eq!(preference.for_messages(system), messages);
+        assert_eq!(preference.or_system(system), elsewhere);
+    }
+}
+
+#[test]
+fn system_timestamps_persist_locally_but_export_as_a_web_compatible_format() {
+    let config = create_default_config();
     assert_eq!(
-        format_backup_meta(Some("2026-11-22T12:00:00.000Z"), Some("1.4.0")),
-        Some(format!("{} · v1.4.0", formatted.unwrap()))
+        config.chat.message_timestamp_format,
+        MessageTimestampFormat::System
     );
+    let stored = parse_stored_config(&serialize_config(&config)).unwrap();
+    assert_eq!(
+        stored.chat.message_timestamp_format,
+        MessageTimestampFormat::System
+    );
+    for (system, expected) in [
+        (ClockFormat::TwentyFourHour, "24-hour"),
+        (ClockFormat::TwelveHour, "12-hour"),
+        (ClockFormat::TwelveHourMeridiem, "12-hour-meridiem"),
+    ] {
+        let payload = export_config_backup(&config, system, "1.0.0", &BackupExtras::default());
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            payload["data"]["chat"]["messageTimestampFormat"],
+            json!(expected)
+        );
+    }
 }
 
 #[test]

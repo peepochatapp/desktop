@@ -390,6 +390,7 @@ struct EnvKey {
     hidden_users: Option<usize>,
     catalog: usize,
     scale_factor: u32,
+    system_clock: peepochat_config::ClockFormat,
 }
 
 enum ChattersWindow {
@@ -821,7 +822,10 @@ impl ChatPane {
             palette: *cx.palette(),
             metrics: ChatMetrics::from_config(&config.chat),
             font_family: resolve_font_family(&chat_font_family(&config.chat, ui_font(cx)), cx),
-            timestamp_format: config.chat.message_timestamp_format,
+            timestamp_clock: config
+                .chat
+                .message_timestamp_format
+                .for_messages(crate::clock::system(cx)),
             deleted_behavior: config.chat.deleted_messages_behavior,
             gif_appearance: config.chat.gif_message_appearance,
             alternating_rows: config.chat.alternating_row_backgrounds,
@@ -866,6 +870,7 @@ impl ChatPane {
                     .map(|hidden| Arc::as_ptr(&hidden) as usize)
             && current.catalog == Arc::as_ptr(&room.catalog) as usize
             && current.scale_factor == window.scale_factor().to_bits()
+            && current.system_clock == crate::clock::system(cx)
     }
 
     fn env_key(&self, window: &Window, cx: &App) -> EnvKey {
@@ -885,6 +890,7 @@ impl ChatPane {
                 .map(|hidden| Arc::as_ptr(&hidden) as usize),
             catalog: Arc::as_ptr(&room.catalog) as usize,
             scale_factor: window.scale_factor().to_bits(),
+            system_clock: crate::clock::system(cx),
         }
     }
 

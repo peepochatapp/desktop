@@ -5,6 +5,7 @@ use gpui_kit::{
     ParentElement, StatefulInteractiveElement, Styled, StyledText, Window, div, point,
     prelude::FluentBuilder, px,
 };
+use peepochat_config::ClockFormat;
 
 use super::{Workspace, WorkspaceMenu};
 use crate::chat::{pane::channel_avatar, row::lucide};
@@ -16,12 +17,15 @@ use crate::ui::motion;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
-fn relative_time(at: DateTime<Utc>) -> String {
+fn relative_time(at: DateTime<Utc>, clock: ClockFormat) -> String {
     match (Utc::now() - at).num_minutes() {
         ..=0 => "Just now".into(),
         minutes @ 1..60 => format!("{minutes}m ago"),
         minutes @ 60..1440 => format!("{}h ago", minutes / 60),
-        _ => at.with_timezone(&Local).format("%b %-d, %H:%M").to_string(),
+        _ => {
+            let local = at.with_timezone(&Local);
+            format!("{}, {}", local.format("%b %-d"), clock.format(local.time()))
+        }
     }
 }
 
@@ -573,7 +577,13 @@ impl Workspace {
                             .min_w(px(68.))
                             .text_right()
                             .opacity((1. - 2. * actions).max(0.))
-                            .child(relative_time(ping.at)),
+                            .child(relative_time(
+                                ping.at,
+                                config
+                                    .chat
+                                    .message_timestamp_format
+                                    .or_system(crate::clock::system(cx)),
+                            )),
                     ),
             )
             .child(

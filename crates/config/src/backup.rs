@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::parse::parse_envelope;
 use crate::sidebar_order::{CHANNEL_ORDER_PREFIX, SPLIT_ORDER_PREFIX, normalize_sidebar_order};
 use crate::{
-    AppConfig, ChatConfig, ChatLayoutConfig, ChatSplit, ConfigError, HighlightsConfig,
+    AppConfig, ChatConfig, ChatLayoutConfig, ChatSplit, ClockFormat, ConfigError, HighlightsConfig,
     NicknamesConfig, PEEPOCHAT_SCHEMA_VERSION, PlayerConfig, TwitchAccount, TwitchChannel,
     normalize_config, normalize_split_channels, now_iso_string, parse_config_value,
 };
@@ -135,10 +135,15 @@ fn sanitize_config_for_export(config: &AppConfig) -> AppConfigBackup<'_> {
 
 pub fn export_config_backup(
     config: &AppConfig,
+    system_clock: ClockFormat,
     app_version: &str,
     extras: &BackupExtras,
 ) -> String {
-    let normalized = normalize_config(config.clone());
+    let mut normalized = normalize_config(config.clone());
+    normalized.chat.message_timestamp_format = normalized
+        .chat
+        .message_timestamp_format
+        .without_system(system_clock);
     let embedded_sounds = if extras.embedded_sounds.is_empty() {
         None
     } else {
@@ -384,19 +389,27 @@ pub fn merge_restored_config(
     normalize_config(restored)
 }
 
-pub fn format_backup_date(value: Option<&str>) -> Option<String> {
+pub fn format_backup_date(value: Option<&str>, clock: ClockFormat) -> Option<String> {
     let raw = value?.trim();
     if raw.is_empty() {
         return None;
     }
     let dt = DateTime::parse_from_rfc3339(raw).ok()?;
     let local = dt.with_timezone(&Local);
-    Some(local.format("%b %-d, %Y, %H:%M").to_string())
+    Some(format!(
+        "{}, {}",
+        local.format("%b %-d, %Y"),
+        clock.format(local.time())
+    ))
 }
 
-pub fn format_backup_meta(exported_at: Option<&str>, app_version: Option<&str>) -> Option<String> {
+pub fn format_backup_meta(
+    exported_at: Option<&str>,
+    app_version: Option<&str>,
+    clock: ClockFormat,
+) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(date) = format_backup_date(exported_at) {
+    if let Some(date) = format_backup_date(exported_at, clock) {
         parts.push(date);
     }
     if let Some(version) = app_version.filter(|v| !v.is_empty()) {

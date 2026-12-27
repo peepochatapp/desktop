@@ -11,8 +11,8 @@ use gpui_kit::{
     prelude::FluentBuilder, px,
 };
 use peepochat_config::{
-    DeletedMessagesBehavior, GifMessageAppearance, MessageQuickActionId, MessageQuickActionsConfig,
-    MessageTimestampFormat,
+    ClockFormat, DeletedMessagesBehavior, GifMessageAppearance, MessageQuickActionId,
+    MessageQuickActionsConfig,
 };
 use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_emotes::hydrate::{
@@ -106,7 +106,7 @@ pub struct RowEnv {
     pub palette: Palette,
     pub metrics: ChatMetrics,
     pub font_family: SharedString,
-    pub timestamp_format: MessageTimestampFormat,
+    pub timestamp_clock: Option<ClockFormat>,
     pub deleted_behavior: DeletedMessagesBehavior,
     pub gif_appearance: GifMessageAppearance,
     pub alternating_rows: bool,
@@ -388,9 +388,9 @@ impl RowEnv {
             );
             items.push(Atom::new(px(6.), px(0.), div()).copy_text(" ").into());
         }
-        if let Some(stamp) = format_timestamp(at, self.timestamp_format) {
+        if let Some(clock) = self.timestamp_clock {
             items.push(
-                TextSpan::new(stamp, self.palette.chat_timestamp)
+                TextSpan::new(format_timestamp(at, clock), self.palette.chat_timestamp)
                     .font_size(self.metrics.timestamp_size)
                     .line_height(self.metrics.timestamp_line_height)
                     .tabular_numbers()

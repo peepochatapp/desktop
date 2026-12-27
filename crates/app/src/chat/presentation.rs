@@ -1,6 +1,6 @@
-use chrono::{DateTime, Local, Timelike, Utc};
+use chrono::{DateTime, Local, Utc};
 use gpui_kit::{Pixels, Rgba, SharedString, px};
-use peepochat_config::{ChatConfig, MessageTimestampFormat, fonts::migrate_chat_font_family_input};
+use peepochat_config::{ChatConfig, ClockFormat, fonts::migrate_chat_font_family_input};
 
 use crate::theme::parse_hex_color;
 
@@ -107,19 +107,8 @@ fn is_generic_family(family: &str) -> bool {
     )
 }
 
-pub fn format_timestamp(at: DateTime<Utc>, format: MessageTimestampFormat) -> Option<String> {
-    let local = at.with_timezone(&Local);
-    let (is_pm, hour12) = local.hour12();
-    match format {
-        MessageTimestampFormat::None => None,
-        MessageTimestampFormat::TwentyFourHour => Some(local.format("%H:%M").to_string()),
-        MessageTimestampFormat::TwelveHour => Some(format!("{hour12}:{:02}", local.minute())),
-        MessageTimestampFormat::TwelveHourMeridiem => Some(format!(
-            "{hour12}:{:02} {}",
-            local.minute(),
-            if is_pm { "PM" } else { "AM" }
-        )),
-    }
+pub fn format_timestamp(at: DateTime<Utc>, clock: ClockFormat) -> String {
+    clock.format(at.with_timezone(&Local).time())
 }
 
 fn relative_luminance(color: Rgba) -> f32 {

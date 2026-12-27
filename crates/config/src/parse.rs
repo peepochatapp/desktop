@@ -366,6 +366,7 @@ fn parse_chat(value: Option<&Value>, defaults: ChatConfig) -> ChatConfig {
         .get("messageTimestampFormat")
         .and_then(Value::as_str)
         .and_then(|s| match s {
+            "system" => Some(MessageTimestampFormat::System),
             "24-hour" => Some(MessageTimestampFormat::TwentyFourHour),
             "12-hour" => Some(MessageTimestampFormat::TwelveHour),
             "12-hour-meridiem" => Some(MessageTimestampFormat::TwelveHourMeridiem),

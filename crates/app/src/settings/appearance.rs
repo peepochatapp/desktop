@@ -40,6 +40,7 @@ impl Settings {
             "settings-timestamps",
             config.chat.message_timestamp_format,
             vec![
+                (MessageTimestampFormat::System, None, "System".to_owned()),
                 (
                     MessageTimestampFormat::TwentyFourHour,
                     None,

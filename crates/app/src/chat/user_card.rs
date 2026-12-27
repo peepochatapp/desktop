@@ -595,7 +595,13 @@ impl Render for UserCard {
         } else {
             Vec::new()
         };
-        let timestamp_format = self.session.read(cx).config().chat.message_timestamp_format;
+        let clock = self
+            .session
+            .read(cx)
+            .config()
+            .chat
+            .message_timestamp_format
+            .for_messages(crate::clock::system(cx));
         let scroll = crate::ui::scroll::scroll_handle("card-body-scroll", window, cx);
         let mut body = div()
             .id("card-body")
@@ -623,7 +629,7 @@ impl Render for UserCard {
                 );
             }
             for message in &recent {
-                let stamp = format_timestamp(message.received_at, timestamp_format);
+                let stamp = clock.map(|clock| format_timestamp(message.received_at, clock));
                 list = list.child(
                     div()
                         .tw_rounded_lg()

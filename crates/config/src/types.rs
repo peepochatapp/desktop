@@ -1,4 +1,4 @@
-use chrono::{SecondsFormat, Utc};
+use chrono::{NaiveTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -71,9 +71,30 @@ pub enum ConfigError {
     InvalidConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClockFormat {
+    #[default]
+    TwentyFourHour,
+    TwelveHour,
+    TwelveHourMeridiem,
+}
+
+impl ClockFormat {
+    pub fn format(self, time: NaiveTime) -> String {
+        let pattern = match self {
+            Self::TwentyFourHour => "%H:%M",
+            Self::TwelveHour => "%-I:%M",
+            Self::TwelveHourMeridiem => "%-I:%M %p",
+        };
+        time.format(pattern).to_string()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageTimestampFormat {
     #[default]
+    #[serde(rename = "system")]
+    System,
     #[serde(rename = "24-hour")]
     TwentyFourHour,
     #[serde(rename = "12-hour")]
@@ -82,6 +103,31 @@ pub enum MessageTimestampFormat {
     TwelveHourMeridiem,
     #[serde(rename = "none")]
     None,
+}
+
+impl MessageTimestampFormat {
+    pub fn for_messages(self, system: ClockFormat) -> Option<ClockFormat> {
+        match self {
+            Self::System => Some(system),
+            Self::TwentyFourHour => Some(ClockFormat::TwentyFourHour),
+            Self::TwelveHour => Some(ClockFormat::TwelveHour),
+            Self::TwelveHourMeridiem => Some(ClockFormat::TwelveHourMeridiem),
+            Self::None => None,
+        }
+    }
+
+    pub fn or_system(self, system: ClockFormat) -> ClockFormat {
+        self.for_messages(system).unwrap_or(system)
+    }
+
+    pub(crate) fn without_system(self, system: ClockFormat) -> Self {
+        match self.for_messages(system) {
+            Some(ClockFormat::TwentyFourHour) => Self::TwentyFourHour,
+            Some(ClockFormat::TwelveHour) => Self::TwelveHour,
+            Some(ClockFormat::TwelveHourMeridiem) => Self::TwelveHourMeridiem,
+            None => Self::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +288,7 @@ pub struct ChatConfig {
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
-            message_timestamp_format: MessageTimestampFormat::TwentyFourHour,
+            message_timestamp_format: MessageTimestampFormat::System,
             recent_messages_enabled: true,
             keep_chat_views_mounted: true,
             alternating_row_backgrounds: false,

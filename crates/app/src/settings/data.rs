@@ -8,7 +8,7 @@ use gpui_kit::{
     prelude::FluentBuilder, px,
 };
 use peepochat_config::{
-    BackupPreview, BackupPreviewSidebarItem, export_config_backup, format_backup_meta,
+    BackupPreview, BackupPreviewSidebarItem, ClockFormat, export_config_backup, format_backup_meta,
     merge_restored_config, parse_backup_payload, parse_backup_preview,
 };
 
@@ -85,7 +85,7 @@ fn summary_row(label: &str, value: String, muted: bool, cx: &App) -> AnyElement 
         .into_any_element()
 }
 
-fn preview_summary(preview: &BackupPreview, cx: &App) -> AnyElement {
+fn preview_summary(preview: &BackupPreview, clock: ClockFormat, cx: &App) -> AnyElement {
     let palette = *cx.palette();
     let from = preview
         .account_display_name
@@ -97,6 +97,7 @@ fn preview_summary(preview: &BackupPreview, cx: &App) -> AnyElement {
     let meta = format_backup_meta(
         preview.exported_at.as_deref(),
         preview.app_version.as_deref(),
+        clock,
     );
     let chip = || {
         div()
@@ -190,6 +191,7 @@ impl Settings {
             return;
         }
         let config = self.config(cx).clone();
+        let system_clock = crate::clock::system(cx);
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir);
@@ -209,7 +211,12 @@ impl Settings {
                 Some(path) => Some(
                     cx.background_spawn(async move {
                         let extras = load_extras(&runtime::config_dir())?;
-                        let payload = export_config_backup(&config, runtime::APP_VERSION, &extras);
+                        let payload = export_config_backup(
+                            &config,
+                            system_clock,
+                            runtime::APP_VERSION,
+                            &extras,
+                        );
                         fs::write(&path, payload)
                     })
                     .await,
@@ -444,6 +451,11 @@ impl Settings {
     }
 
     fn render_import(&self, cx: &mut Context<Self>) -> AnyElement {
+        let clock = self
+            .config(cx)
+            .chat
+            .message_timestamp_format
+            .or_system(crate::clock::system(cx));
         let palette = *cx.palette();
         if let Some(pending) = &self.pending_import {
             let busy = self.data_busy;
@@ -465,7 +477,7 @@ impl Settings {
                         .child(icon_tile("file-braces", false, cx))
                         .child(row_text("Peepochat backup", Some(&pending.file_name), cx)),
                 )
-                .child(div().p_3().child(preview_summary(&pending.preview, cx)))
+                .child(div().p_3().child(preview_summary(&pending.preview, clock, cx)))
                 .child(
                     div()
                         .flex()

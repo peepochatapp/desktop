@@ -179,6 +179,7 @@ struct Preferences {
 
 struct GlobalEnvKey {
     look: crate::theme::Look,
+    system_clock: peepochat_config::ClockFormat,
     scale_factor: u32,
     chat: peepochat_config::ChatConfig,
     nicknames: NicknamesConfig,
@@ -841,6 +842,7 @@ impl Search {
     fn sync_env_cache(&mut self, window: &Window, cx: &App) {
         let look = cx.look();
         let scale_factor = window.scale_factor().to_bits();
+        let system_clock = crate::clock::system(cx);
         let session = self.session.read(cx);
         let config = session.config();
         let member_badges = Arc::as_ptr(&session.member_badges()) as usize;
@@ -851,6 +853,7 @@ impl Search {
         let multi_scope = self.scope.len() > 1;
         let matches = self.env_key.as_ref().is_some_and(|key| {
             key.look == *look
+                && key.system_clock == system_clock
                 && key.scale_factor == scale_factor
                 && key.chat == config.chat
                 && key.nicknames == config.nicknames
@@ -865,6 +868,7 @@ impl Search {
         }
         self.env_key = Some(GlobalEnvKey {
             look: look.clone(),
+            system_clock,
             scale_factor,
             chat: config.chat.clone(),
             nicknames: config.nicknames.clone(),

@@ -7,6 +7,7 @@ mod autostart;
 mod background;
 mod backup_extras;
 mod chat;
+mod clock;
 mod dialogs;
 mod download;
 mod images;
@@ -61,6 +62,7 @@ fn main() -> anyhow::Result<()> {
         shell::hotkeys::bind_keys(cx);
         updates::init(cx);
         images::ImageStore::init(cx);
+        clock::init(cx);
         let session = Session::init(cx);
         Autostart::init(cx);
         background::init(session, cx);

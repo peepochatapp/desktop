@@ -4,9 +4,11 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, img, linear_color_stop, linear_gradient,
     prelude::FluentBuilder, px, rgb,
 };
+use peepochat_config::ClockFormat;
 
 use crate::chat::row::lucide;
 use crate::runtime;
+use crate::session::Session;
 use crate::settings::widgets::{SwitchRow, group, row_text, section, segmented};
 use crate::shell::Workspace;
 use crate::theme::{ActivePalette, mono_font};
@@ -49,15 +51,22 @@ impl Page {
 
 pub struct About {
     frame: WindowFrame,
+    session: Entity<Session>,
     focus: FocusHandle,
     page: Page,
     licenses: Option<ListState>,
 }
 
 impl About {
-    pub fn new(owner: &Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        owner: &Entity<Workspace>,
+        session: Entity<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<UiPrefs>(|_, cx| cx.notify()).detach();
         cx.observe_global::<Status>(|_, cx| cx.notify()).detach();
         if UiPrefs::state(cx).automatic_update_checks
@@ -67,6 +76,7 @@ impl About {
         }
         Self {
             frame: WindowFrame::new(owner, TITLE, window, cx),
+            session,
             focus,
             page: Page::Overview,
             licenses: None,
@@ -89,6 +99,13 @@ impl About {
 
     fn render_overview(&self, scroll: &ScrollHandle, cx: &mut Context<Self>) -> AnyElement {
         let p = *cx.palette();
+        let clock = self
+            .session
+            .read(cx)
+            .config()
+            .chat
+            .message_timestamp_format
+            .or_system(crate::clock::system(cx));
         let header = div()
             .flex()
             .flex_col()
@@ -133,7 +150,7 @@ impl About {
                     .flex()
                     .flex_col()
                     .gap_6()
-                    .child(updates(cx))
+                    .child(updates(clock, cx))
                     .child(developer(cx))
                     .child(services(cx))
                     .child(
@@ -165,7 +182,7 @@ impl About {
     }
 }
 
-fn updates(cx: &App) -> AnyElement {
+fn updates(clock: ClockFormat, cx: &App) -> AnyElement {
     let prefs = UiPrefs::state(cx);
     let channel = prefs.update_channel;
     let status = cx.global::<Status>();
@@ -196,7 +213,11 @@ fn updates(cx: &App) -> AnyElement {
             };
             (
                 title,
-                format!("Last checked {}", at.format("%b %-d at %H:%M")),
+                format!(
+                    "Last checked {} at {}",
+                    at.format("%b %-d"),
+                    clock.format(at.time())
+                ),
             )
         }
         Status::Available(update) => ("Update available", format!("v{}", update.version)),
