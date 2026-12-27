@@ -40,7 +40,11 @@ impl Dictionary {
     }
 
     pub fn check(&self, word: &str) -> bool {
-        self.words.checker().check_lower_as_title(true).check(word)
+        // spellbook panics when a title-cased check breaks a word into an empty part.
+        self.words
+            .checker()
+            .check_lower_as_title(has_only_inner_separators(word))
+            .check(word)
     }
 
     pub fn suggest(&self, word: &str) -> Vec<String> {
@@ -62,6 +66,11 @@ impl Dictionary {
             self.words.check(&candidate).then_some(candidate)
         })
     }
+}
+
+fn has_only_inner_separators(word: &str) -> bool {
+    word.split(|character: char| !character.is_alphabetic())
+        .all(|part| !part.is_empty())
 }
 
 fn common_letters(words: &str) -> HashSet<char> {
@@ -173,6 +182,36 @@ mod tests {
         }
         assert!(!dictionary.check("evs"));
         assert!(!dictionary.check("tumbade"));
+    }
+
+    #[test]
+    fn separators_without_a_word_beside_them_do_not_panic() {
+        for breaks in ["", "BREAK 3\nBREAK -\nBREAK .\nBREAK '\n"] {
+            let affixes = format!("SET UTF-8\n{breaks}");
+            let dictionary = Dictionary::parse(&affixes, "2\nhello\nAlice\n").unwrap();
+            for word in [
+                "",
+                "-",
+                "--",
+                "---",
+                ".",
+                "...",
+                "-.",
+                "'",
+                "-'",
+                "-wrod",
+                "wrod-",
+                "hello--wrod",
+                "hello-'wrod",
+                "-é",
+            ] {
+                dictionary.check(word);
+            }
+            for word in ["hello", "alice", "hello-alice"] {
+                assert!(dictionary.check(word), "{word}");
+            }
+            assert!(!dictionary.check("hello-wrod"));
+        }
     }
 
     #[test]

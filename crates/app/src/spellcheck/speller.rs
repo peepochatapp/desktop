@@ -131,7 +131,7 @@ fn sorted_letters(word: &str) -> Vec<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spellcheck::fixtures;
+    use crate::spellcheck::{fixtures, misspelled_words};
 
     fn speller(dictionaries: &[(&str, &str)]) -> Arc<Speller> {
         Arc::new(Speller::new(
@@ -158,6 +158,28 @@ mod tests {
         assert!(both.covers("shcön"));
         assert!(!english.covers("shcön"));
         assert!(!both.covers("привет"));
+    }
+
+    #[test]
+    fn typing_punctuation_is_not_misspelled() {
+        let speller = speller(&[fixtures::ENGLISH]);
+        for (text, expected) in [
+            ("-", vec![]),
+            ("the - the", vec![]),
+            ("...", vec![]),
+            ("-teh", vec!["teh"]),
+            ("the--teh", vec!["teh"]),
+        ] {
+            let found: Vec<_> = misspelled_words(
+                text,
+                |word| speller.knows(word),
+                |word| speller.covers(word),
+            )
+            .into_iter()
+            .map(|range| &text[range])
+            .collect();
+            assert_eq!(found, expected, "{text}");
+        }
     }
 
     #[test]
