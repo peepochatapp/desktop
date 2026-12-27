@@ -10,6 +10,11 @@ use crate::theme::{ActivePalette, ui_font};
 use crate::ui::text::TailwindText;
 use crate::ui::tooltip::TooltipLayer;
 
+pub const MAIN_MIN_SIZE: Size<Pixels> = Size {
+    width: px(400.),
+    height: px(360.),
+};
+
 pub fn options(bounds: WindowBounds, minimum: Size<Pixels>) -> WindowOptions {
     WindowOptions {
         icon: assets::window_icon(),
@@ -728,7 +733,7 @@ pub(crate) mod tests {
         view.run_until_parked();
         cx.executor()
             .advance_clock(crate::ui::motion::POPOVER_DURATION);
-        for width in [480., 640., 639., 980., 480.] {
+        for width in [400., 640., 639., 980., 400.] {
             cx.simulate_window_resize(main, size(px(width), px(360.)));
             view.run_until_parked();
             view.update(|window, _| {
@@ -770,7 +775,7 @@ pub(crate) mod tests {
         click(&mut view, "notifications");
         view.run_until_parked();
         assert!(session.read_with(&view.cx, |s, _| s.pings.history.rows[0].unread));
-        for width in [820., 720., 980., 480.] {
+        for width in [820., 720., 980., 400.] {
             cx.simulate_window_resize(
                 main,
                 gpui_kit::size(gpui_kit::px(width), gpui_kit::px(600.)),

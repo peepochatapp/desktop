@@ -76,7 +76,10 @@ fn open(action: WorkspaceAction, cx: &mut App) {
     let state = UiPrefs::state(cx).clone();
     sync_theme(cx.window_appearance(), cx);
     let bounds = match state.window {
-        Some(geometry) if geometry.width >= 480. && geometry.height >= 360. => {
+        Some(geometry)
+            if px(geometry.width) >= windows::MAIN_MIN_SIZE.width
+                && px(geometry.height) >= windows::MAIN_MIN_SIZE.height =>
+        {
             let bounds = Bounds::new(
                 point(px(geometry.x), px(geometry.y)),
                 size(px(geometry.width), px(geometry.height)),
@@ -89,7 +92,7 @@ fn open(action: WorkspaceAction, cx: &mut App) {
         }
         _ => WindowBounds::centered(None, size(px(1280.), px(800.)), cx),
     };
-    let options = windows::options(bounds, size(px(480.), px(360.)));
+    let options = windows::options(bounds, windows::MAIN_MIN_SIZE);
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(session, state.sidebar_visible, window, cx));
         attach(&workspace, window, cx);

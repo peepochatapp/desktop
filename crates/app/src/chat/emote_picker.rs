@@ -2,13 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::base::Placement;
+use gpui_kit::base::{Placement, TestSupportExt};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseDownEvent,
     ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, list, prelude::FluentBuilder, px, svg,
+    Subscription, Window, canvas, div, list, prelude::FluentBuilder, px, svg,
 };
 use peepochat_emotes::picker::{
     EmotePickerPlatform, default_picker_selection, emote_picker_cell_width_px,
@@ -27,7 +27,7 @@ use crate::ui::scroll::vertical_scrollbar;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
-const PICKER_WIDTH: f32 = 376.;
+pub(super) const PICKER_WIDTH: f32 = 376.;
 const PICKER_HEIGHT: f32 = 312.;
 const TABS_HEIGHT: f32 = 36.;
 const SEARCH_HEIGHT: f32 = 32.;
@@ -71,6 +71,7 @@ pub struct EmotePicker {
     switch: Option<Switch>,
     switch_generation: usize,
     nav_scroll: ScrollHandle,
+    width: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -183,10 +184,18 @@ impl EmotePicker {
             switch: None,
             switch_generation: 0,
             nav_scroll: ScrollHandle::new(),
+            width: PICKER_WIDTH,
             _subscriptions: subscriptions,
         };
         picker.rebuild(true, cx);
         picker
+    }
+
+    fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.width != width {
+            self.width = width;
+            self.rebuild(true, cx);
+        }
     }
 
     fn rebuild(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -239,12 +248,12 @@ impl EmotePicker {
                 })
                 .map(|category| category.emotes.clone())
                 .unwrap_or_default();
-            (emotes, PICKER_WIDTH - NAV_WIDTH - 1. - GRID_PADDING * 2.)
+            (emotes, self.width - NAV_WIDTH - 1. - GRID_PADDING * 2.)
         } else {
             let results = search_emotes(catalog.completion_candidates(), &self.query);
             (
                 sort_picker_emotes(&results, ratio_bucket_for_emote),
-                PICKER_WIDTH - GRID_PADDING * 2.,
+                self.width - GRID_PADDING * 2.,
             )
         };
         self.rows = pack_emote_picker_rows(
@@ -359,6 +368,7 @@ impl EmotePicker {
                             emote.provider.label(),
                             emote.id
                         )))
+                        .test_support()
                         .w(px(width))
                         .h(px(ROW_HEIGHT))
                         .flex_shrink_0()
@@ -628,6 +638,21 @@ impl EmotePicker {
 impl Render for EmotePicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
+        let current_width = self.width;
+        let picker = cx.weak_entity();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                if width != current_width {
+                    window.defer(cx, move |_, cx| {
+                        let _ = picker.update(cx, |picker, cx| picker.set_width(width, cx));
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset(px(-1.));
         let body = if !self.query.is_empty() {
             div()
                 .flex_1()
@@ -663,8 +688,9 @@ impl Render for EmotePicker {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .occlude()
-            .w(px(PICKER_WIDTH))
-            .max_w_full()
+            .test_support()
+            .relative()
+            .w_full()
             .h(px(PICKER_HEIGHT))
             .flex()
             .flex_col()
@@ -681,6 +707,7 @@ impl Render for EmotePicker {
                 }
             }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(measure)
             .child(body)
             .child(
                 div()

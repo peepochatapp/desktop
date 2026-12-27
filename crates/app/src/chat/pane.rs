@@ -21,7 +21,7 @@ use peepochat_twitch::profile_image::sized_profile_image_url;
 use super::chatters::Chatters;
 use super::composer::{Composer, ComposerEvent};
 use super::emote_card::{EmoteHandler, EmoteMenu};
-use super::emote_picker::{EmotePicker, EmotePickerEvent};
+use super::emote_picker::{EmotePicker, EmotePickerEvent, PICKER_WIDTH};
 use super::highlights::PingMatcher;
 use super::link_menu::{LinkHandler, LinkMenu};
 use super::presentation::{ChatMetrics, chat_font_family};
@@ -1994,14 +1994,22 @@ impl Render for ChatPane {
                 );
                 div()
                     .absolute()
+                    .left(px(8.))
                     .right(px(8.))
                     .bottom(px(64.) - entrance.offset_y)
                     .opacity(entrance.opacity)
-                    .max_w(gpui_kit::relative(1.))
-                    .child(picker)
-                    .when(!phase.is_open(), |this| {
-                        this.child(div().absolute().inset_0().occlude())
-                    })
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(PICKER_WIDTH))
+                            .max_w_full()
+                            .child(picker)
+                            .when(!phase.is_open(), |this| {
+                                this.child(div().absolute().inset_0().occlude())
+                            }),
+                    )
             }))
             .children(self.render_menu(window, cx))
             .when(can_attach, |this| this.child(render_drop_overlay(&palette)))
@@ -2464,6 +2472,65 @@ mod scroll_tests {
         cx.dispatch_action(main, hotkeys::ToggleScrolling);
         cx.dispatch_action(main, hotkeys::ToggleScrolling);
         assert!(pane.read_with(cx, |pane, _| pane.following));
+    }
+
+    #[gpui_kit::test]
+    fn emote_picker_fits_the_pane_at_the_minimum_window_size(cx: &mut TestAppContext) {
+        use super::PICKER_WIDTH;
+        use crate::windows::MAIN_MIN_SIZE;
+        use crate::windows::tests::workspace;
+        use gpui_kit::base::test_support::find;
+        use gpui_kit::{SharedString, VisualTestContext};
+        use peepochat_model::{CatalogEmote, EmoteImage, EmoteProvider};
+        use std::sync::Arc;
+
+        let (_dir, main, workspace, session) = workspace(cx);
+        let emotes: Vec<_> = (0..16)
+            .map(|index| {
+                Arc::new(CatalogEmote {
+                    id: index.to_string(),
+                    code: format!("wave{index}"),
+                    provider: EmoteProvider::Twitch,
+                    image: EmoteImage::single(String::new()),
+                    zero_width: false,
+                    listed: true,
+                    animated: None,
+                    owner: None,
+                    aliases: Vec::new(),
+                })
+            })
+            .collect();
+        let room = session.read_with(cx, |session, _| session.room("channel").unwrap());
+        room.update(cx, |room, _| {
+            room.catalog = Arc::new(
+                peepochat_emotes::catalog::EmoteCatalog::from_sets_and_twitch(
+                    &Default::default(),
+                    &emotes,
+                    &Default::default(),
+                ),
+            );
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.pane_for("channel").unwrap());
+        let mut view = VisualTestContext::from_window(main, cx);
+        view.update(|window, cx| {
+            pane.update(cx, |pane, cx| pane.toggle_emote_picker(window, cx));
+        });
+        view.run_until_parked();
+        view.simulate_input("wave");
+        for (window_width, picker_width) in [(1000., PICKER_WIDTH), (400., 314.)] {
+            cx.simulate_window_resize(main, size(px(window_width), MAIN_MIN_SIZE.height));
+            view.run_until_parked();
+            view.update(|window, _| {
+                let picker = find(window, &[], &"emote-picker".into()).unwrap().bounds();
+                assert_eq!(picker.size.width, px(picker_width));
+                assert_eq!(picker.right(), px(window_width - 8.));
+                for index in 0..emotes.len() {
+                    let id = SharedString::from(format!("picker-Twitch-{index}"));
+                    let cell = find(window, &[], &id.into()).unwrap().bounds();
+                    assert!(cell.left() >= picker.left() && cell.right() <= picker.right());
+                }
+            });
+        }
     }
 
     #[gpui_kit::test]
