@@ -22,7 +22,7 @@ use crate::session::{NoticeLevel, Session};
 use crate::theme::ActivePalette;
 use crate::ui::menu::{Dismissible, Menu, MenuItem, Phase, popup_at};
 use crate::ui::slider::Slider;
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui::text::{ShadcnRadius, TailwindText, radius_lg_inner};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::{
     runtime,
@@ -497,7 +497,7 @@ impl EmoteCard {
                     .items_center()
                     .justify_center()
                     .h(px(PREVIEW_HEIGHT))
-                    .rounded_t(RADIUS_LG_INNER)
+                    .rounded_t(radius_lg_inner())
                     .bg(rgb(if self.dark { 0x18181b } else { 0xffffff }))
                     .child(remote_image(url).w_full().h(px(28. * scale))),
             )
@@ -508,7 +508,7 @@ impl EmoteCard {
                     .gap_3()
                     .px_2()
                     .h(px(CONTROL_STRIP_HEIGHT))
-                    .rounded_b(RADIUS_LG_INNER)
+                    .rounded_b(radius_lg_inner())
                     .border_t_1()
                     .border_color(palette.border)
                     .bg(palette.popover)

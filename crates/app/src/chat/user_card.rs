@@ -23,7 +23,7 @@ use super::row::{UserTarget, lucide};
 use crate::images::remote_image;
 use crate::runtime;
 use crate::session::{FollowKey, ModerationAction, Room, Session};
-use crate::theme::{ActivePalette, mono_font};
+use crate::theme::{ActivePalette, mono_font, radius};
 use crate::ui::menu::{Dismissible, TriggerBounds, capture_bounds};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
@@ -73,10 +73,10 @@ pub(super) fn card_pin(
         .justify_center()
         .tw_rounded_md()
         .cursor_pointer()
-        .text_color(if pinned {
-            gpui_kit::white()
-        } else {
-            palette.muted_foreground
+        .text_color(match (pinned, palette.is_dark) {
+            (true, true) => palette.foreground,
+            (true, false) => palette.primary_foreground,
+            (false, _) => palette.muted_foreground,
         })
         .when(pinned && !palette.is_dark, |button| {
             button.bg(palette.primary)
@@ -415,7 +415,7 @@ impl UserCard {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.))
+            .rounded(radius(4.))
             .cursor_pointer()
             .text_color(palette.muted_foreground)
             .hover(move |style| {

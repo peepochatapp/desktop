@@ -1,27 +1,25 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::{CHAT_EMOTE_SCALE_DEFAULT, MessageTimestampFormat};
 
 use super::widgets::{SwitchRow, field_row, group, section, segmented, slider_row, tab};
 use super::{Settings, toggle};
 use crate::chat::row::lucide;
-use crate::theme::{ActivePalette, ColorScheme, ThemeMode, apply_theme};
-use crate::ui::button::surface;
+use crate::theme::{ActivePalette, sync_theme};
 use crate::ui::slider::Slider;
-use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
-fn set_theme(mode: ThemeMode, scheme: ColorScheme, window: &mut Window, cx: &mut App) {
-    UiPrefs::update(cx, |state| {
-        state.theme_mode = mode;
-        state.color_scheme = scheme;
-    });
-    apply_theme(mode, scheme, window.appearance(), Some(window), cx);
-    window.refresh();
+pub(super) fn update_theme(
+    window: &mut Window,
+    cx: &mut App,
+    update: impl FnOnce(&mut crate::ui_state::UiState),
+) {
+    UiPrefs::update(cx, update);
+    sync_theme(window.appearance(), cx);
 }
 
 fn format_emote_scale(value: u32) -> String {
@@ -37,69 +35,6 @@ impl Settings {
         let config = self.config(cx).clone();
         let prefs = UiPrefs::state(cx).clone();
         let session = &self.session;
-
-        let theme = segmented(
-            "settings-theme",
-            prefs.theme_mode,
-            ThemeMode::ALL
-                .iter()
-                .map(|mode| (*mode, Some(mode.icon()), mode.label().to_owned()))
-                .collect(),
-            true,
-            false,
-            move |mode, window, cx| {
-                let scheme = UiPrefs::state(cx).color_scheme;
-                set_theme(mode, scheme, window, cx);
-            },
-            cx,
-        );
-
-        let mut schemes = div().grid().grid_cols(2).gap_2();
-        for scheme in ColorScheme::ALL {
-            let selected = prefs.color_scheme == scheme;
-            schemes = schemes.child(
-                surface(SharedString::from(format!(
-                    "settings-scheme-{}",
-                    scheme.label()
-                )))
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .tw_rounded_md()
-                .border_1()
-                .tw_text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .map(|this| {
-                    if selected {
-                        let fill = palette.primary.opacity(0.1);
-                        this.colors(fill, fill)
-                            .border_colors(palette.primary, palette.primary)
-                            .foreground(palette.foreground, palette.foreground)
-                    } else {
-                        this.colors(gpui_kit::transparent_black(), palette.muted)
-                            .border_colors(palette.border, palette.border)
-                            .foreground(palette.muted_foreground, palette.foreground)
-                    }
-                })
-                .on_click(move |_, window, cx| {
-                    let mode = UiPrefs::state(cx).theme_mode;
-                    set_theme(mode, scheme, window, cx);
-                })
-                .child(
-                    div()
-                        .size(px(20.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(gpui_kit::black().opacity(0.1))
-                        .bg(scheme.swatch()),
-                )
-                .child(scheme.label()),
-            );
-        }
 
         let timestamps = segmented(
             "settings-timestamps",
@@ -314,8 +249,7 @@ impl Settings {
         );
 
         tab(vec![
-            section("Theme", None, theme, cx),
-            section("Color scheme", None, schemes, cx),
+            self.render_themes(cx),
             section("Timestamps", None, timestamps, cx),
             section("Message list", None, message_list, cx),
             section("Typography", None, typography, cx),

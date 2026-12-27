@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use crate::assets;
-use crate::theme::{ActivePalette, UI_FONT_FAMILY};
+use crate::theme::{ActivePalette, ui_font};
 use crate::ui::text::TailwindText;
 use crate::ui::tooltip::TooltipLayer;
 
@@ -154,7 +154,7 @@ impl WindowFrame {
             .overflow_hidden()
             .bg(palette.popover)
             .text_color(palette.popover_foreground)
-            .font_family(UI_FONT_FAMILY)
+            .font_family(ui_font(cx))
             .line_height(relative(1.5))
     }
 }
@@ -199,7 +199,6 @@ pub(crate) mod tests {
                 ThemeMode::Dark,
                 ColorScheme::Gray,
                 cx.window_appearance(),
-                None,
                 cx,
             );
             let session = Session::offline(dir.path().into(), config, cx);
@@ -1134,6 +1133,52 @@ pub(crate) mod tests {
         cx.update(|cx| assert!(UiPrefs::state(cx).keybindings.is_empty()));
         view.simulate_keystrokes("f8");
         assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn settings_assign_themes_to_light_and_dark_mode(cx: &mut TestAppContext) {
+        use crate::theme::{ActivePalette, Look, ThemeChoice};
+        let (_dir, main, _, _) = workspace(cx);
+        cx.dispatch_action(main, hotkeys::ToggleSettings);
+        let mut view = VisualTestContext::from_window(secondary(cx, main), cx);
+        let mut assigned = |ids: &[&'static str]| {
+            for id in ids {
+                click(&mut view, id);
+            }
+            view.update(|_, cx| {
+                let state = UiPrefs::state(cx);
+                (
+                    state.light_theme.clone(),
+                    state.dark_theme.clone(),
+                    cx.look().clone(),
+                )
+            })
+        };
+        let choice = ThemeChoice::BuiltIn;
+        assert_eq!(
+            assigned(&["settings-mode-Dark", "theme-dark-Blue"]),
+            (
+                choice(ColorScheme::Gray),
+                choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Blue, true)
+            )
+        );
+        assert_eq!(
+            assigned(&["theme-light-Red"]),
+            (
+                choice(ColorScheme::Red),
+                choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Blue, true)
+            )
+        );
+        assert_eq!(
+            assigned(&["settings-mode-Light"]),
+            (
+                choice(ColorScheme::Red),
+                choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Red, false)
+            )
+        );
     }
 
     #[gpui_kit::test]

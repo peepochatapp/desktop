@@ -35,7 +35,7 @@ use super::sent_history::SentHistory;
 use crate::images::remote_image;
 use crate::session::{AuthState, NoticeLevel, PendingSend, Room, RoomEvent, SendOutcome, Session};
 use crate::spellcheck::Spellcheck;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, radius};
 use crate::ui::button::{shine_surface, surface};
 use crate::ui::menu::{TriggerBounds, capture_bounds};
 use crate::ui::motion;
@@ -1536,7 +1536,7 @@ impl Render for Composer {
                                 this.cursor_pointer().active(|style| style.top(px(1.)))
                             })
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                            .child(shine_surface(px(10.), px(2.), brightness, &palette))
+                            .child(shine_surface(radius(10.), px(2.), brightness, &palette))
                             .child(lucide("send-horizontal").size(px(16.)).relative())
                     }),
             )

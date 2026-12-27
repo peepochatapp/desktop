@@ -15,7 +15,7 @@ use crate::chat::row::{ModerationContext, lucide};
 use crate::session::ModerationAction;
 use crate::theme::ActivePalette;
 use crate::ui::menu::{Menu, MenuItem, popup_at};
-use crate::ui::text::ShadcnRadius;
+use crate::ui::text::{ShadcnRadius, radius_inner};
 
 pub(crate) fn user_links(menu: Menu, channel: &str, login: &str) -> Menu {
     let card = twitch_viewer_card_url(channel, login);
@@ -313,10 +313,14 @@ pub(crate) fn action_button(
         .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
         .when(index == 0, |button| {
-            button.rounded_tl(px(7.)).rounded_bl(px(7.))
+            button
+                .rounded_tl(radius_inner(8.))
+                .rounded_bl(radius_inner(8.))
         })
         .when(index + 1 == count, |button| {
-            button.rounded_tr(px(7.)).rounded_br(px(7.))
+            button
+                .rounded_tr(radius_inner(8.))
+                .rounded_br(radius_inner(8.))
         })
         .when(index != 0, |button| {
             button.border_l_1().border_color(palette.border)

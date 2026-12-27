@@ -7,7 +7,7 @@ use super::Settings;
 use super::widgets::{group, row_text, section, tab};
 use crate::session::NoticeLevel;
 use crate::shell::hotkeys::{self, SHORTCUTS, Shortcut};
-use crate::theme::{ActivePalette, mono_font};
+use crate::theme::{ActivePalette, mono_font, radius};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, icon_button, surface};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
@@ -94,7 +94,7 @@ impl Settings {
             .gap_1()
             .px_2()
             .h(px(34.))
-            .rounded(px(6.))
+            .rounded(radius(6.))
             .text_size(px(12.))
             .cursor_pointer()
             .colors(gpui_kit::transparent_black(), palette.accent)
@@ -249,7 +249,7 @@ fn keycap(label: String, cx: &App) -> impl IntoElement {
         .min_w(px(24.))
         .h(px(24.))
         .px(px(6.))
-        .rounded(px(5.))
+        .rounded(radius(5.))
         .border_1()
         .border_b_2()
         .border_color(palette.foreground.opacity(0.19))

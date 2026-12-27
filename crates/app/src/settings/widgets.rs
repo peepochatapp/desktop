@@ -27,31 +27,49 @@ pub fn section(
     content: impl IntoElement,
     cx: &App,
 ) -> AnyElement {
+    section_with_actions(title, description, None, content, cx)
+}
+
+pub fn section_with_actions(
+    title: &str,
+    description: Option<&str>,
+    actions: Option<AnyElement>,
+    content: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
     let palette = *cx.palette();
+    let heading = div()
+        .min_w_0()
+        .flex_1()
+        .child(
+            div()
+                .tw_text_sm()
+                .line_height(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.foreground)
+                .child(title.to_owned()),
+        )
+        .when_some(description, |this, description| {
+            this.child(
+                div()
+                    .mt_1()
+                    .tw_text_xs()
+                    .line_height(px(19.5))
+                    .text_color(palette.muted_foreground)
+                    .child(description.to_owned()),
+            )
+        });
     div()
         .flex()
         .flex_col()
         .gap_2()
         .child(
             div()
-                .child(
-                    div()
-                        .tw_text_sm()
-                        .line_height(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.foreground)
-                        .child(title.to_owned()),
-                )
-                .when_some(description, |this, description| {
-                    this.child(
-                        div()
-                            .mt_1()
-                            .tw_text_xs()
-                            .line_height(px(19.5))
-                            .text_color(palette.muted_foreground)
-                            .child(description.to_owned()),
-                    )
-                }),
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(heading)
+                .children(actions),
         )
         .child(content)
         .into_any_element()

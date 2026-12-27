@@ -280,7 +280,6 @@ mod tests {
                 ThemeMode::Dark,
                 ColorScheme::Gray,
                 cx.window_appearance(),
-                None,
                 cx,
             );
         });

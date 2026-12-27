@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::chat::row::lucide;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, radius};
 use crate::ui::motion::{self, SlideFrom};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -391,7 +391,7 @@ fn render_checkbox(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(radius(4.))
         .border_1()
         .map(|this| {
             if checked {

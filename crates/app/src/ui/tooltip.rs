@@ -10,7 +10,7 @@ use gpui_kit::{
     deferred, div, point, prelude::FluentBuilder, px,
 };
 
-use crate::theme::{ActivePalette, UI_FONT_FAMILY};
+use crate::theme::{ActivePalette, ui_font};
 use crate::ui::layers;
 use crate::ui::text::{ShadcnRadius, TailwindText};
 
@@ -358,7 +358,7 @@ impl Render for TooltipLayer {
             .tw_rounded_md()
             .bg(palette.foreground)
             .text_color(palette.background)
-            .font_family(UI_FONT_FAMILY)
+            .font_family(ui_font(cx))
             .tw_text_xs()
             .child(content)
             .when(tooltip.arrow, |this| {

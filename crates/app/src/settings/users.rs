@@ -12,7 +12,7 @@ use crate::chat::row::lucide;
 use crate::session::NoticeLevel;
 use crate::theme::ActivePalette;
 use crate::ui::button::{ButtonSize, ButtonVariant, button, disabled_when, icon_button, surface};
-use crate::ui::text::{RADIUS_LG_INNER, ShadcnRadius, TailwindText};
+use crate::ui::text::{ShadcnRadius, TailwindText, radius_lg_inner};
 
 const USER_PAGE_SIZE: usize = 25;
 
@@ -228,7 +228,7 @@ impl Settings {
                 .gap_3()
                 .px_3()
                 .py_1p5()
-                .rounded_t(RADIUS_LG_INNER)
+                .rounded_t(radius_lg_inner())
                 .bg(palette.muted.opacity(0.3))
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)

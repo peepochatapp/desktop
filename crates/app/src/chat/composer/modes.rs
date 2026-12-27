@@ -14,7 +14,7 @@ use peepochat_twitch::helix::ChatSettingsUpdate;
 
 use super::Composer;
 use crate::chat::row::lucide;
-use crate::theme::{ActivePalette, Palette};
+use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::button::surface;
 use crate::ui::menu::{
     self, Dismissible, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at,
@@ -563,7 +563,7 @@ fn checkbox(checked: bool, palette: &Palette) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(radius(4.))
         .border_1()
         .map(|this| {
             if checked {

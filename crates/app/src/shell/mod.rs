@@ -29,7 +29,7 @@ use crate::dialogs::add_channel::AddChannelDialog;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
 use crate::session::{NoticeLevel, Session, SessionEvent};
 use crate::settings::{Settings, SettingsPage};
-use crate::theme::{ActivePalette, UI_FONT_FAMILY, apply_theme};
+use crate::theme::{ActivePalette, sync_theme, ui_font};
 use crate::ui::text::TailwindText;
 use crate::ui::toast::ToastLayer;
 use crate::ui::{layers, motion};
@@ -199,9 +199,7 @@ impl Workspace {
                 },
             ),
             cx.observe_window_appearance(window, |_, window, cx| {
-                let state = UiPrefs::state(cx);
-                let (mode, scheme) = (state.theme_mode, state.color_scheme);
-                apply_theme(mode, scheme, window.appearance(), Some(window), cx);
+                sync_theme(window.appearance(), cx);
                 cx.notify();
             }),
             cx.observe_window_bounds(window, |workspace, window, cx| {
@@ -835,7 +833,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .p_4()
-                .bg(gpui_kit::black().opacity(0.35 * progress))
+                .bg(cx.palette().overlay.opacity(progress))
                 .when(!closing, |this| {
                     this.on_mouse_down(
                         MouseButton::Left,
@@ -988,7 +986,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(palette.background)
             .text_color(palette.foreground)
-            .font_family(UI_FONT_FAMILY)
+            .font_family(ui_font(cx))
             .line_height(gpui_kit::relative(1.5))
             .when(full_notifications, |root| {
                 root.on_key_down(

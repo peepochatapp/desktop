@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, Timelike, Utc};
 use gpui_kit::{Pixels, Rgba, SharedString, px};
 use peepochat_config::{ChatConfig, MessageTimestampFormat, fonts::migrate_chat_font_family_input};
 
-use crate::theme::{UI_FONT_FAMILY, parse_hex_color};
+use crate::theme::parse_hex_color;
 
 const BASE_EMOTE_SIZE: f32 = 28.0;
 const BASE_GIF_MAX_HEIGHT: f32 = 140.0;
@@ -72,7 +72,7 @@ fn compute_metrics(font_size: f32, emote_scale: f32) -> ChatMetrics {
     }
 }
 
-pub fn chat_font_family(chat: &ChatConfig) -> SharedString {
+pub fn chat_font_family(chat: &ChatConfig, fallback: SharedString) -> SharedString {
     let migrated = migrate_chat_font_family_input(&chat.font_family);
     if migrated.trim().eq_ignore_ascii_case("mono") {
         return SharedString::new_static("monospace");
@@ -86,7 +86,7 @@ pub fn chat_font_family(chat: &ChatConfig) -> SharedString {
             SharedString::new_static("monospace")
         }
         Some(family) if !is_generic_family(family) => SharedString::from(family.to_owned()),
-        _ => SharedString::new_static(UI_FONT_FAMILY),
+        _ => fallback,
     }
 }
 
@@ -211,10 +211,16 @@ mod tests {
     fn picks_first_concrete_font_family() {
         let mut chat = peepochat_config::create_default_config().chat;
         chat.font_family = "'Comic Sans MS', cursive".into();
-        assert_eq!(chat_font_family(&chat).as_ref(), "Comic Sans MS");
+        assert_eq!(
+            chat_font_family(&chat, "Inter".into()).as_ref(),
+            "Comic Sans MS"
+        );
         chat.font_family = "system-ui".into();
-        assert_eq!(chat_font_family(&chat).as_ref(), UI_FONT_FAMILY);
+        assert_eq!(chat_font_family(&chat, "Inter".into()).as_ref(), "Inter");
         chat.font_family = "mono".into();
-        assert_eq!(chat_font_family(&chat).as_ref(), "monospace");
+        assert_eq!(
+            chat_font_family(&chat, "Inter".into()).as_ref(),
+            "monospace"
+        );
     }
 }

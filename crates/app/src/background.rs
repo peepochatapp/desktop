@@ -8,7 +8,7 @@ use gpui_kit::{
 use crate::alerts::{self, Alert};
 use crate::session::{Session, SessionEvent};
 use crate::shell::Workspace;
-use crate::theme::apply_theme;
+use crate::theme::sync_theme;
 use crate::tray::Tray;
 use crate::ui_state::UiPrefs;
 use crate::windows;
@@ -74,13 +74,7 @@ fn open(action: WorkspaceAction, cx: &mut App) {
     background.main = MainWindow::Opening(vec![action]);
     let session = background.session.clone();
     let state = UiPrefs::state(cx).clone();
-    apply_theme(
-        state.theme_mode,
-        state.color_scheme,
-        cx.window_appearance(),
-        None,
-        cx,
-    );
+    sync_theme(cx.window_appearance(), cx);
     let bounds = match state.window {
         Some(geometry) if geometry.width >= 480. && geometry.height >= 360. => {
             let bounds = Bounds::new(

@@ -862,9 +862,9 @@ impl PlayerTile {
         let palette = *cx.palette();
         let (dot_color, text) = match &self.telemetry.state {
             StreamState::Live => (palette.live, "LIVE"),
-            StreamState::AdSkipped => (gpui_kit::rgb(0xf59e0b).into(), "AD SKIPPED"),
+            StreamState::AdSkipped => (palette.warning, "AD SKIPPED"),
             StreamState::Connecting => (palette.muted_foreground, "CONNECTING"),
-            StreamState::Reconnecting => (gpui_kit::rgb(0xf59e0b).into(), "RECONNECTING"),
+            StreamState::Reconnecting => (palette.warning, "RECONNECTING"),
             StreamState::Offline => (palette.muted_foreground, "OFFLINE"),
             StreamState::Error(_) => (palette.destructive, "ERROR"),
             StreamState::Stopped => (palette.muted_foreground, "STOPPED"),
