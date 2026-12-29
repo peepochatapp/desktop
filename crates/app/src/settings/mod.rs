@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
     div, prelude::FluentBuilder, px,
@@ -158,7 +158,7 @@ enum SelectKind {
 
 struct OpenSelect {
     kind: SelectKind,
-    position: Point<Pixels>,
+    trigger: Bounds<Pixels>,
 }
 
 struct NicknameEdit {
@@ -798,6 +798,11 @@ impl Render for Settings {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
+                                    .on_scroll(cx.listener(|dialog, _, _, cx| {
+                                        if dialog.select.close(cx) {
+                                            cx.notify();
+                                        }
+                                    }))
                                     .px_6()
                                     .py_5()
                                     .child(

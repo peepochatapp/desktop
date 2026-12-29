@@ -1,7 +1,7 @@
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Task, Window,
-    div, point, prelude::FluentBuilder, px,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Task,
+    Window, div, point, prelude::FluentBuilder, px,
 };
 use peepochat_config::ChatModesVisibility as ConfigVisibility;
 use peepochat_irc::modes::{
@@ -17,8 +17,8 @@ use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::button::surface;
 use crate::ui::menu::{
-    self, Dismissible, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds, popover_at,
-    popup_at,
+    self, Dismissible, Menu, MenuEntry, MenuItem, TriggerBounds, capture_bounds,
+    capture_select_bounds, popover_at, select_at,
 };
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
@@ -50,7 +50,7 @@ enum DurationKind {
 
 struct OpenSelect {
     kind: DurationKind,
-    position: Point<Pixels>,
+    trigger: Bounds<Pixels>,
 }
 
 pub(super) struct ModesMenu {
@@ -449,10 +449,12 @@ impl Composer {
             .tw_text_sm()
             .text_color(palette.foreground)
             .relative()
-            .child(capture_bounds(self.modes.select_trigger(kind).clone()))
+            .child(capture_select_bounds(
+                self.modes.select_trigger(kind).clone(),
+            ))
             .when(!disabled, |this| {
-                this.cursor_pointer().on_click(cx.listener(
-                    move |this, event: &ClickEvent, _, cx| {
+                this.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if this
                             .modes
                             .select
@@ -460,15 +462,11 @@ impl Composer {
                             .is_some_and(|select| select.kind == kind)
                         {
                             this.modes.select.close(cx);
-                        } else {
-                            this.modes.select.open(OpenSelect {
-                                kind,
-                                position: event.position(),
-                            });
+                        } else if let Some(trigger) = this.modes.select_trigger(kind).get() {
+                            this.modes.select.open(OpenSelect { kind, trigger });
                         }
                         cx.notify();
-                    },
-                ))
+                    }))
             })
             .child(div().truncate().child(label))
             .child(
@@ -536,23 +534,20 @@ impl Composer {
                 });
             }
         };
-        let mut menu = Menu::new("chat-modes-select", dismiss)
-            .phase(phase)
-            .width(px(PANEL_WIDTH - 20.))
-            .trigger(self.modes.select_trigger(kind).get());
+        let mut menu = Menu::new("chat-modes-select", dismiss).phase(phase);
         for option in options {
             let Ok(value) = option.value.parse::<u64>() else {
                 continue;
             };
             let weak = weak.clone();
-            menu = menu.entry(MenuEntry::Checkbox(
+            menu = menu.entry(MenuEntry::Choice(
                 MenuItem::new(option.label, move |_, cx| {
                     let _ = weak.update(cx, |this, cx| this.select_duration(kind, value, cx));
                 }),
                 value == current,
             ));
         }
-        Some(popup_at(select.position, Anchor::TopLeft, menu.render(cx)))
+        Some(select_at(select.trigger, menu, cx))
     }
 }
 

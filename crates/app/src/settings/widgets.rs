@@ -345,10 +345,11 @@ pub fn select_trigger(id: impl Into<ElementId>, label: String, cx: &App) -> Butt
         .tw_text_sm()
         .text_color(palette.foreground)
         .cursor_pointer()
-        .child(div().truncate().child(label))
+        .child(div().min_w_0().truncate().child(label))
         .child(
             lucide("chevron-down")
                 .size(px(16.))
+                .flex_shrink_0()
                 .text_color(palette.muted_foreground),
         )
 }
