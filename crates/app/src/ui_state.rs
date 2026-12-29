@@ -37,6 +37,7 @@ pub struct UiState {
     pub theme_mode: ThemeMode,
     pub light_theme: ThemeChoice,
     pub dark_theme: ThemeChoice,
+    pub link_themes: bool,
     pub sidebar_visible: bool,
     pub window: Option<WindowGeometry>,
     pub stream_tooltip_preview: bool,
@@ -82,6 +83,7 @@ impl Default for UiState {
             theme_mode: ThemeMode::System,
             light_theme: ThemeChoice::default(),
             dark_theme: ThemeChoice::default(),
+            link_themes: true,
             sidebar_visible: true,
             window: None,
             stream_tooltip_preview: false,
@@ -122,6 +124,21 @@ impl UiState {
         } else {
             self.light_theme = choice;
         }
+    }
+
+    pub fn choose_theme(&mut self, is_dark: bool, choice: ThemeChoice, both: bool) {
+        if self.link_themes && both {
+            self.link_themes(choice);
+        } else {
+            self.link_themes = false;
+            self.set_theme(is_dark, choice);
+        }
+    }
+
+    pub fn link_themes(&mut self, choice: ThemeChoice) {
+        self.light_theme = choice.clone();
+        self.dark_theme = choice;
+        self.link_themes = true;
     }
 }
 
@@ -165,6 +182,10 @@ impl UiStateStore {
             .and_then(|mut state| {
                 migrate_single_theme(&mut state);
                 serde_json::from_value(state).ok()
+            })
+            .map(|mut state: UiState| {
+                state.link_themes &= state.light_theme == state.dark_theme;
+                state
             })
             .unwrap_or_default()
     }
@@ -267,6 +288,45 @@ mod tests {
     }
 
     #[test]
+    fn linked_themes_change_together_until_one_has_no_counterpart() {
+        let blue = ThemeChoice::BuiltIn(ColorScheme::Blue);
+        let night = ThemeChoice::Custom("night".into());
+        let mut state = UiState::default();
+        state.choose_theme(false, blue.clone(), true);
+        assert_eq!((&state.light_theme, &state.dark_theme), (&blue, &blue));
+        assert!(state.link_themes);
+
+        state.choose_theme(true, night.clone(), false);
+        assert_eq!((&state.light_theme, &state.dark_theme), (&blue, &night));
+        assert!(!state.link_themes);
+
+        state.choose_theme(true, ThemeChoice::default(), true);
+        assert_eq!(state.light_theme, blue);
+
+        state.link_themes(blue.clone());
+        assert_eq!((&state.light_theme, &state.dark_theme), (&blue, &blue));
+        assert!(state.link_themes);
+    }
+
+    #[test]
+    fn saved_themes_that_differ_are_not_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path().to_path_buf());
+        for (source, linked) in [
+            (r#"{"colorScheme":"blue"}"#, true),
+            (r#"{"lightTheme":{"builtIn":"blue"}}"#, false),
+            (
+                r#"{"lightTheme":{"builtIn":"blue"},"darkTheme":{"builtIn":"blue"}}"#,
+                true,
+            ),
+            (r#"{"linkThemes":false}"#, false),
+        ] {
+            fs::write(store.path(), source).unwrap();
+            assert_eq!(store.load().link_themes, linked, "{source}");
+        }
+    }
+
+    #[test]
     fn round_trips_and_tolerates_missing_fields() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = UiStateStore::new(dir.path().to_path_buf());
@@ -282,6 +342,7 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             light_theme: ThemeChoice::BuiltIn(ColorScheme::Purple),
             dark_theme: ThemeChoice::Custom("rose-pine".into()),
+            link_themes: false,
             sidebar_visible: false,
             window: Some(WindowGeometry {
                 x: 10.0,

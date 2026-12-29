@@ -1018,6 +1018,11 @@ fn render_settings_menu_screenshots() {
     for (page, target, name) in [
         (SettingsPage::Accounts, None, "settings-accounts-dark"),
         (
+            SettingsPage::Appearance,
+            Some("settings-scale-link"),
+            "settings-scale-unlinked-dark",
+        ),
+        (
             SettingsPage::Chat,
             Some("settings-gif-select"),
             "settings-gif-select-dark",
@@ -1283,6 +1288,7 @@ primary = "#d7827e"
     for (id, mode) in [("square", ThemeMode::Dark), ("round", ThemeMode::Light)] {
         cx.update(|cx| {
             UiPrefs::update(cx, |state| {
+                state.link_themes = false;
                 state.theme_mode = mode;
                 state.set_theme(mode == ThemeMode::Dark, ThemeChoice::Custom(id.into()));
             });
@@ -1310,6 +1316,8 @@ primary = "#d7827e"
         .expect("settings window");
     hover(&mut cx, settings, swatch);
     capture(&mut cx, settings, &output, "theme-hover-settings");
+    click(&mut cx, settings, "settings-theme-link");
+    capture(&mut cx, settings, &output, "theme-linked-settings");
 }
 
 #[test]

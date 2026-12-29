@@ -201,7 +201,8 @@ mod tests {
 
     use super::*;
     use crate::theme::{
-        ActivePalette, ColorScheme, Look, ThemeMode, missing_fonts, radius, sync_theme,
+        ActivePalette, ColorScheme, Look, ThemeMode, linkable_theme, missing_fonts, radius,
+        sync_theme, themes_linked,
     };
     use crate::ui_state::UiStateStore;
 
@@ -292,9 +293,11 @@ mod tests {
                 ThemeLibrary::get("night", cx).unwrap().look(true)
             );
 
-            UiPrefs::update(cx, |state| state.light_theme = night);
+            UiPrefs::update(cx, |state| state.link_themes(night));
             sync_theme(WindowAppearance::Light, cx);
             assert_eq!(*cx.look(), Look::built_in(ColorScheme::Gray, false));
+            assert!(!themes_linked(cx));
+            assert_eq!(linkable_theme(cx), Some(ThemeChoice::default()));
         });
     }
 

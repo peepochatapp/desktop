@@ -183,14 +183,37 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
 }
 
 pub fn theme_in_use(is_dark: bool, cx: &App) -> ThemeChoice {
-    match UiPrefs::state(cx).theme(is_dark) {
-        ThemeChoice::Custom(id)
-            if !ThemeLibrary::get(id, cx).is_some_and(|theme| theme.supports(is_dark)) =>
-        {
-            ThemeChoice::default()
-        }
-        choice => choice.clone(),
+    let choice = UiPrefs::state(cx).theme(is_dark);
+    if supports_mode(choice, is_dark, cx) {
+        choice.clone()
+    } else {
+        ThemeChoice::default()
     }
+}
+
+fn supports_mode(choice: &ThemeChoice, is_dark: bool, cx: &App) -> bool {
+    match choice {
+        ThemeChoice::BuiltIn(_) => true,
+        ThemeChoice::Custom(id) => {
+            ThemeLibrary::get(id, cx).is_some_and(|theme| theme.supports(is_dark))
+        }
+    }
+}
+
+pub fn supports_both_modes(choice: &ThemeChoice, cx: &App) -> bool {
+    supports_mode(choice, false, cx) && supports_mode(choice, true, cx)
+}
+
+pub fn linkable_theme(cx: &App) -> Option<ThemeChoice> {
+    let is_dark = cx.palette().is_dark;
+    [is_dark, !is_dark]
+        .into_iter()
+        .map(|is_dark| theme_in_use(is_dark, cx))
+        .find(|choice| supports_both_modes(choice, cx))
+}
+
+pub fn themes_linked(cx: &App) -> bool {
+    UiPrefs::state(cx).link_themes && theme_in_use(false, cx) == theme_in_use(true, cx)
 }
 
 pub fn look_for(is_dark: bool, cx: &App) -> Look {
