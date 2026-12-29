@@ -1,16 +1,13 @@
 use gpui_kit::component::input::Input;
-use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-};
+use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Window, div, px};
 use peepochat_config::{CHAT_EMOTE_SCALE_DEFAULT, MessageTimestampFormat};
 
-use super::widgets::{SwitchRow, field_row, group, section, segmented, slider_row, tab};
+use super::widgets::{
+    SwitchRow, field_row, group, link_divider, section, segmented, slider_row, tab,
+};
 use super::{Settings, toggle};
-use crate::chat::row::lucide;
-use crate::theme::{ActivePalette, sync_theme};
+use crate::theme::sync_theme;
 use crate::ui::slider::Slider;
-use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
 pub(super) fn update_theme(
@@ -31,7 +28,6 @@ fn format_emote_scale(value: u32) -> String {
 
 impl Settings {
     pub(super) fn render_appearance(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = *cx.palette();
         let config = self.config(cx).clone();
         let prefs = UiPrefs::state(cx).clone();
         let session = &self.session;
@@ -96,68 +92,28 @@ impl Settings {
         );
 
         let linked = config.chat.link_emote_scale_to_font_size;
-        let link_label = if linked {
-            "Disconnect font size and emote scale"
-        } else {
-            "Connect font size and emote scale"
-        };
-        let link_divider = div()
-            .relative()
-            .h(px(0.))
-            .border_t_1()
-            .border_color(if linked {
-                palette.primary.opacity(0.6)
+        let link_divider = link_divider(
+            "settings-scale-link",
+            linked,
+            if linked {
+                "Disconnect font size and emote scale"
             } else {
-                palette.border
-            })
-            .when(!linked, |this| this.border_dashed())
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-10.))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("settings-scale-link")
-                            .size(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .border_1()
-                            .bg(palette.background)
-                            .shadow_xs()
-                            .cursor_pointer()
-                            .map(|this| {
-                                if linked {
-                                    this.border_color(palette.primary.opacity(0.45))
-                                        .text_color(palette.primary)
-                                } else {
-                                    this.border_color(palette.border)
-                                        .text_color(palette.muted_foreground)
-                                }
-                            })
-                            .app_tooltip(Tooltip::text(link_label))
-                            .on_click({
-                                let session = session.clone();
-                                move |_, _, cx| {
-                                    super::patch_config(&session, cx, |config| {
-                                        let next = !config.chat.link_emote_scale_to_font_size;
-                                        config.chat.link_emote_scale_to_font_size = next;
-                                        if next {
-                                            config.chat.emote_scale = config.chat.font_size_px;
-                                        }
-                                    })
-                                }
-                            })
-                            .child(
-                                lucide(if linked { "link-2" } else { "unlink-2" }).size(px(12.)),
-                            ),
-                    ),
-            );
+                "Connect font size and emote scale"
+            },
+            Some({
+                let session = session.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    super::patch_config(&session, cx, |config| {
+                        let next = !config.chat.link_emote_scale_to_font_size;
+                        config.chat.link_emote_scale_to_font_size = next;
+                        if next {
+                            config.chat.emote_scale = config.chat.font_size_px;
+                        }
+                    })
+                }
+            }),
+            cx,
+        );
 
         let typography = group(
             vec![

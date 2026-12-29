@@ -1,6 +1,7 @@
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, Div, ElementId, FontWeight, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
+    px, size,
 };
 
 use crate::chat::row::lucide;
@@ -8,8 +9,10 @@ use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant, disabled_when, icon_button, surface};
 use crate::ui::switch::Switch;
 use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 pub const SWITCH_LINE_BOX: f32 = 22.4;
+const LINK_DASH: f32 = 3.;
 
 pub fn tab(children: Vec<AnyElement>) -> AnyElement {
     div()
@@ -316,6 +319,80 @@ pub fn slider_row(
                 ),
         )
         .child(div().pt_3().pb_2().child(slider))
+        .into_any_element()
+}
+
+pub fn link_divider(
+    id: &'static str,
+    linked: bool,
+    label: &'static str,
+    on_toggle: Option<impl Fn(&mut Window, &mut App) + 'static>,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    let line = if linked {
+        div()
+            .size_full()
+            .bg(palette.primary.opacity(0.6))
+            .into_any_element()
+    } else {
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let mut x = bounds.left();
+                while x < bounds.right() {
+                    let width = px(LINK_DASH).min(bounds.right() - x);
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, bounds.top()), size(width, bounds.size.height)),
+                        palette.border,
+                    ));
+                    x += px(LINK_DASH * 2.);
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    };
+    let (border, foreground) = if linked {
+        (palette.primary.opacity(0.45), palette.primary)
+    } else {
+        (palette.border, palette.muted_foreground)
+    };
+    let fill = palette.background.alpha(1.);
+    let toggle = disabled_when(
+        surface(id)
+            .colors(fill, fill)
+            .border_colors(border, border)
+            .foreground(foreground, foreground)
+            .size(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .shadow_xs()
+            .app_tooltip(Tooltip::text(label)),
+        on_toggle.is_none(),
+    )
+    .when_some(on_toggle, |this, on_toggle| {
+        this.cursor_pointer()
+            .on_click(move |_, window, cx| on_toggle(window, cx))
+    })
+    .child(lucide(if linked { "link-2" } else { "unlink-2" }).size(px(12.)));
+    div()
+        .relative()
+        .h_px()
+        .child(line)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(-9.5))
+                .flex()
+                .justify_center()
+                .child(toggle),
+        )
         .into_any_element()
 }
 
