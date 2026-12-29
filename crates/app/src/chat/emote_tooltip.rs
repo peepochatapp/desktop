@@ -15,6 +15,8 @@ use crate::ui_state::UiPrefs;
 const PREVIEW_HEIGHT: f32 = 96.;
 const PREVIEW_MAX_WIDTH: f32 = 224.;
 const PREVIEW_SCALE: f32 = 4.;
+const CONTENT_MAX_WIDTH: f32 = 240.;
+const PADDING_X: f32 = 8.;
 
 pub fn provider_icon(provider: EmoteProvider) -> &'static str {
     match provider {
@@ -109,8 +111,8 @@ impl EmoteTooltip {
         let tooltip = Rc::new(self);
         Tooltip::element(move |_, cx| tooltip.render(cx))
             .chat_hover()
-            .padding(px(8.), px(6.))
-            .max_width(px(256.))
+            .padding(px(PADDING_X), px(6.))
+            .max_width(px(CONTENT_MAX_WIDTH + PADDING_X * 2.))
     }
 
     fn details(&self) -> Vec<String> {
@@ -160,6 +162,7 @@ impl EmoteTooltip {
         let secondary = palette.background.opacity(0.8);
         let stacked = show_preview || show_details || !self.overlays.is_empty();
         let name = div()
+            .max_w(px(CONTENT_MAX_WIDTH))
             .flex()
             .items_center()
             .justify_center()
@@ -171,15 +174,10 @@ impl EmoteTooltip {
                     .flex_shrink_0()
                     .text_color(palette.background),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_center()
-                    .line_clamp(2)
-                    .child(self.base.code.clone()),
-            );
+            .child(div().min_w_0().text_center().child(self.base.code.clone()));
         let small = |text: String| {
             div()
+                .max_w(px(CONTENT_MAX_WIDTH))
                 .text_center()
                 .text_size(px(11.))
                 .line_height(px(14.))
