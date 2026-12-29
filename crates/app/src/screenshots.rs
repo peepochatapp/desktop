@@ -17,7 +17,7 @@ use crate::chat::emote_card::{EmoteMenu, Target};
 use crate::chat::row::UserTarget;
 use crate::chat::user_card::UserCard;
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{Settings, SettingsPage};
 use crate::shell::Workspace;
 use crate::theme::{ColorScheme, ThemeChoice, ThemeLibrary, ThemeMode, apply_theme, sync_theme};
 use crate::tray::Tray;
@@ -995,6 +995,80 @@ fn render_screenshots() {
         .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
         .expect("add channel window");
     capture(&mut cx, add_channel, &output, "add-channel-light");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_settings_menu_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session: _session,
+        output,
+        _state_dir,
+    } = fixture();
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
+    });
+    cx.run_until_parked();
+    let settings = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("settings window");
+    for (page, target, name) in [
+        (SettingsPage::Accounts, None, "settings-accounts-dark"),
+        (
+            SettingsPage::Chat,
+            Some("settings-gif-select"),
+            "settings-gif-select-dark",
+        ),
+        (
+            SettingsPage::Player,
+            Some("settings-player-mode"),
+            "settings-player-mode-dark",
+        ),
+        (
+            SettingsPage::Data,
+            Some("settings-reset"),
+            "settings-reset-dark",
+        ),
+    ] {
+        cx.update_window(settings, |_, window, cx| {
+            let view = gpui_kit::base::Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Settings>()
+                .expect("settings view");
+            view.update(cx, |view, cx| view.show_page(page, cx));
+        })
+        .expect("show settings page");
+        settle(&mut cx, settings);
+        if let Some(target) = target {
+            for _ in 0..20 {
+                dispatch(
+                    &mut cx,
+                    settings,
+                    PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: point(px(500.), px(400.)),
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                        ..Default::default()
+                    }),
+                );
+                let visible = cx
+                    .update_window(settings, |_, window, _| {
+                        let bottom = window.viewport_size().height - px(60.);
+                        gpui_kit::base::test_support::find(window, &[], &target.into())
+                            .is_some_and(|target| target.bounds().bottom() < bottom)
+                    })
+                    .expect("window");
+                if visible {
+                    break;
+                }
+            }
+            click(&mut cx, settings, target);
+        }
+        capture(&mut cx, settings, &output, name);
+    }
 }
 
 #[test]

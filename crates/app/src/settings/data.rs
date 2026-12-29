@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::autostart::Autostart;
 use crate::backup_extras::{clear_extras, load_extras, save_extras};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, ExternalPaths, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
+use peepochat_config::ops::reset_preferences;
 use peepochat_config::{
     BackupPreview, BackupPreviewSidebarItem, ClockFormat, export_config_backup, format_backup_meta,
     merge_restored_config, parse_backup_payload, parse_backup_preview,
@@ -41,6 +43,50 @@ const INCLUDED_IN_BACKUP: [(&str, &str, &str); 3] = [
         "Appearance, chat, and notification settings.",
     ),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DangerAction {
+    Reset,
+    Delete,
+}
+
+struct DangerCopy {
+    id: &'static str,
+    tile_icon: &'static str,
+    icon: &'static str,
+    title: &'static str,
+    description: &'static str,
+    button: &'static str,
+    warning: &'static str,
+    confirm: &'static str,
+}
+
+impl DangerAction {
+    fn copy(self) -> DangerCopy {
+        match self {
+            Self::Reset => DangerCopy {
+                id: "settings-reset",
+                tile_icon: "rotate-ccw",
+                icon: "rotate-ccw",
+                title: "Reset settings",
+                description: "Returns every setting to its default. Your accounts, channels, and splits are kept.",
+                button: "Reset",
+                warning: "This can't be undone. It also clears your nicknames, ping rules, keybindings, learned words, and uploader setup.",
+                confirm: "Reset settings",
+            },
+            Self::Delete => DangerCopy {
+                id: "settings-delete",
+                tile_icon: "triangle-alert",
+                icon: "trash",
+                title: "Delete all data",
+                description: "Removes your settings, channels, and saved accounts from this device.",
+                button: "Delete",
+                warning: "This can't be undone. Export a backup first if you might want your setup back.",
+                confirm: "Delete everything",
+            },
+        }
+    }
+}
 
 fn backup_file_name() -> String {
     format!(
@@ -334,6 +380,77 @@ impl Settings {
         }));
     }
 
+    fn reset_device_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        UiPrefs::update(cx, UiState::reset_preferences);
+        crate::shell::hotkeys::bind_keys(cx);
+        sync_theme(window.appearance(), cx);
+        if Autostart::enabled(cx)
+            && let Err(error) = Autostart::set(false, cx)
+        {
+            tracing::error!(%error, "failed to remove the startup entry");
+            self.notice(
+                NoticeLevel::Error,
+                "Couldn't change whether Peepochat runs on startup.",
+                cx,
+            );
+        }
+    }
+
+    fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data_busy {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        let highlights = &self.config(cx).highlights;
+        let sounds: Vec<String> = [
+            highlights.ping_sound_custom_id.clone(),
+            highlights.live_sound_custom_id.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        self.session.update(cx, |session, cx| {
+            let config = reset_preferences(session.config());
+            session.replace_config(config, cx);
+        });
+        self.reset_device_preferences(window, cx);
+        let proxy_url = UiPrefs::state(cx).player.proxy_url.clone();
+        self.player_proxy_url
+            .update(cx, |input, cx| input.set_value(proxy_url, window, cx));
+        self.max_messages_preview = None;
+        self.confirming_danger = None;
+        self.notice(
+            NoticeLevel::Success,
+            "Your settings have been reset to their defaults.",
+            cx,
+        );
+        cx.notify();
+        if sounds.is_empty() {
+            return;
+        }
+        self.data_busy = true;
+        self.data_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let dir = runtime::config_dir();
+                    let mut extras = load_extras(&dir)?;
+                    extras
+                        .embedded_sounds
+                        .retain(|sound| !sounds.iter().any(|id| sound["id"].as_str() == Some(id)));
+                    save_extras(&dir, &extras)
+                })
+                .await;
+            if let Err(error) = result {
+                tracing::error!(%error, "failed to remove custom sounds");
+            }
+            let _ = this.update(cx, |dialog, cx| {
+                dialog.data_busy = false;
+                dialog.sound_names.clear();
+                cx.notify();
+            });
+        }));
+    }
+
     fn delete_all_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data_busy = true;
         if let Err(error) = clear_extras(&runtime::config_dir()) {
@@ -341,20 +458,10 @@ impl Settings {
         }
         self.session
             .update(cx, |session, cx| session.delete_all_data(cx));
-        let defaults = UiState::default();
-        UiPrefs::update(cx, |state| {
-            state.theme_mode = defaults.theme_mode;
-            state.light_theme = defaults.light_theme;
-            state.dark_theme = defaults.dark_theme;
-            state.link_previews = defaults.link_previews;
-            state.file_uploader = defaults.file_uploader;
-            state.spellcheck = defaults.spellcheck;
-        });
+        self.reset_device_preferences(window, cx);
         crate::spellcheck::Spellcheck::remove_all(cx);
-        crate::shell::hotkeys::save(Default::default(), cx);
-        sync_theme(window.appearance(), cx);
         self.data_busy = false;
-        self.confirming_delete = false;
+        self.confirming_danger = None;
         window.remove_window();
     }
 
@@ -593,37 +700,39 @@ impl Settings {
             .into_any_element()
     }
 
-    fn render_delete_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_danger_row(
+        &self,
+        action: DangerAction,
+        last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.palette();
-        let confirming = self.confirming_delete;
+        let confirming = self.confirming_danger == Some(action);
         let busy = self.data_busy;
+        let copy = action.copy();
+        let id = |suffix: &str| SharedString::from(format!("{}{suffix}", copy.id));
         div()
-            .overflow_hidden()
-            .tw_rounded_lg()
-            .border_1()
-            .border_color(palette.destructive.opacity(0.3))
-            .bg(palette.background)
+            .when(!last, |this| {
+                this.border_b_1()
+                    .border_color(palette.destructive.opacity(0.2))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .p_3()
-                    .child(icon_tile("triangle-alert", true, cx))
-                    .child(row_text(
-                        "Delete all data",
-                        Some("Removes your settings, channels, and saved accounts from this device."),
-                        cx,
-                    ))
+                    .child(icon_tile(copy.tile_icon, true, cx))
+                    .child(row_text(copy.title, Some(copy.description), cx))
                     .when(!confirming, |this| {
                         this.child(
-                            button("settings-delete", ButtonVariant::Destructive, ButtonSize::Sm, cx)
-                                .on_click(cx.listener(|dialog, _, _, cx| {
-                                    dialog.confirming_delete = true;
+                            button(id(""), ButtonVariant::Destructive, ButtonSize::Sm, cx)
+                                .on_click(cx.listener(move |dialog, _, _, cx| {
+                                    dialog.confirming_danger = Some(action);
                                     cx.notify();
                                 }))
-                                .child(lucide("trash").size(px(14.)))
-                                .child("Delete"),
+                                .child(lucide(copy.icon).size(px(14.)))
+                                .child(copy.button),
                         )
                     }),
             )
@@ -639,7 +748,7 @@ impl Settings {
                         .border_t_1()
                         .border_color(palette.destructive.opacity(0.2))
                         .bg(palette.destructive.opacity(0.05))
-                        .rounded_b(radius_lg_inner())
+                        .when(last, |this| this.rounded_b(radius_lg_inner()))
                         .px_3()
                         .py_2p5()
                         .child(
@@ -648,7 +757,7 @@ impl Settings {
                                 .flex_1()
                                 .tw_text_xs()
                                 .text_color(palette.destructive)
-                                .child("This can't be undone. Export a backup first if you might want your setup back."),
+                                .child(copy.warning),
                         )
                         .child(
                             div()
@@ -657,31 +766,61 @@ impl Settings {
                                 .gap_2()
                                 .child(
                                     disabled_when(
-                                        button("settings-delete-cancel", ButtonVariant::Outline, ButtonSize::Sm, cx),
+                                        button(
+                                            id("-cancel"),
+                                            ButtonVariant::Outline,
+                                            ButtonSize::Sm,
+                                            cx,
+                                        ),
                                         busy,
                                     )
                                     .on_click(cx.listener(|dialog, _, _, cx| {
-                                        dialog.confirming_delete = false;
+                                        dialog.confirming_danger = None;
                                         cx.notify();
                                     }))
                                     .child("Cancel"),
                                 )
                                 .child(
                                     disabled_when(
-                                        button("settings-delete-confirm", ButtonVariant::Destructive, ButtonSize::Sm, cx),
+                                        button(
+                                            id("-confirm"),
+                                            ButtonVariant::Destructive,
+                                            ButtonSize::Sm,
+                                            cx,
+                                        ),
                                         busy,
                                     )
                                     .when(!busy, |this| {
-                                        this.on_click(
-                                            cx.listener(|dialog, _, window, cx| dialog.delete_all_data(window, cx)),
-                                        )
+                                        this.on_click(cx.listener(move |dialog, _, window, cx| {
+                                            match action {
+                                                DangerAction::Reset => {
+                                                    dialog.reset_settings(window, cx)
+                                                }
+                                                DangerAction::Delete => {
+                                                    dialog.delete_all_data(window, cx)
+                                                }
+                                            }
+                                        }))
                                     })
-                                    .child(lucide("trash").size(px(14.)))
-                                    .child(if busy { "Deleting…" } else { "Delete everything" }),
+                                    .child(lucide(copy.icon).size(px(14.)))
+                                    .child(copy.confirm),
                                 ),
                         ),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_danger_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        div()
+            .overflow_hidden()
+            .tw_rounded_lg()
+            .border_1()
+            .border_color(palette.destructive.opacity(0.3))
+            .bg(palette.background)
+            .child(self.render_danger_row(DangerAction::Reset, false, cx))
+            .child(self.render_danger_row(DangerAction::Delete, true, cx))
             .into_any_element()
     }
 
@@ -696,14 +835,100 @@ impl Settings {
                 self.render_import(cx),
                 cx,
             ),
-            section("Danger zone", None, self.render_delete_card(cx), cx),
+            section("Danger zone", None, self.render_danger_card(cx), cx),
         ])
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use peepochat_config::{ChatModesVisibility, NicknameEntry, PlayerMode};
+
     use super::*;
+    use crate::settings::SettingsPage;
+    use crate::theme::ThemeMode;
+    use crate::windows::tests::{click, workspace};
+
+    #[gpui_kit::test]
+    fn resetting_settings_needs_confirmation_and_keeps_channels(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        let before = session.update(cx, |session, cx| {
+            session.update_config(cx, |config| {
+                let mut config = config.clone();
+                config.chat.font_family = "Comic Sans".into();
+                config.chat.chat_modes_visibility = ChatModesVisibility::Hidden;
+                config.player.mode = PlayerMode::Classic;
+                config.nicknames.entries = vec![NicknameEntry {
+                    login: "alice".into(),
+                    nickname: "Al".into(),
+                }];
+                config
+            });
+            session.config().clone()
+        });
+        cx.update(|cx| {
+            UiPrefs::update(cx, |state| {
+                state.theme_mode = ThemeMode::Light;
+                state.sidebar_visible = false;
+                state.player.proxy_url = "socks5h://127.0.0.1:1080".into();
+                state.keybindings = [("AddChannel".into(), None)].into();
+            })
+        });
+        main.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_settings_page(SettingsPage::Data, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let window = cx
+            .windows()
+            .into_iter()
+            .find(|handle| *handle != main)
+            .unwrap();
+        let settings = window
+            .update(cx, |_, window, cx| {
+                gpui_kit::base::Root::read(window, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Settings>()
+                    .unwrap()
+            })
+            .unwrap();
+        let mut view = VisualTestContext::from_window(window, cx);
+        settings.update(&mut view, |settings, _| {
+            settings.scroll.scroll_to_bottom();
+        });
+        view.update(|window, _| window.refresh());
+        view.run_until_parked();
+
+        click(&mut view, "settings-reset");
+        view.run_until_parked();
+        assert!(session.read_with(&view, |session, _| *session.config() == before));
+
+        click(&mut view, "settings-reset-confirm");
+        view.run_until_parked();
+        session.read_with(&view, |session, _| {
+            let config = session.config();
+            assert_eq!(config.twitch, before.twitch);
+            assert_eq!(config.layout, before.layout);
+            assert_eq!(config.chat, Default::default());
+            assert_eq!(config.player, Default::default());
+            assert!(config.nicknames.entries.is_empty());
+        });
+        view.update(|_, cx| {
+            let expected = UiState {
+                sidebar_visible: false,
+                window: UiPrefs::state(cx).window,
+                ..UiState::default()
+            };
+            assert_eq!(*UiPrefs::state(cx), expected);
+            let settings = settings.read(cx);
+            assert_eq!(settings.player_proxy_url.read(cx).value().as_ref(), "");
+            assert_eq!(settings.font_family.read(cx).value().as_ref(), "");
+        });
+    }
 
     #[test]
     fn backup_file_name_has_date() {

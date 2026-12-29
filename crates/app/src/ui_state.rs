@@ -98,6 +98,16 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn reset_preferences(&mut self) {
+        *self = Self {
+            automatic_update_checks: self.automatic_update_checks,
+            update_channel: self.update_channel,
+            sidebar_visible: self.sidebar_visible,
+            window: self.window,
+            ..Self::default()
+        };
+    }
+
     pub fn theme(&self, is_dark: bool) -> &ThemeChoice {
         if is_dark {
             &self.dark_theme

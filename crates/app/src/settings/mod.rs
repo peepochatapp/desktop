@@ -139,7 +139,7 @@ impl SettingsPage {
             SettingsPage::FileUploader => "Attach files to your messages and send them as links.",
             SettingsPage::System => "How Peepochat behaves on this device.",
             SettingsPage::Keybindings => "Customize keyboard shortcuts on this device.",
-            SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
+            SettingsPage::Data => "Back up, restore, reset, or delete your Peepochat data.",
         }
     }
 }
@@ -218,7 +218,7 @@ pub struct Settings {
     pending_import: Option<PendingImport>,
     sound_names: HashMap<String, String>,
     data_busy: bool,
-    confirming_delete: bool,
+    confirming_danger: Option<data::DangerAction>,
     data_task: Option<Task<()>>,
     confirming_remove: Option<String>,
     login: Option<Entity<LoginDialog>>,
@@ -482,7 +482,7 @@ impl Settings {
             pending_import: None,
             sound_names: HashMap::new(),
             data_busy: false,
-            confirming_delete: false,
+            confirming_danger: None,
             data_task: None,
             confirming_remove: None,
             login: None,
@@ -571,7 +571,7 @@ impl Settings {
         self.select.clear();
         self.nickname_edit = None;
         self.link_site_edit = None;
-        self.confirming_delete = false;
+        self.confirming_danger = None;
         self.confirming_remove = None;
         self.uploader.confirming_import = false;
         self.scroll.set_offset(Point::default());
