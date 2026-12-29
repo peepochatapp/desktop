@@ -13,6 +13,7 @@ use peepochat_model::ChatEvent;
 
 use crate::assets::AppAssets;
 use crate::chat::composer::ComposerEvent;
+use crate::chat::emote_card::{EmoteMenu, Target};
 use crate::chat::row::UserTarget;
 use crate::chat::user_card::UserCard;
 use crate::session::Session;
@@ -1235,4 +1236,51 @@ primary = "#d7827e"
         .expect("settings window");
     hover(&mut cx, settings, swatch);
     capture(&mut cx, settings, &output, "theme-hover-settings");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_emote_card_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        ..
+    } = fixture();
+    let emote = peepochat_model::Emote {
+        id: "25".into(),
+        code: "Kappa".into(),
+        provider: peepochat_model::EmoteProvider::Twitch,
+        image: peepochat_model::EmoteImage::single(
+            "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0",
+        ),
+        range: 0..5,
+        cheermote: None,
+        overlays: Vec::new(),
+    };
+    let menu = EmoteMenu {
+        target: std::rc::Rc::new(Target::new(&emote, None)),
+        position: point(px(200.), px(200.)),
+    };
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |_, cx| menu.open(&session, window, cx));
+    })
+    .expect("open emote card");
+    cx.run_until_parked();
+    let card = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("emote card window");
+    for preview in ["dark", "light"] {
+        for scheme in [ColorScheme::Gray, ColorScheme::Purple, ColorScheme::Green] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                cx.update(|cx| apply_theme(mode, scheme, cx.window_appearance(), cx));
+                let name = format!("emote-card-{scheme:?}-{mode:?}-{preview}").to_lowercase();
+                capture(&mut cx, card, &output, &name);
+            }
+        }
+        click(&mut cx, card, "emote-theme");
+        unhover(&mut cx, card);
+    }
 }
