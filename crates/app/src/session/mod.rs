@@ -245,6 +245,9 @@ pub struct Session {
     send_connected: bool,
     _poll_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
+    token_request: Option<Task<()>>,
+    token_check: Option<Task<()>>,
+    auth_watch_task: Option<Task<()>>,
     user_cache: HashMap<String, Arc<TwitchUser>>,
     card_cache: Option<cards::CardCache>,
     visible_rooms: HashSet<String>,
@@ -398,6 +401,9 @@ impl Session {
             _read_task: read_task,
             _poll_task: None,
             refresh_task: None,
+            token_request: None,
+            token_check: None,
+            auth_watch_task: None,
             user_cache: HashMap::new(),
             card_cache: None,
             visible_rooms: HashSet::new(),
@@ -1918,6 +1924,7 @@ impl Session {
             cx.notify();
             return;
         }
+        self.watch_auth_invalidation(&helix, cx);
         self.load_blocked_users(cx);
         self.start_send_connection(cx);
         self.start_eventsub(cx);
@@ -2614,6 +2621,9 @@ impl Session {
         let (Some(helix), Some(account)) = (self.helix.clone(), self.account().cloned()) else {
             return Task::ready(Err("Sign in to search channels you follow.".into()));
         };
+        if self.auth == AuthState::Expired {
+            return Task::ready(Err("Sign in again to search channels you follow.".into()));
+        }
         if !account
             .scopes
             .iter()
@@ -2653,6 +2663,10 @@ impl Session {
                                 .insert(normalize_login(&user.login), Arc::new(user));
                         }
                         Ok(rows)
+                    }
+                    Ok(Err(peepochat_twitch::helix::HelixError::Unauthorized { message })) => {
+                        tracing::warn!(%message, "followed channels request was rejected");
+                        Err("Could not load followed channels. Reconnecting to Twitch…".into())
                     }
                     Ok(Err(error)) => Err(error.to_string()),
                     Err(_) => Err("Could not load followed channels.".into()),

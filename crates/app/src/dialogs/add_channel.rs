@@ -13,7 +13,7 @@ use peepochat_twitch::channel::{
 
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
-use crate::session::Session;
+use crate::session::{Session, SessionEvent};
 use crate::shell::Workspace;
 use crate::theme::ActivePalette;
 use crate::ui::button::{ButtonSize, ButtonVariant, button, surface};
@@ -117,6 +117,13 @@ impl AddChannelDialog {
                 }
             }),
             cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.subscribe(&session, |dialog, _, event: &SessionEvent, cx| {
+                if matches!(event, SessionEvent::AuthChanged)
+                    && !matches!(dialog.follows, FollowsState::Ready(_))
+                {
+                    dialog.load_follows(cx);
+                }
+            }),
             cx.observe_window_activation(window, |dialog, window, cx| {
                 if !window.is_window_active() {
                     dialog.set_held_action(None, cx);
@@ -128,18 +135,6 @@ impl AddChannelDialog {
                 }
             }),
         ];
-        let load = session.update(cx, |session, cx| session.load_follows(cx));
-        let task = cx.spawn(async move |this, cx| {
-            let result = load.await;
-            let _ = this.update(cx, |dialog, cx| {
-                match result {
-                    Ok(rows) => dialog.follows = FollowsState::Ready(rows),
-                    Err(message) => dialog.follows = FollowsState::Unavailable(message),
-                }
-                dialog.rebuild_rows();
-                cx.notify();
-            });
-        });
         let mut dialog = Self {
             frame: WindowFrame::new(owner, "Add channel", window, cx),
             owner: owner.downgrade(),
@@ -154,11 +149,29 @@ impl AddChannelDialog {
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             query: String::new(),
             submitting: false,
-            _load: Some(task),
+            _load: None,
             _subscriptions: subscriptions,
         };
+        dialog.load_follows(cx);
         dialog.rebuild_rows();
         dialog
+    }
+
+    fn load_follows(&mut self, cx: &mut Context<Self>) {
+        let load = self
+            .session
+            .update(cx, |session, cx| session.load_follows(cx));
+        self._load = Some(cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |dialog, cx| {
+                match result {
+                    Ok(rows) => dialog.follows = FollowsState::Ready(rows),
+                    Err(message) => dialog.follows = FollowsState::Unavailable(message),
+                }
+                dialog.rebuild_rows();
+                cx.notify();
+            });
+        }));
     }
 
     fn rebuild_rows(&mut self) {

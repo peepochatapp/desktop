@@ -98,7 +98,7 @@ impl Session {
     fn handle_eventsub_event(&mut self, event: EventSubEvent, cx: &mut Context<Self>) {
         match event {
             EventSubEvent::Connected { .. } | EventSubEvent::Disconnected => {}
-            EventSubEvent::AuthFailure => self.refresh_access_token(cx),
+            EventSubEvent::AuthFailure => self.verify_current_access_token(cx),
             EventSubEvent::Notification(notification) => {
                 let account = self.account();
                 let context = InterpretContext {
