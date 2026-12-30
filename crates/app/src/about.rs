@@ -539,7 +539,7 @@ impl Render for About {
             Page::License(component) => licenses::render_license(component, &scroll, cx),
         };
         self.frame
-            .render(back, cx)
+            .render(back, window, cx)
             .id("about-window")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|about, event: &KeyDownEvent, window, cx| {

@@ -744,7 +744,7 @@ impl Render for Settings {
             px(4.),
         );
         self.frame
-            .render(None, cx)
+            .render(None, window, cx)
             .id("settings-window")
             .key_context("Settings")
             .track_focus(&self.focus)

@@ -998,7 +998,7 @@ impl Render for Search {
         };
 
         self.frame
-            .render_with_trailing(None, Some(self.header(cx)), cx)
+            .render_with_trailing(None, Some(self.header(cx)), window, cx)
             .child(
                 div()
                     .px_4()

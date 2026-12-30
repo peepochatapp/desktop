@@ -155,7 +155,7 @@ impl Render for PopoutPlayerWindow {
         let frame = if fullscreen {
             self.frame.render_fullscreen(cx)
         } else {
-            self.frame.render(None, cx)
+            self.frame.render(None, window, cx)
         };
         frame.child(
             div()

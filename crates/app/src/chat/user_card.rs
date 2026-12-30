@@ -669,6 +669,7 @@ impl Render for UserCard {
                         .on_click(cx.listener(|card, _, _, cx| card.toggle_pin(cx)))
                         .into_any_element(),
                 ),
+                window,
                 cx,
             )
             .id("user-card")

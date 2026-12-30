@@ -367,7 +367,7 @@ impl Render for Chatters {
             .into_any_element()
         };
         self.frame
-            .render(None, cx)
+            .render(None, window, cx)
             .on_key_down(
                 cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {

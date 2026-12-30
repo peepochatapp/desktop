@@ -148,7 +148,7 @@ impl Workspace {
     ) -> AnyElement {
         let palette = *cx.palette();
         let dnd = self.config(cx).highlights.do_not_disturb_enabled;
-        let is_macos = cfg!(target_os = "macos");
+        let traffic_lights = cfg!(target_os = "macos") && !window.is_fullscreen();
 
         let logo = div()
             .h_full()
@@ -157,7 +157,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .map(|this| {
-                if is_macos {
+                if traffic_lights {
                     this.px_1()
                 } else {
                     this.px(LOGO_INSET)
@@ -234,7 +234,7 @@ impl Workspace {
         let end_controls = draws_end_window_controls(window, cx);
         TitleBar::new()
             .h(TITLE_BAR_HEIGHT)
-            .when(!is_macos, |this| this.pl_0())
+            .when(!traffic_lights, |this| this.pl_0())
             .bg(palette.sidebar)
             .border_color(palette.border)
             .child(

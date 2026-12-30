@@ -634,7 +634,7 @@ fn relative_width(fraction: f32) -> gpui_kit::DefiniteLength {
 }
 
 impl Render for AddChannelDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         let has_query = !self.query.is_empty();
         let search = div().flex_shrink_0().px_4().pt(px(14.)).pb_3().child(
@@ -772,7 +772,7 @@ impl Render for AddChannelDialog {
         };
 
         self.frame
-            .render(None, cx)
+            .render(None, window, cx)
             .capture_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(|dialog, event: &ModifiersChangedEvent, _, cx| {
                 dialog.set_held_action(RowAction::from_modifiers(event.modifiers), cx)

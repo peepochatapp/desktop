@@ -598,7 +598,7 @@ impl Render for EmoteCard {
                     )
             }));
         self.frame
-            .render(Some(pin.into_any_element()), cx)
+            .render(Some(pin.into_any_element()), window, cx)
             .id("emote-card")
             .bg(palette.background)
             .text_color(palette.foreground)

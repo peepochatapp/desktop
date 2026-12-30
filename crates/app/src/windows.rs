@@ -1,8 +1,8 @@
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyElement, App, Bounds, Div, Entity, FontWeight, ParentElement, Pixels, Point, SharedString,
-    Size, Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions, div, px,
-    relative,
+    Size, Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions, div,
+    prelude::FluentBuilder, px, relative,
 };
 
 use crate::assets;
@@ -106,14 +106,15 @@ impl WindowFrame {
         }
     }
 
-    pub fn render(&self, control: Option<AnyElement>, cx: &App) -> Div {
-        self.render_with_trailing(control, None, cx)
+    pub fn render(&self, control: Option<AnyElement>, window: &Window, cx: &App) -> Div {
+        self.render_with_trailing(control, None, window, cx)
     }
 
     pub fn render_with_trailing(
         &self,
         control: Option<AnyElement>,
         trailing: Option<AnyElement>,
+        window: &Window,
         cx: &App,
     ) -> Div {
         let palette = *cx.palette();
@@ -122,6 +123,10 @@ impl WindowFrame {
             .child(
                 TitleBar::new()
                     .h(px(36.))
+                    .when(
+                        cfg!(target_os = "macos") && window.is_fullscreen(),
+                        |this| this.pl_3(),
+                    )
                     .bg(palette.sidebar)
                     .border_color(palette.border)
                     .child(
