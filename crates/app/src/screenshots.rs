@@ -13,10 +13,11 @@ use peepochat_model::ChatEvent;
 
 use crate::assets::AppAssets;
 use crate::chat::composer::ComposerEvent;
+use crate::chat::emote_card::{EmoteMenu, Target};
 use crate::chat::row::UserTarget;
 use crate::chat::user_card::UserCard;
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{Settings, SettingsPage};
 use crate::shell::Workspace;
 use crate::theme::{ColorScheme, ThemeChoice, ThemeLibrary, ThemeMode, apply_theme, sync_theme};
 use crate::tray::Tray;
@@ -998,6 +999,85 @@ fn render_screenshots() {
 
 #[test]
 #[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_settings_menu_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session: _session,
+        output,
+        _state_dir,
+    } = fixture();
+    let _ = cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
+    });
+    cx.run_until_parked();
+    let settings = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("settings window");
+    for (page, target, name) in [
+        (SettingsPage::Accounts, None, "settings-accounts-dark"),
+        (
+            SettingsPage::Appearance,
+            Some("settings-scale-link"),
+            "settings-scale-unlinked-dark",
+        ),
+        (
+            SettingsPage::Chat,
+            Some("settings-gif-select"),
+            "settings-gif-select-dark",
+        ),
+        (
+            SettingsPage::Player,
+            Some("settings-player-mode"),
+            "settings-player-mode-dark",
+        ),
+        (
+            SettingsPage::Data,
+            Some("settings-reset"),
+            "settings-reset-dark",
+        ),
+    ] {
+        cx.update_window(settings, |_, window, cx| {
+            let view = gpui_kit::base::Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Settings>()
+                .expect("settings view");
+            view.update(cx, |view, cx| view.show_page(page, cx));
+        })
+        .expect("show settings page");
+        settle(&mut cx, settings);
+        if let Some(target) = target {
+            for _ in 0..20 {
+                dispatch(
+                    &mut cx,
+                    settings,
+                    PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: point(px(500.), px(400.)),
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                        ..Default::default()
+                    }),
+                );
+                let visible = cx
+                    .update_window(settings, |_, window, _| {
+                        let bottom = window.viewport_size().height - px(60.);
+                        gpui_kit::base::test_support::find(window, &[], &target.into())
+                            .is_some_and(|target| target.bounds().bottom() < bottom)
+                    })
+                    .expect("window");
+                if visible {
+                    break;
+                }
+            }
+            click(&mut cx, settings, target);
+        }
+        capture(&mut cx, settings, &output, name);
+    }
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
 fn render_player_screenshots() {
     let Fixture {
         mut cx,
@@ -1208,6 +1288,7 @@ primary = "#d7827e"
     for (id, mode) in [("square", ThemeMode::Dark), ("round", ThemeMode::Light)] {
         cx.update(|cx| {
             UiPrefs::update(cx, |state| {
+                state.link_themes = false;
                 state.theme_mode = mode;
                 state.set_theme(mode == ThemeMode::Dark, ThemeChoice::Custom(id.into()));
             });
@@ -1235,4 +1316,53 @@ primary = "#d7827e"
         .expect("settings window");
     hover(&mut cx, settings, swatch);
     capture(&mut cx, settings, &output, "theme-hover-settings");
+    click(&mut cx, settings, "settings-theme-link");
+    capture(&mut cx, settings, &output, "theme-linked-settings");
+}
+
+#[test]
+#[ignore = "renders screenshots; run with PEEPOCHAT_SCREENSHOT_DIR set"]
+fn render_emote_card_screenshots() {
+    let Fixture {
+        mut cx,
+        window,
+        workspace,
+        session,
+        output,
+        ..
+    } = fixture();
+    let emote = peepochat_model::Emote {
+        id: "25".into(),
+        code: "Kappa".into(),
+        provider: peepochat_model::EmoteProvider::Twitch,
+        image: peepochat_model::EmoteImage::single(
+            "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0",
+        ),
+        range: 0..5,
+        cheermote: None,
+        overlays: Vec::new(),
+    };
+    let menu = EmoteMenu {
+        target: std::rc::Rc::new(Target::new(&emote, None)),
+        position: point(px(200.), px(200.)),
+    };
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |_, cx| menu.open(&session, window, cx));
+    })
+    .expect("open emote card");
+    cx.run_until_parked();
+    let card = cx
+        .update(|cx| cx.windows().into_iter().find(|handle| *handle != window))
+        .expect("emote card window");
+    for preview in ["dark", "light"] {
+        for scheme in [ColorScheme::Gray, ColorScheme::Purple, ColorScheme::Green] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                cx.update(|cx| apply_theme(mode, scheme, cx.window_appearance(), cx));
+                let name = format!("emote-card-{scheme:?}-{mode:?}-{preview}").to_lowercase();
+                capture(&mut cx, card, &output, &name);
+            }
+        }
+        click(&mut cx, card, "emote-theme");
+        unhover(&mut cx, card);
+    }
 }

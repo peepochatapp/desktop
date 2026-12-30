@@ -206,6 +206,7 @@ impl SecretBackend {
     }
 
     pub fn get(&self, account_id: &str) -> io::Result<Option<AccountSecrets>> {
+        let mut keychain_error = None;
         match self.keychain.get(account_id) {
             Ok(Some(raw)) => match serde_json::from_str::<AccountSecrets>(&raw) {
                 Ok(secrets) => return Ok(Some(secrets)),
@@ -216,9 +217,13 @@ impl SecretBackend {
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "keychain read failed; checking fallback");
+                keychain_error = Some(error);
             }
         }
-        Ok(self.read_fallback_map()?.remove(account_id))
+        match (self.read_fallback_map()?.remove(account_id), keychain_error) {
+            (None, Some(error)) => Err(io::Error::other(error)),
+            (secrets, _) => Ok(secrets),
+        }
     }
 
     pub fn set(&self, account_id: &str, secrets: &AccountSecrets) -> io::Result<()> {
@@ -245,11 +250,15 @@ impl SecretBackend {
         access_token: String,
         refresh_token: Option<String>,
     ) -> io::Result<()> {
-        let existing = self.get(account_id).ok().flatten();
+        let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
+        let existing = match self.get(account_id) {
+            Ok(existing) => existing,
+            Err(_) if refresh_token.is_some() => None,
+            Err(error) => return Err(error),
+        };
         let next = AccountSecrets {
             access_token,
             refresh_token: refresh_token
-                .filter(|token| !token.trim().is_empty())
                 .or_else(|| existing.as_ref().and_then(|s| s.refresh_token.clone())),
         };
         if existing.as_ref() == Some(&next) {
@@ -575,7 +584,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = SecretBackend::new(Arc::new(FailingKeychain), dir.path().to_path_buf());
 
-        assert_eq!(backend.get("1").unwrap(), None);
+        assert!(backend.get("1").is_err());
         let secret = AccountSecrets {
             access_token: "acc-1".into(),
             refresh_token: Some("ref-1".into()),
@@ -596,9 +605,16 @@ mod tests {
 
         assert_eq!(backend.get("1").unwrap(), Some(secret.clone()));
 
+        backend.upsert_tokens("1", "acc-2".into(), None).unwrap();
+        assert_eq!(
+            backend.get("1").unwrap().unwrap().refresh_token.as_deref(),
+            Some("ref-1")
+        );
+
         backend.delete("1").unwrap();
-        assert_eq!(backend.get("1").unwrap(), None);
+        assert!(backend.get("1").is_err());
         assert!(!backend.fallback_path().exists());
+        assert!(backend.upsert_tokens("1", "acc-3".into(), None).is_err());
     }
 
     #[test]

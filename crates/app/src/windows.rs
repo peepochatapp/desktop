@@ -1161,9 +1161,17 @@ pub(crate) mod tests {
         };
         let choice = ThemeChoice::BuiltIn;
         assert_eq!(
-            assigned(&["settings-mode-Dark", "theme-dark-Blue"]),
+            assigned(&["settings-mode-Dark", "theme-dark-Green"]),
             (
-                choice(ColorScheme::Gray),
+                choice(ColorScheme::Green),
+                choice(ColorScheme::Green),
+                Look::built_in(ColorScheme::Green, true)
+            )
+        );
+        assert_eq!(
+            assigned(&["settings-theme-link", "theme-dark-Blue"]),
+            (
+                choice(ColorScheme::Green),
                 choice(ColorScheme::Blue),
                 Look::built_in(ColorScheme::Blue, true)
             )
@@ -1181,6 +1189,14 @@ pub(crate) mod tests {
             (
                 choice(ColorScheme::Red),
                 choice(ColorScheme::Blue),
+                Look::built_in(ColorScheme::Red, false)
+            )
+        );
+        assert_eq!(
+            assigned(&["settings-theme-link"]),
+            (
+                choice(ColorScheme::Red),
+                choice(ColorScheme::Red),
                 Look::built_in(ColorScheme::Red, false)
             )
         );

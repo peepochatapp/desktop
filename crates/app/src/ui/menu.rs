@@ -126,6 +126,10 @@ pub fn capture_bounds(target: TriggerBounds) -> impl IntoElement {
     .size_full()
 }
 
+pub fn capture_select_bounds(target: TriggerBounds) -> impl IntoElement {
+    div().absolute().inset_0().child(capture_bounds(target))
+}
+
 pub fn contains(trigger: &TriggerBounds, position: Point<Pixels>) -> bool {
     trigger
         .get()
@@ -190,6 +194,7 @@ pub enum MenuEntry {
     Label(SharedString),
     Checkbox(MenuItem, bool),
     Radio(MenuItem, bool),
+    Choice(MenuItem, bool),
     Separator,
 }
 
@@ -309,6 +314,14 @@ impl Menu {
                 MenuEntry::Radio(item, selected) => {
                     panel.child(render_radio(id, item, selected, open, &self.on_dismiss, cx))
                 }
+                MenuEntry::Choice(item, selected) => panel.child(render_choice(
+                    id,
+                    item,
+                    selected,
+                    open,
+                    &self.on_dismiss,
+                    cx,
+                )),
                 MenuEntry::Separator => {
                     panel.child(div().mx_neg_1().my_1().h_px().bg(palette.border))
                 }
@@ -559,6 +572,53 @@ fn render_radio(
     } else {
         row.into_any_element()
     }
+}
+
+fn render_choice(
+    id: SharedString,
+    item: MenuItem,
+    selected: bool,
+    open: bool,
+    dismiss: &MenuAction,
+    cx: &App,
+) -> AnyElement {
+    let palette = *cx.palette();
+    let hover = palette.foreground.opacity(0.1);
+    let on_select = item.on_select;
+    let dismiss = dismiss.clone();
+    let row = div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .py_1()
+        .tw_rounded_md()
+        .tw_text_sm()
+        .text_color(palette.popover_foreground)
+        .hover(move |style| style.bg(hover))
+        .when(open, |this| {
+            this.on_click(move |_, window, cx| {
+                dismiss(window, cx);
+                on_select(window, cx);
+            })
+        })
+        .child(div().flex_1().min_w_0().child(item.label))
+        .child(div().size(px(16.)).flex_shrink_0().when(selected, |this| {
+            this.child(lucide("check").size(px(16.)).text_color(palette.primary))
+        }));
+    if open {
+        row.test_support().into_any_element()
+    } else {
+        row.into_any_element()
+    }
+}
+
+pub fn select_at(trigger: Bounds<Pixels>, menu: Menu, cx: &App) -> AnyElement {
+    let bounds = trigger.dilate(px(1.));
+    let menu = menu.trigger(bounds).width(bounds.size.width);
+    popup_at(bounds.bottom_left(), Anchor::TopLeft, menu.render(cx))
 }
 
 pub fn popup_at(position: Point<Pixels>, anchor: Anchor, content: AnyElement) -> AnyElement {

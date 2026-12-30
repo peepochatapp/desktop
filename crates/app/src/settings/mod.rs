@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
     div, prelude::FluentBuilder, px,
@@ -139,7 +139,7 @@ impl SettingsPage {
             SettingsPage::FileUploader => "Attach files to your messages and send them as links.",
             SettingsPage::System => "How Peepochat behaves on this device.",
             SettingsPage::Keybindings => "Customize keyboard shortcuts on this device.",
-            SettingsPage::Data => "Back up, restore, or delete your Peepochat data.",
+            SettingsPage::Data => "Back up, restore, reset, or delete your Peepochat data.",
         }
     }
 }
@@ -158,7 +158,7 @@ enum SelectKind {
 
 struct OpenSelect {
     kind: SelectKind,
-    position: Point<Pixels>,
+    trigger: Bounds<Pixels>,
 }
 
 struct NicknameEdit {
@@ -218,7 +218,7 @@ pub struct Settings {
     pending_import: Option<PendingImport>,
     sound_names: HashMap<String, String>,
     data_busy: bool,
-    confirming_delete: bool,
+    confirming_danger: Option<data::DangerAction>,
     data_task: Option<Task<()>>,
     confirming_remove: Option<String>,
     login: Option<Entity<LoginDialog>>,
@@ -482,7 +482,7 @@ impl Settings {
             pending_import: None,
             sound_names: HashMap::new(),
             data_busy: false,
-            confirming_delete: false,
+            confirming_danger: None,
             data_task: None,
             confirming_remove: None,
             login: None,
@@ -571,7 +571,7 @@ impl Settings {
         self.select.clear();
         self.nickname_edit = None;
         self.link_site_edit = None;
-        self.confirming_delete = false;
+        self.confirming_danger = None;
         self.confirming_remove = None;
         self.uploader.confirming_import = false;
         self.scroll.set_offset(Point::default());
@@ -798,6 +798,11 @@ impl Render for Settings {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
+                                    .on_scroll(cx.listener(|dialog, _, _, cx| {
+                                        if dialog.select.close(cx) {
+                                            cx.notify();
+                                        }
+                                    }))
                                     .px_6()
                                     .py_5()
                                     .child(

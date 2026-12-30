@@ -60,6 +60,15 @@ fn ensure_channel(config: &mut AppConfig, login: &str) {
     }
 }
 
+pub fn reset_preferences(config: &AppConfig) -> AppConfig {
+    AppConfig {
+        twitch: config.twitch.clone(),
+        layout: config.layout.clone(),
+        tts: config.tts.clone(),
+        ..AppConfig::default()
+    }
+}
+
 pub fn set_active_channel(config: &AppConfig, login: &str) -> AppConfig {
     let normalized = normalize_login(login);
     let mut next = config.clone();

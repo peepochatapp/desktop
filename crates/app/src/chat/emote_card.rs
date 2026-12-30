@@ -6,7 +6,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px, rgb,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
     size, svg,
 };
 use peepochat_emotes::providers::{emote_page_url, fetch_seventv_details};
@@ -498,7 +498,7 @@ impl EmoteCard {
                     .justify_center()
                     .h(px(PREVIEW_HEIGHT))
                     .rounded_t(radius_lg_inner())
-                    .bg(rgb(if self.dark { 0x18181b } else { 0xffffff }))
+                    .bg(palette.emote_backdrop(self.dark))
                     .child(remote_image(url).w_full().h(px(28. * scale))),
             )
             .child(

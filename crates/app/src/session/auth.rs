@@ -6,9 +6,10 @@ use peepochat_config::TwitchAccount;
 use peepochat_irc::send::ChatRateLimiter;
 use peepochat_model::TwitchUser;
 use peepochat_twitch::auth::{
-    AuthError, TokenSet, ValidatedToken, refresh_access_token, revoke_token, validate_token,
+    TokenSet, ValidatedToken, refresh_access_token, revoke_token, validate_token,
 };
 use peepochat_twitch::helix::HelixClient;
+use tokio::sync::broadcast::error::RecvError;
 
 use super::roster::{SavedAccount, StoredAccount};
 use super::secrets::{AccountSecrets, migrate_legacy_credentials};
@@ -18,6 +19,8 @@ use crate::runtime;
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 const MIN_REFRESH_DELAY: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
+const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const UNKNOWN_TOKEN_LIFETIME_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthState {
@@ -44,6 +47,52 @@ enum RestoreOutcome {
     Expired,
 }
 
+enum RefreshOutcome {
+    Refreshed {
+        tokens: TokenSet,
+        validated: Option<ValidatedToken>,
+    },
+    Retry,
+    Expired,
+}
+
+fn next_refresh_wait(expires_at_ms: f64, now_ms: f64) -> Option<Duration> {
+    let remaining = expires_at_ms - REFRESH_MARGIN.as_millis() as f64 - now_ms;
+    (remaining >= 1.0).then(|| Duration::from_millis(remaining as u64).min(REFRESH_CHECK_INTERVAL))
+}
+
+async fn request_token_refresh(client_id: String, refresh_token: String) -> RefreshOutcome {
+    let http = runtime::http();
+    let tokens = match refresh_access_token(&http, &client_id, &refresh_token).await {
+        Ok(tokens) => tokens,
+        Err(error) if error.is_invalid_grant() => {
+            tracing::warn!(%error, "token refresh rejected");
+            return RefreshOutcome::Expired;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "token refresh failed; retrying");
+            return RefreshOutcome::Retry;
+        }
+    };
+    match validate_token(&http, &tokens.access_token).await {
+        Ok(validated) => RefreshOutcome::Refreshed {
+            tokens,
+            validated: Some(validated),
+        },
+        Err(error) if error.is_invalid_grant() => {
+            tracing::warn!(%error, "refreshed token rejected");
+            RefreshOutcome::Expired
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not validate refreshed token");
+            RefreshOutcome::Refreshed {
+                tokens,
+                validated: None,
+            }
+        }
+    }
+}
+
 async fn validate_or_refresh(
     client_id: String,
     access_token: String,
@@ -59,7 +108,7 @@ async fn validate_or_refresh(
                     validated,
                 };
             }
-            Err(error) if error.is_transient() => {
+            Err(error) if !error.is_invalid_grant() => {
                 return RestoreOutcome::Offline {
                     access_token,
                     refresh_token: None,
@@ -74,13 +123,13 @@ async fn validate_or_refresh(
     match refresh_access_token(&http, &client_id, &refresh).await {
         Ok(tokens) => match validate_token(&http, &tokens.access_token).await {
             Ok(validated) => RestoreOutcome::Refreshed { tokens, validated },
-            Err(error) if error.is_transient() => RestoreOutcome::Offline {
+            Err(error) if !error.is_invalid_grant() => RestoreOutcome::Offline {
                 access_token: tokens.access_token,
                 refresh_token: tokens.refresh_token,
             },
             Err(_) => RestoreOutcome::Expired,
         },
-        Err(error) if error.is_transient() => {
+        Err(error) if !error.is_invalid_grant() => {
             if has_access {
                 RestoreOutcome::Offline {
                     access_token,
@@ -349,7 +398,7 @@ impl Session {
         self.auth = AuthState::Expired;
         self.stop_send_connection();
         self.stop_eventsub();
-        self.refresh_task = None;
+        self.cancel_token_tasks();
         if let Some(active_id) = self.active_account_id().map(str::to_owned)
             && self.roster.set_expired(&active_id, true)
         {
@@ -372,14 +421,15 @@ impl Session {
             self.refresh_task = None;
             return;
         };
-        let remaining_ms = expires_at - Utc::now().timestamp_millis() as f64;
-        let delay = Duration::from_millis(remaining_ms.max(0.0) as u64)
-            .saturating_sub(REFRESH_MARGIN)
-            .max(MIN_REFRESH_DELAY);
         let generation = self.auth_generation;
         self.refresh_task = Some(cx.spawn(
             async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
-                cx.background_executor().timer(delay).await;
+                cx.background_executor().timer(MIN_REFRESH_DELAY).await;
+                while let Some(wait) =
+                    next_refresh_wait(expires_at, Utc::now().timestamp_millis() as f64)
+                {
+                    cx.background_executor().timer(wait).await;
+                }
                 let _ = this.update(cx, |session, cx| {
                     if session.auth_generation == generation {
                         session.refresh_access_token(cx);
@@ -389,79 +439,174 @@ impl Session {
         ));
     }
 
-    pub(super) fn refresh_access_token(&mut self, cx: &mut Context<Self>) {
-        let Some(account) = self.account().cloned() else {
+    pub(super) fn watch_auth_invalidation(&mut self, helix: &HelixClient, cx: &mut Context<Self>) {
+        let mut invalidations = helix.subscribe_auth_invalidation();
+        self.auth_watch_task = Some(cx.spawn(
+            async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+                loop {
+                    match invalidations.recv().await {
+                        Ok(token) => {
+                            if this
+                                .update(cx, |session, cx| session.verify_access_token(&token, cx))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            },
+        ));
+    }
+
+    pub(super) fn verify_current_access_token(&mut self, cx: &mut Context<Self>) {
+        if let Some(token) = self.account().map(|account| account.access_token.clone()) {
+            self.verify_access_token(&token, cx);
+        }
+    }
+
+    fn verify_access_token(&mut self, rejected: &str, cx: &mut Context<Self>) {
+        if self.auth != AuthState::Active
+            || self.token_request.is_some()
+            || self.token_check.is_some()
+        {
+            return;
+        }
+        let Some(token) = self
+            .account()
+            .map(|account| account.access_token.clone())
+            .filter(|token| token.trim() == rejected.trim())
+        else {
             return;
         };
+        #[cfg(test)]
+        if self.offline_mode {
+            self.token_check = Some(gpui_kit::Task::ready(()));
+            return;
+        }
         let generation = self.auth_generation;
-        let secrets = self.secrets.clone();
-        self.refresh_task = Some(cx.spawn(
+        self.token_check = Some(cx.spawn(
             async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
-                let stored = secrets.get(account.id.clone()).await;
-                let refresh_token = stored
-                    .ok()
-                    .flatten()
-                    .and_then(|secret| secret.refresh_token)
-                    .filter(|token| !token.trim().is_empty());
-                let Some(refresh_token) = refresh_token else {
-                    let _ = this.update(cx, |session, cx| {
-                        if session.auth_generation == generation {
-                            session.mark_expired(cx);
-                        }
-                    });
-                    return;
-                };
-                let result = runtime::spawn(async move {
-                    let http = runtime::http();
-                    let tokens =
-                        refresh_access_token(&http, &account.client_id, &refresh_token).await?;
-                    let validated = validate_token(&http, &tokens.access_token).await?;
-                    Ok::<_, AuthError>((tokens, validated))
-                })
-                .await;
+                let candidate = token.clone();
+                let result =
+                    runtime::spawn(
+                        async move { validate_token(&runtime::http(), &candidate).await },
+                    )
+                    .await;
                 let _ = this.update(cx, |session, cx| {
                     if session.auth_generation != generation {
                         return;
                     }
-                    match result {
-                        Ok(Ok((tokens, validated))) => {
-                            let was_active = matches!(session.auth, AuthState::Active);
-                            session.apply_validated(
-                                &validated,
-                                Some(tokens.access_token),
-                                tokens.refresh_token,
-                                cx,
-                            );
-                            if session.helix.is_none() {
-                                session.on_authenticated(cx);
-                                return;
-                            }
-                            if session.send.is_none() {
-                                session.start_send_connection(cx);
-                            }
-                            if session.eventsub.is_none() {
-                                session.start_eventsub(cx);
-                            } else {
-                                session.sync_eventsub(cx);
-                            }
-                            session.auth = AuthState::Active;
-                            session.load_blocked_users(cx);
-                            session.schedule_token_refresh(cx);
-                            if !was_active {
-                                cx.emit(SessionEvent::AuthChanged);
-                            }
-                            cx.notify();
-                        }
-                        Ok(Err(error)) if error.is_transient() => session.retry_refresh_later(cx),
-                        Err(_) => session.retry_refresh_later(cx),
-                        Ok(Err(error)) => {
-                            tracing::warn!(%error, "token refresh rejected");
-                            session.mark_expired(cx);
-                        }
+                    session.token_check = None;
+                    if matches!(&result, Ok(Err(error)) if error.is_invalid_grant()) {
+                        session.refresh_access_token(cx);
+                    } else if let Some(helix) = &session.helix {
+                        helix.reset_auth_invalidation(Some(&token));
                     }
                 });
             },
         ));
+    }
+
+    pub(super) fn refresh_access_token(&mut self, cx: &mut Context<Self>) {
+        if self.token_request.is_some() {
+            return;
+        }
+        let Some(account) = self.account().cloned() else {
+            return;
+        };
+        self.token_check = None;
+        let generation = self.auth_generation;
+        let secrets = self.secrets.clone();
+        self.token_request = Some(cx.spawn(
+            async move |this: WeakEntity<Session>, cx: &mut AsyncApp| {
+                let result = match secrets.get(account.id.clone()).await {
+                    Ok(stored) => {
+                        let refresh_token = stored
+                            .and_then(|secret| secret.refresh_token)
+                            .filter(|token| !token.trim().is_empty());
+                        match refresh_token {
+                            Some(refresh_token) => runtime::spawn(request_token_refresh(
+                                account.client_id,
+                                refresh_token,
+                            ))
+                            .await
+                            .unwrap_or(RefreshOutcome::Retry),
+                            None => RefreshOutcome::Expired,
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to load refresh token");
+                        RefreshOutcome::Retry
+                    }
+                };
+                let _ = this.update(cx, |session, cx| {
+                    if session.auth_generation == generation {
+                        session.finish_token_refresh(result, cx);
+                    }
+                });
+            },
+        ));
+    }
+
+    fn finish_token_refresh(&mut self, outcome: RefreshOutcome, cx: &mut Context<Self>) {
+        self.token_request = None;
+        let (tokens, validated) = match outcome {
+            RefreshOutcome::Refreshed { tokens, validated } => (tokens, validated),
+            RefreshOutcome::Retry => {
+                self.retry_refresh_later(cx);
+                return;
+            }
+            RefreshOutcome::Expired => {
+                self.mark_expired(cx);
+                return;
+            }
+        };
+        let Some(account) = self.account() else {
+            return;
+        };
+        let validated = validated.unwrap_or_else(|| ValidatedToken {
+            client_id: account.client_id.clone(),
+            login: account.login.clone(),
+            user_id: account.id.clone(),
+            expires_in: tokens.expires_in.unwrap_or(UNKNOWN_TOKEN_LIFETIME_SECS),
+            scopes: if tokens.scopes.is_empty() {
+                account.scopes.clone()
+            } else {
+                tokens.scopes.clone()
+            },
+        });
+        self.apply_validated(
+            &validated,
+            Some(tokens.access_token),
+            tokens.refresh_token,
+            cx,
+        );
+        if self.helix.is_none() {
+            self.on_authenticated(cx);
+            return;
+        }
+        self.auth = AuthState::Active;
+        cx.emit(SessionEvent::AuthChanged);
+        cx.notify();
+        #[cfg(test)]
+        if self.offline_mode {
+            return;
+        }
+        if self.send.is_none() {
+            self.start_send_connection(cx);
+        }
+        if self.eventsub.is_none() {
+            self.start_eventsub(cx);
+        } else {
+            self.eventsub_desired = None;
+            self.sync_eventsub(cx);
+        }
+        self.load_blocked_users(cx);
+        self.schedule_token_refresh(cx);
+        self.start_polling(cx);
     }
 
     fn retry_refresh_later(&mut self, cx: &mut Context<Self>) {
@@ -476,6 +621,12 @@ impl Session {
                 });
             },
         ));
+    }
+
+    fn cancel_token_tasks(&mut self) {
+        self.refresh_task = None;
+        self.token_request = None;
+        self.token_check = None;
     }
 
     fn persist_active_account_before_switch(&mut self, cx: &mut Context<Self>) {
@@ -494,8 +645,9 @@ impl Session {
     pub(super) fn deactivate_active_account(&mut self, cx: &mut Context<Self>) {
         self.stop_send_connection();
         self.stop_eventsub();
-        self.refresh_task = None;
+        self.cancel_token_tasks();
         self._poll_task = None;
+        self.auth_watch_task = None;
         self.helix = None;
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.global_badges = Default::default();
@@ -758,4 +910,106 @@ impl Session {
 pub async fn fetch_login_user(client_id: String, access_token: String) -> Option<TwitchUser> {
     let helix = HelixClient::new(runtime::http(), client_id, Some(access_token));
     helix.get_current_user().await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Entity, TestAppContext};
+    use peepochat_config::create_default_config;
+
+    use super::*;
+
+    fn tokens(access: &str, refresh: &str) -> TokenSet {
+        TokenSet {
+            access_token: access.into(),
+            refresh_token: Some(refresh.into()),
+            expires_in: Some(3600),
+            scopes: vec!["chat:read".into()],
+        }
+    }
+
+    fn logged_in(dir: &std::path::Path, cx: &mut TestAppContext) -> Entity<Session> {
+        runtime::init().unwrap();
+        let session = cx.update(|cx| Session::offline(dir.into(), create_default_config(), cx));
+        session.update(cx, |session, cx| {
+            let validated = ValidatedToken {
+                client_id: "client".into(),
+                login: "alice".into(),
+                user_id: "1".into(),
+                expires_in: 3600,
+                scopes: vec!["chat:read".into()],
+            };
+            session.complete_login(tokens("old", "refresh-old"), validated, None, cx);
+        });
+        session
+    }
+
+    #[test]
+    fn refresh_wait_follows_the_wall_clock() {
+        let margin = REFRESH_MARGIN.as_millis() as f64;
+        let expires_at = 10_000_000.0;
+        assert_eq!(
+            next_refresh_wait(expires_at, 0.0),
+            Some(REFRESH_CHECK_INTERVAL)
+        );
+        assert_eq!(
+            next_refresh_wait(expires_at, expires_at - margin - 5_000.0),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(next_refresh_wait(expires_at, expires_at - margin), None);
+        assert_eq!(next_refresh_wait(expires_at, expires_at + 1.0e9), None);
+    }
+
+    #[gpui_kit::test]
+    fn only_the_current_rejected_token_is_verified(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = logged_in(dir.path(), cx);
+        session.update(cx, |session, cx| {
+            session.verify_access_token("stale", cx);
+            assert!(session.token_check.is_none());
+            session.verify_access_token("old", cx);
+            assert!(session.token_check.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unvalidated_refresh_keeps_the_rotated_tokens(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = logged_in(dir.path(), cx);
+        let secrets = session.update(cx, |session, cx| {
+            session.finish_token_refresh(
+                RefreshOutcome::Refreshed {
+                    tokens: tokens("new", "refresh-new"),
+                    validated: None,
+                },
+                cx,
+            );
+            assert_eq!(session.auth(), &AuthState::Active);
+            assert_eq!(session.account().unwrap().access_token, "new");
+            assert_eq!(
+                session.helix.as_ref().unwrap().access_token().as_deref(),
+                Some("new")
+            );
+            session.secrets.clone()
+        });
+        let stored = futures::executor::block_on(secrets.get("1".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.access_token, "new");
+        assert_eq!(stored.refresh_token.as_deref(), Some("refresh-new"));
+    }
+
+    #[gpui_kit::test]
+    fn failed_refresh_expires_only_when_rejected(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = logged_in(dir.path(), cx);
+        session.update(cx, |session, cx| {
+            session.finish_token_refresh(RefreshOutcome::Retry, cx);
+            assert_eq!(session.auth(), &AuthState::Active);
+            assert!(session.refresh_task.is_some());
+            session.finish_token_refresh(RefreshOutcome::Expired, cx);
+            assert_eq!(session.auth(), &AuthState::Expired);
+            assert!(session.refresh_task.is_none());
+        });
+    }
 }

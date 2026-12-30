@@ -5,7 +5,7 @@ use gpui_kit::{
 };
 
 use super::Settings;
-use super::widgets::{group, section, tab};
+use super::widgets::{group, tab};
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
@@ -303,13 +303,6 @@ impl Settings {
             .child(group(rows, cx))
             .child(div().flex().child(add));
 
-        tab(vec![section(
-            "Saved accounts",
-            Some(
-                "Switching accounts keeps chat connected. Only sending messages and moderation move to the new account.",
-            ),
-            content,
-            cx,
-        )])
+        tab(vec![content.into_any_element()])
     }
 }

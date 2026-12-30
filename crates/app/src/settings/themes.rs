@@ -1,16 +1,16 @@
 use gpui_kit::{
     AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::Settings;
 use super::appearance::update_theme;
 use super::theme_preview::{split_theme_preview, theme_preview};
-use super::widgets::{group, row_text, section_with_actions};
+use super::widgets::{group, link_divider, row_text, section_with_actions};
 use crate::chat::row::lucide;
 use crate::theme::{
-    ActivePalette, ColorScheme, Look, ThemeChoice, ThemeLibrary, ThemeMode, missing_fonts,
-    theme_in_use,
+    ActivePalette, ColorScheme, Look, ThemeChoice, ThemeLibrary, ThemeMode, linkable_theme,
+    missing_fonts, supports_both_modes, theme_in_use, themes_linked,
 };
 use crate::ui::button::{Button, ButtonSize, ButtonVariant, button, surface};
 use crate::ui::text::{ShadcnRadius, TailwindText, radius_inner};
@@ -136,7 +136,10 @@ fn swatch(option: &ThemeOption, is_dark: bool, selected: bool, cx: &App) -> Butt
         })
         .on_click(move |_, window, cx| {
             let choice = choice.clone();
-            update_theme(window, cx, |state| state.set_theme(is_dark, choice));
+            let both = themes_linked(cx) && supports_both_modes(&choice, cx);
+            update_theme(window, cx, |state| {
+                state.choose_theme(is_dark, choice, both)
+            });
         })
         .child(
             div()
@@ -237,7 +240,7 @@ impl Settings {
         let find = |choice: &ThemeChoice| options.iter().find(|option| option.choice == *choice);
         self.hovered_theme
             .as_ref()
-            .filter(|(hovered_dark, _)| *hovered_dark == is_dark)
+            .filter(|(hovered_dark, _)| *hovered_dark == is_dark || themes_linked(cx))
             .and_then(|(_, choice)| find(choice))
             .or_else(|| find(&theme_in_use(is_dark, cx)))
     }
@@ -274,7 +277,7 @@ impl Settings {
             .collect();
         div()
             .px_3()
-            .py_2()
+            .py_2p5()
             .flex()
             .items_center()
             .gap_3()
@@ -328,10 +331,39 @@ impl Settings {
                 };
                 mode_tile(mode, current == mode, preview, cx)
             }));
+        let linked = themes_linked(cx);
+        let linkable = linkable_theme(cx);
+        let link_label = if linked {
+            "Disconnect light and dark themes"
+        } else if linkable.is_some() {
+            "Connect light and dark themes"
+        } else {
+            "Neither theme has both a light and a dark version"
+        };
+        let toggle_link =
+            (linked || linkable.is_some()).then_some(move |window: &mut Window, cx: &mut App| {
+                let choice = linkable_theme(cx);
+                update_theme(window, cx, |state| {
+                    if linked {
+                        state.link_themes = false;
+                    } else if let Some(choice) = choice {
+                        state.link_themes(choice);
+                    }
+                });
+            });
         let themes = group(
             vec![
-                self.render_theme_row(&light_options, false, cx),
-                self.render_theme_row(&dark_options, true, cx),
+                div()
+                    .child(self.render_theme_row(&light_options, false, cx))
+                    .child(link_divider(
+                        "settings-theme-link",
+                        linked,
+                        link_label,
+                        toggle_link,
+                        cx,
+                    ))
+                    .child(self.render_theme_row(&dark_options, true, cx))
+                    .into_any_element(),
             ],
             cx,
         );

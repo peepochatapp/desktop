@@ -144,6 +144,19 @@ fn link(color: Hsla, is_dark: bool) -> Hsla {
     Oklch { l, ..color }.to_hsla()
 }
 
+impl Palette {
+    pub fn emote_backdrop(&self, dark: bool) -> Hsla {
+        let background = Oklch::from_rgba(self.background.into());
+        let tint = Oklch::from_rgba(self.muted.into());
+        let (l, max_chroma) = if dark {
+            ((background.l - 0.03).clamp(0., 0.16), 0.03)
+        } else {
+            (background.l.clamp(0.97, 0.985), 0.015)
+        };
+        Oklch::new(l, tint.c.min(max_chroma), tint.h).to_hsla()
+    }
+}
+
 fn readable_on(color: Hsla) -> Hsla {
     if Oklch::from_rgba(color.into()).l > 0.65 {
         Oklch::new(0.145, 0., 0.).to_hsla()
@@ -190,6 +203,27 @@ mod tests {
                     "{token} reads {source} before it is derived"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn emote_backdrops_contrast_in_every_theme() {
+        let mut palettes: Vec<_> = ColorScheme::ALL
+            .into_iter()
+            .flat_map(|scheme| [false, true].map(|is_dark| Palette::build(scheme, is_dark)))
+            .collect();
+        for background in ["#000000", "#ffffff", "#808080", "#0000ff"] {
+            let mut palette = Palette::build(ColorScheme::Gray, true);
+            palette.background = color(background);
+            palette.muted = color(background);
+            palettes.push(palette);
+        }
+        for palette in palettes {
+            let dark = Oklch::from_rgba(palette.emote_backdrop(true).into());
+            let light = Oklch::from_rgba(palette.emote_backdrop(false).into());
+            assert!(dark.l < 0.17, "{dark:?}");
+            assert!(light.l > 0.96, "{light:?}");
+            assert_eq!((dark.alpha, light.alpha), (1., 1.));
         }
     }
 

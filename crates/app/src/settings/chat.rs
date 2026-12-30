@@ -1,7 +1,7 @@
 use gpui_kit::{
-    Anchor, AnyElement, AppContext, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px, svg,
+    AnyElement, AppContext, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    px, svg,
 };
 use peepochat_config::quick_actions::move_message_quick_action;
 use peepochat_config::{
@@ -20,7 +20,7 @@ use super::{OpenSelect, SelectKind, Settings, patch_config, toggle};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::Button;
-use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_bounds, popup_at};
+use crate::ui::menu::{Menu, MenuEntry, MenuItem, capture_select_bounds, select_at};
 use crate::ui::slider::Slider;
 use crate::ui::switch::Switch;
 use crate::ui::text::{ShadcnRadius, TailwindText, radius_lg_inner};
@@ -159,14 +159,17 @@ fn is_visible(requirement: Requirement, can_delete: bool, can_moderate: bool) ->
 }
 
 impl Settings {
-    fn open_select(&mut self, kind: SelectKind, event: &ClickEvent, cx: &mut Context<Self>) {
+    fn open_select(&mut self, kind: SelectKind, cx: &mut Context<Self>) {
         if self.select.get().is_some_and(|open| open.kind == kind) {
             self.select.close(cx);
         } else {
-            self.select.open(OpenSelect {
-                kind,
-                position: event.position(),
-            });
+            let trigger = self
+                .select_triggers
+                .get(&kind)
+                .and_then(|bounds| bounds.get());
+            if let Some(trigger) = trigger {
+                self.select.open(OpenSelect { kind, trigger });
+            }
         }
         cx.notify();
     }
@@ -181,8 +184,8 @@ impl Settings {
         let bounds = self.select_triggers.entry(kind).or_default().clone();
         select_trigger(id, label.to_owned(), cx)
             .relative()
-            .child(capture_bounds(bounds))
-            .on_click(cx.listener(move |dialog, event, _, cx| dialog.open_select(kind, event, cx)))
+            .child(capture_select_bounds(bounds))
+            .on_click(cx.listener(move |dialog, _, _, cx| dialog.open_select(kind, cx)))
     }
 
     pub(super) fn render_select(
@@ -202,20 +205,13 @@ impl Settings {
                 });
             }
         };
-        let trigger = self
-            .select_triggers
-            .get(&select.kind)
-            .and_then(|bounds| bounds.get());
-        let mut menu = Menu::new("settings-select", dismiss)
-            .phase(phase)
-            .width(px(240.))
-            .trigger(trigger);
+        let mut menu = Menu::new("settings-select", dismiss).phase(phase);
         match select.kind {
             SelectKind::DeletedMessages => {
                 let current = config.chat.deleted_messages_behavior;
                 for (value, label) in DELETED_OPTIONS {
                     let session = self.session.clone();
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             patch_config(&session, cx, |config| {
                                 config.chat.deleted_messages_behavior = value
@@ -229,7 +225,7 @@ impl Settings {
                 let current = config.chat.chat_modes_visibility;
                 for (value, label) in CHAT_MODES_OPTIONS {
                     let session = self.session.clone();
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             patch_config(&session, cx, |config| {
                                 config.chat.chat_modes_visibility = value
@@ -243,7 +239,7 @@ impl Settings {
                 let current = config.chat.gif_message_appearance;
                 for (value, label) in GIF_OPTIONS {
                     let session = self.session.clone();
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             patch_config(&session, cx, |config| {
                                 config.chat.gif_message_appearance = value
@@ -258,7 +254,7 @@ impl Settings {
                     (!UiPrefs::state(cx).player.open_in_popout).then_some(config.player.mode);
                 for (value, label) in super::player::PLAYER_MODE_OPTIONS {
                     let session = self.session.clone();
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             UiPrefs::update(cx, |state| {
                                 state.player.open_in_popout = value.is_none()
@@ -275,7 +271,7 @@ impl Settings {
                 let current = config.player.multi_audio;
                 for (value, label) in super::player::MULTI_AUDIO_OPTIONS {
                     let session = self.session.clone();
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             patch_config(&session, cx, |config| config.player.multi_audio = value)
                         }),
@@ -288,7 +284,7 @@ impl Settings {
                 for (value, label) in super::player::QUALITY_OPTIONS {
                     let selected = current.eq_ignore_ascii_case(value);
                     let next = value.to_owned();
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             UiPrefs::update(cx, |state| {
                                 state.player.preferred_quality = next.clone()
@@ -303,7 +299,7 @@ impl Settings {
                 for (value, label) in super::player::UNFOCUSED_QUALITY_OPTIONS {
                     let selected = current.as_deref() == value;
                     let next = value.map(str::to_owned);
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             UiPrefs::update(cx, |state| {
                                 state.player.unfocused_quality = next.clone()
@@ -316,7 +312,7 @@ impl Settings {
             SelectKind::PlayerProxyMode => {
                 let current = UiPrefs::state(cx).player.proxy_mode;
                 for (value, label) in super::player::PROXY_MODE_OPTIONS {
-                    menu = menu.entry(MenuEntry::Checkbox(
+                    menu = menu.entry(MenuEntry::Choice(
                         MenuItem::new(label, move |_, cx| {
                             UiPrefs::update(cx, |state| state.player.proxy_mode = value);
                         }),
@@ -325,7 +321,7 @@ impl Settings {
                 }
             }
         }
-        Some(popup_at(select.position, Anchor::TopLeft, menu.render(cx)))
+        Some(select_at(select.trigger, menu, cx))
     }
 
     fn render_quick_actions(&self, config: &AppConfig, cx: &mut Context<Self>) -> AnyElement {
