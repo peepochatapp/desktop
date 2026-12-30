@@ -404,7 +404,8 @@ impl EmoteCard {
             format!("{} emote", target.provider.label()),
             window,
             cx,
-        );
+        )
+        .without_zoom(window);
         window.set_window_title(&target.code);
         Self {
             session,

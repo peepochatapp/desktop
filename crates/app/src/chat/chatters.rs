@@ -124,7 +124,8 @@ impl Chatters {
             }),
         ];
         let mut view = Self {
-            frame: WindowFrame::new(owner, format!("Chatters in {label}"), window, cx),
+            frame: WindowFrame::new(owner, format!("Chatters in {label}"), window, cx)
+                .without_zoom(window),
             owner: owner.downgrade(),
             session,
             room,

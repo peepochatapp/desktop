@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+#[path = "windows/macos.rs"]
+mod macos;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyElement, App, Bounds, Div, Entity, FontWeight, ParentElement, Pixels, Point, SharedString,
@@ -97,6 +101,14 @@ impl WindowFrame {
             tooltips: TooltipLayer::new(window, cx),
             _owner_release: None,
         }
+    }
+
+    pub fn without_zoom(self, window: &Window) -> Self {
+        #[cfg(target_os = "macos")]
+        macos::hide_zoom_button(window);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
+        self
     }
 
     pub fn set_title(&mut self, title: &str, window: &mut Window) {

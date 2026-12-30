@@ -136,7 +136,7 @@ impl AddChannelDialog {
             }),
         ];
         let mut dialog = Self {
-            frame: WindowFrame::new(owner, "Add channel", window, cx),
+            frame: WindowFrame::new(owner, "Add channel", window, cx).without_zoom(window),
             owner: owner.downgrade(),
             main,
             session,

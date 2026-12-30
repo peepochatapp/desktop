@@ -75,7 +75,7 @@ impl About {
             updates::refresh(cx);
         }
         Self {
-            frame: WindowFrame::new(owner, TITLE, window, cx),
+            frame: WindowFrame::new(owner, TITLE, window, cx).without_zoom(window),
             session,
             focus,
             page: Page::Overview,

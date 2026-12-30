@@ -180,7 +180,7 @@ impl UserCard {
         .detach();
         let mut card = Self {
             owner: owner.downgrade(),
-            frame: WindowFrame::new(owner, title, window, cx),
+            frame: WindowFrame::new(owner, title, window, cx).without_zoom(window),
             focus,
             pinned: false,
             _subscriptions: subscriptions,
