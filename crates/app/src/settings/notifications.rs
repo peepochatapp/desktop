@@ -354,14 +354,26 @@ impl Settings {
                     cx,
                 )
                 .child("Send test")
-                .on_click(|_, _, cx| {
-                    cx.show_system_notification(gpui_kit::SystemNotification {
-                        tag: "test".into(),
-                        title: "Peepochat".into(),
-                        body: "Desktop notifications are working.".into(),
-                        actions: Vec::new(),
-                    });
-                }),
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.spawn(async move |this, cx| {
+                        if let Err(error) = alerts::desktop::authorize().await {
+                            tracing::warn!(%error, "desktop notifications are unavailable");
+                            let _ = this.update(cx, |dialog, cx| {
+                                dialog.notice(NoticeLevel::Error, error.to_string(), cx)
+                            });
+                            return;
+                        }
+                        cx.update(|cx| {
+                            cx.show_system_notification(gpui_kit::SystemNotification {
+                                tag: "test".into(),
+                                title: "Peepochat".into(),
+                                body: "Desktop notifications are working.".into(),
+                                actions: Vec::new(),
+                            })
+                        });
+                    })
+                    .detach();
+                })),
             )
             .into_any_element();
         let mut rows = vec![

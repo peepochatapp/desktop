@@ -249,12 +249,26 @@ jobs:
           ls -lh "$expected"
 
       - name: Package
+        env:
+          PACKAGER_OUT_DIR: ${{ github.workspace }}/dist
         run: |
           case "$PLATFORM" in
             windows-*) cargo packager --release --formats nsis --out-dir "$GITHUB_WORKSPACE/dist" ;;
             macos-*) cargo packager --release --formats app,dmg --out-dir "$GITHUB_WORKSPACE/dist" ;;
             linux-*) crates/app/packaging/linux/build-appimage.sh --out-dir "$GITHUB_WORKSPACE/dist" ;;
           esac
+
+      - name: Verify macOS signature
+        if: runner.os == 'macOS'
+        run: |
+          app=dist/Peepochat.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          details="$(codesign --display --verbose=2 "$app" 2>&1)"
+          echo "$details"
+          if ! grep -qx "Identifier=lol.rcw.peepochat" <<< "$details"; then
+            echo "::error::The app is not signed as lol.rcw.peepochat, so macOS would refuse its notifications."
+            exit 1
+          fi
 
       - name: Collect release files
         run: |

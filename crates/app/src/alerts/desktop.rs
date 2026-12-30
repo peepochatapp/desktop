@@ -55,31 +55,57 @@ pub async fn show(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-pub async fn show(alert: &SystemNotification, path: &Path, _: Sender<()>) -> anyhow::Result<()> {
+#[cfg(any(not(target_os = "macos"), test))]
+pub async fn authorize() -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub async fn authorize() -> anyhow::Result<()> {
+    crate::runtime::spawn(request_authorization()).await?
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn request_authorization() -> anyhow::Result<()> {
     use block2::RcBlock;
     use objc2::runtime::Bool;
-    use objc2_foundation::{NSArray, NSBundle, NSError, NSString, NSURL};
-    use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationAttachment,
-        UNNotificationRequest, UNUserNotificationCenter,
-    };
+    use objc2_foundation::{NSBundle, NSError};
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
 
     anyhow::ensure!(
         NSBundle::mainBundle().bundleIdentifier().is_some(),
-        "App bundle required"
+        "Notifications only work when Peepochat runs from its app bundle."
     );
     let (tx, rx) = async_channel::bounded(1);
     UNUserNotificationCenter::currentNotificationCenter()
         .requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert,
-            &RcBlock::new(move |granted: Bool, _: *mut NSError| {
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &RcBlock::new(move |granted: Bool, error: *mut NSError| {
+                if let Some(error) = unsafe { error.as_ref() } {
+                    tracing::warn!(
+                        error = %error.localizedDescription(),
+                        "notification authorization failed"
+                    );
+                }
                 let _ = tx.try_send(granted.as_bool());
             }),
         );
-    if !rx.recv().await? {
-        return Ok(());
-    }
+    anyhow::ensure!(
+        rx.recv().await?,
+        "macOS is blocking notifications from Peepochat. Allow them in System Settings > Notifications."
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub async fn show(alert: &SystemNotification, path: &Path, _: Sender<()>) -> anyhow::Result<()> {
+    use block2::RcBlock;
+    use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+    use objc2_user_notifications::{
+        UNMutableNotificationContent, UNNotificationAttachment, UNNotificationRequest,
+        UNUserNotificationCenter,
+    };
+
     let (tx, rx) = async_channel::bounded(1);
     {
         let url =

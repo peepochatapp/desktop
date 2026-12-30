@@ -211,6 +211,10 @@ fn deliver_alert(session: &Entity<Session>, alert: &Alert, cx: &mut App) {
             futures::future::Either::Left((result, _)) => result,
             futures::future::Either::Right(_) => None,
         };
+        if let Err(error) = alerts::desktop::authorize().await {
+            tracing::warn!(%error, "desktop notifications are unavailable");
+            return;
+        }
         let allowed = |cx: &App| {
             let session = session.read(cx);
             session.active_account_id().unwrap_or_default() == owner

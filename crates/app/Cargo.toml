@@ -79,6 +79,7 @@ Peepochat is a native desktop Twitch chat client with customizable split layouts
 pings, message history and support for BetterTTV, FrankerFaceZ and 7TV emotes."""
 license-file = "../../LICENSE"
 before-packaging-command = "cargo build --release --package peepochat"
+before-each-package-command = "ver || bash packaging/macos/sign-app.sh"
 icons = [
     "packaging/icons/icon.icns",
     "packaging/icons/icon.ico",
@@ -121,5 +122,5 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "NSButton", "NSControl", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDateFormatter", "NSError", "NSFormatter", "NSLocale", "NSString", "NSURL"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationAttachment", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotificationAttachment", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 raw-window-handle = "0.6"
