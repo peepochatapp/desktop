@@ -1,5 +1,6 @@
 #![allow(non_camel_case_types)]
 
+use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -335,14 +336,27 @@ fn load_inner() -> Result<Arc<MpvLibrary>, String> {
     Err(last_err)
 }
 
+fn describe(err: &libloading::Error) -> String {
+    match err.source() {
+        Some(source) => format!("{err}: {source}"),
+        None => err.to_string(),
+    }
+}
+
 fn load_candidate(candidate: &Candidate) -> Result<MpvLibrary, String> {
     let lib = unsafe { Library::new(&candidate.path) }
-        .map_err(|err| format!("{}: {err}", candidate.path))?;
+        .map_err(|err| format!("{}: {}", candidate.path, describe(&err)))?;
 
     macro_rules! sym {
         ($name:literal, $ty:ty) => {{
-            let loaded: libloading::Symbol<'_, $ty> = unsafe { lib.get($name) }
-                .map_err(|err| format!("{}: missing symbol {:?}: {err}", candidate.path, $name))?;
+            let loaded: libloading::Symbol<'_, $ty> = unsafe { lib.get($name) }.map_err(|err| {
+                format!(
+                    "{}: missing symbol {:?}: {}",
+                    candidate.path,
+                    $name,
+                    describe(&err)
+                )
+            })?;
             *loaded
         }};
     }
@@ -503,5 +517,21 @@ mod tests {
         let candidates = candidate_paths_with(None, Some(dir.path()));
         assert_eq!(candidates.len(), system_paths().len());
         assert!(candidates.iter().all(|c| !c.bundled));
+    }
+
+    #[test]
+    fn load_errors_keep_the_reason_from_the_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-library");
+        let err = unsafe { Library::new(&path) }.unwrap_err();
+        let reason = err.source().unwrap().to_string();
+        let message = load_candidate(&Candidate {
+            path: path.to_string_lossy().into_owned(),
+            bundled: false,
+        })
+        .err()
+        .unwrap();
+        assert!(!reason.is_empty());
+        assert!(message.ends_with(&reason), "{message}");
     }
 }
