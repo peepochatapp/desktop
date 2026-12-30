@@ -4,7 +4,7 @@ use std::time::Duration;
 use async_channel::Sender;
 use gpui_kit::SvgRenderer;
 use ksni::menu::StandardItem;
-use ksni::{Category, MenuItem, OfflineReason, ToolTip, TrayMethods};
+use ksni::{Category, MenuItem, ToolTip, TrayMethods};
 use tokio::sync::watch;
 
 use super::{Event, State, render};
@@ -141,7 +141,7 @@ impl ksni::Tray for Item {
         }
     }
 
-    fn activate(&mut self, _: i32, _: i32) {
+    fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
         self.send(Event::Open);
     }
 
@@ -149,25 +149,25 @@ impl ksni::Tray for Item {
         vec![
             StandardItem {
                 label: "Open Peepochat".into(),
-                activate: Box::new(|item: &mut Self| item.send(Event::Open)),
+                activate: Box::new(|item: &mut Self, _| item.send(Event::Open)),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Exit Peepochat".into(),
-                activate: Box::new(|item: &mut Self| item.send(Event::Quit)),
+                activate: Box::new(|item: &mut Self, _| item.send(Event::Quit)),
                 ..Default::default()
             }
             .into(),
         ]
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         self.set_online(true);
     }
 
-    fn watcher_offline(&self, reason: OfflineReason) -> bool {
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
         tracing::debug!(?reason, "the system tray went away");
         self.set_online(false);
         true
