@@ -265,6 +265,7 @@ fn user_from_hint(hint: &BroadcasterProfileHint, id: Option<&str>) -> Option<Twi
         login,
         display_name,
         profile_image_url,
+        offline_image_url: String::new(),
         description: String::new(),
         created_at: None,
         broadcaster_type: String::new(),

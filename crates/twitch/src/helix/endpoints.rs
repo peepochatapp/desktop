@@ -39,6 +39,8 @@ struct HelixUserPayload {
     #[serde(default)]
     profile_image_url: String,
     #[serde(default)]
+    offline_image_url: String,
+    #[serde(default)]
     description: String,
     #[serde(default)]
     created_at: String,
@@ -60,6 +62,7 @@ impl HelixUserPayload {
             login: self.login,
             display_name: self.display_name,
             profile_image_url: self.profile_image_url,
+            offline_image_url: self.offline_image_url,
             description: self.description,
             created_at,
             broadcaster_type: self.broadcaster_type,
@@ -1874,6 +1877,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_offline_banners() {
+        let users = parse_users_response(
+            br#"{"data":[{"id":"1","login":"viewer","display_name":"Viewer","offline_image_url":"https://static-cdn.jtvnw.net/offline.png"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            users[0].offline_image_url,
+            "https://static-cdn.jtvnw.net/offline.png"
+        );
+    }
+
+    #[test]
     fn parses_users_with_defaults_and_rejects_malformed_json() {
         let users = parse_users_response(
             br#"{"data":[{"id":"1","login":"viewer","display_name":"Viewer"}]}"#,
@@ -1886,6 +1901,7 @@ mod tests {
                 login: "viewer".to_string(),
                 display_name: "Viewer".to_string(),
                 profile_image_url: String::new(),
+                offline_image_url: String::new(),
                 description: String::new(),
                 created_at: None,
                 broadcaster_type: String::new(),

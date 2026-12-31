@@ -9,7 +9,7 @@ use gpui_kit::{AnyWindowHandle, App, Global, RenderImage, SharedString, Task, Wi
 use parking_lot::RwLock;
 use tokio::sync::Semaphore;
 
-use super::decode::{DecodedImage, decode};
+use super::decode::{DecodedImage, MAX_STATIC_DIMENSION, decode};
 use crate::runtime;
 
 const MEMORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
@@ -20,6 +20,7 @@ const ANIMATED_IDLE_EVICT: Duration = Duration::from_secs(120);
 const FAILED_IDLE_EVICT: Duration = Duration::from_secs(180);
 const MAX_DOWNLOAD_BYTES: usize = 24 * 1024 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(45);
+const MAX_BANNER_DIMENSION: u32 = 1920;
 const MAX_ATTEMPTS: u32 = 4;
 const DISK_CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 60 * 24 * 30);
 const MAX_CONCURRENT_DOWNLOADS: usize = 24;
@@ -151,6 +152,19 @@ impl ImageStore {
     }
 
     pub fn get_with(url: &SharedString, redirects: bool, cx: &mut App) -> ImageStatus {
+        Self::get_sized(url, redirects, MAX_STATIC_DIMENSION, cx)
+    }
+
+    pub fn get_banner(url: &SharedString, cx: &mut App) -> ImageStatus {
+        Self::get_sized(url, true, MAX_BANNER_DIMENSION, cx)
+    }
+
+    fn get_sized(
+        url: &SharedString,
+        redirects: bool,
+        max_extent: u32,
+        cx: &mut App,
+    ) -> ImageStatus {
         if url.is_empty() {
             return ImageStatus::Failed;
         }
@@ -180,7 +194,7 @@ impl ImageStore {
                     last_used: now,
                 },
             );
-            Self::start_load(url.clone(), redirects, attempts, cx);
+            Self::start_load(url.clone(), redirects, max_extent, attempts, cx);
         }
         ImageStatus::Loading
     }
@@ -194,7 +208,13 @@ impl ImageStore {
         Some(image.clone())
     }
 
-    fn start_load(url: SharedString, redirects: bool, attempts: u32, cx: &mut App) {
+    fn start_load(
+        url: SharedString,
+        redirects: bool,
+        max_extent: u32,
+        attempts: u32,
+        cx: &mut App,
+    ) {
         let store = cx.global::<ImageStore>();
         let disk_dir = store.disk_dir.clone();
         let semaphore = store.semaphore.clone();
@@ -206,7 +226,7 @@ impl ImageStore {
             } else {
                 runtime::http_without_redirects()?
             };
-            load_image(&http, &fetch_url, &disk_dir).await
+            load_image(&http, &fetch_url, &disk_dir, max_extent).await
         });
         cx.spawn(async move |cx| {
             let result = match job.await {
@@ -433,6 +453,23 @@ impl ImageStore {
         });
     }
 
+    pub(crate) fn insert_ready_for_tests(url: &str, frame: image::RgbaImage, cx: &mut App) {
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(frame)]));
+        cx.global_mut::<ImageStore>().entries.insert(
+            SharedString::from(url.to_string()),
+            Entry {
+                state: EntryState::Ready(
+                    LoadedImage {
+                        image,
+                        timeline: None,
+                    },
+                    0,
+                ),
+                last_used: Instant::now(),
+            },
+        );
+    }
+
     pub(crate) fn last_used_for_tests(url: &str, cx: &App) -> Option<Instant> {
         cx.global::<ImageStore>()
             .entries
@@ -451,6 +488,7 @@ async fn load_image(
     http: &reqwest::Client,
     url: &str,
     disk_dir: &Path,
+    max_extent: u32,
 ) -> anyhow::Result<DecodedImage> {
     let path = disk_dir.join(cache_key(url));
     let cached = tokio::fs::read(&path).await.ok();
@@ -459,7 +497,7 @@ async fn load_image(
         _ => (download(http, url).await?, false),
     };
     let (decoded, write_back) = tokio::task::spawn_blocking(move || {
-        let decoded = decode(&bytes);
+        let decoded = decode(&bytes, max_extent);
         let write_back = (decoded.is_ok() && !from_disk).then_some(bytes);
         (decoded, write_back)
     })

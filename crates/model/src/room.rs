@@ -87,6 +87,8 @@ pub struct TwitchUser {
     pub login: String,
     pub display_name: String,
     pub profile_image_url: String,
+    #[serde(default)]
+    pub offline_image_url: String,
     pub description: String,
     pub created_at: Option<crate::Timestamp>,
     pub broadcaster_type: String,

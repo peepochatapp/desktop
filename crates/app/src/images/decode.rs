@@ -11,7 +11,7 @@ use image::{
 
 const MAX_DIMENSION: u32 = 4096;
 const MAX_DECODER_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_STATIC_DIMENSION: u32 = 1024;
+pub const MAX_STATIC_DIMENSION: u32 = 1024;
 const MAX_ANIMATED_DIMENSION: u32 = 512;
 const MIN_DOWNSCALED_DIMENSION: u32 = 128;
 const MAX_FRAMES: usize = 1000;
@@ -46,7 +46,7 @@ impl DecodedImage {
     }
 }
 
-pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
+pub fn decode(bytes: &[u8], max_static_extent: u32) -> Result<DecodedImage, DecodeError> {
     let format = image::guess_format(bytes).map_err(|_| DecodeError::Unsupported)?;
     let (frames, width, height) = match format {
         ImageFormat::Gif => {
@@ -60,7 +60,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
             if decoder.has_animation() {
                 collect_frames(decoder)?
             } else {
-                static_frame(bytes, format)?
+                static_frame(bytes, format, max_static_extent)?
             }
         }
         ImageFormat::Png => {
@@ -68,10 +68,10 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
             if decoder.is_apng()? {
                 collect_frames(decoder.apng()?)?
             } else {
-                static_frame(bytes, format)?
+                static_frame(bytes, format, max_static_extent)?
             }
         }
-        ImageFormat::Jpeg => static_frame(bytes, format)?,
+        ImageFormat::Jpeg => static_frame(bytes, format, max_static_extent)?,
         _ => return Err(DecodeError::Unsupported),
     };
     finish(frames, width, height)
@@ -117,13 +117,17 @@ fn downscale_frame(frame: Frame, max_extent: u32) -> Frame {
     Frame::from_parts(resized, 0, 0, delay)
 }
 
-fn static_frame(bytes: &[u8], format: ImageFormat) -> Result<(Vec<Frame>, u32, u32), DecodeError> {
+fn static_frame(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_extent: u32,
+) -> Result<(Vec<Frame>, u32, u32), DecodeError> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits());
     let image = reader.decode()?;
     let (width, height) = (image.width(), image.height());
     check_dimensions(width, height)?;
-    let buffer = downscale_buffer(image.into_rgba8(), MAX_STATIC_DIMENSION);
+    let buffer = downscale_buffer(image.into_rgba8(), max_extent);
     Ok((vec![Frame::new(buffer)], width, height))
 }
 
@@ -262,7 +266,7 @@ mod tests {
 
     #[test]
     fn decodes_png_into_bgra() {
-        let decoded = decode(&encode_png(4, 2)).unwrap();
+        let decoded = decode(&encode_png(4, 2), MAX_STATIC_DIMENSION).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 2));
         assert_eq!(decoded.frames.len(), 1);
         let pixel = decoded.frames[0].buffer().get_pixel(0, 0).0;
@@ -270,15 +274,21 @@ mod tests {
     }
 
     #[test]
+    fn static_images_honor_the_requested_extent() {
+        let decoded = decode(&encode_png(1920, 1080), 1920).unwrap();
+        assert_eq!(decoded.frames[0].buffer().dimensions(), (1920, 1080));
+    }
+
+    #[test]
     fn downscales_large_static_and_animated_images_preserving_reported_size() {
-        let static_decoded = decode(&encode_png(2048, 512)).unwrap();
+        let static_decoded = decode(&encode_png(2048, 512), MAX_STATIC_DIMENSION).unwrap();
         assert_eq!((static_decoded.width, static_decoded.height), (2048, 512));
         assert_eq!(
             static_decoded.frames[0].buffer().dimensions(),
             (MAX_STATIC_DIMENSION, 256)
         );
 
-        let gif_decoded = decode(&encode_gif(768, 384, 3)).unwrap();
+        let gif_decoded = decode(&encode_gif(768, 384, 3), MAX_STATIC_DIMENSION).unwrap();
         assert_eq!((gif_decoded.width, gif_decoded.height), (768, 384));
         assert_eq!(gif_decoded.frames.len(), 3);
         assert_eq!(
@@ -302,18 +312,24 @@ mod tests {
             .unwrap();
         for bytes in [gif, png, webp, jpeg] {
             assert!(matches!(
-                decode(&bytes),
+                decode(&bytes, MAX_STATIC_DIMENSION),
                 Err(DecodeError::Image(image::ImageError::Limits(_)))
             ));
         }
-        assert!(decode(&encode_png(MAX_DIMENSION, 1)).is_ok());
-        assert!(decode(&encode_gif(MAX_DIMENSION as u16 as u32, 1, 2)).is_ok());
+        assert!(decode(&encode_png(MAX_DIMENSION, 1), MAX_STATIC_DIMENSION).is_ok());
+        assert!(
+            decode(
+                &encode_gif(MAX_DIMENSION as u16 as u32, 1, 2),
+                MAX_STATIC_DIMENSION
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn rejects_garbage() {
-        assert!(decode(b"not an image").is_err());
-        assert!(decode(&[]).is_err());
+        assert!(decode(b"not an image", MAX_STATIC_DIMENSION).is_err());
+        assert!(decode(&[], MAX_STATIC_DIMENSION).is_err());
     }
 
     #[test]

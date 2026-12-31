@@ -94,6 +94,7 @@ mod tests {
             login: "Streamer".to_string(),
             display_name: "Streamer".to_string(),
             profile_image_url: String::new(),
+            offline_image_url: String::new(),
             description: String::new(),
             created_at: None,
             broadcaster_type: String::new(),

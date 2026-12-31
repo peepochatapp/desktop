@@ -1095,6 +1095,7 @@ fn render_player_screenshots() {
                 login: "forsen".into(),
                 display_name: "Forsen".into(),
                 profile_image_url: String::new(),
+                offline_image_url: String::new(),
                 description: "follow if you eat crayons. Business email: forsen@example.com".into(),
                 created_at: None,
                 broadcaster_type: "partner".into(),
@@ -1130,6 +1131,17 @@ fn render_player_screenshots() {
             .read(cx)
             .player_tile("forsen")
             .expect("player tile")
+    });
+    cx.update(|cx| {
+        tile.update(cx, |tile, cx| {
+            tile.preview_state(peepochat_stream::StreamState::Offline, cx)
+        })
+    });
+    capture(&mut cx, window, &output, "player-offline-dark");
+    cx.update(|cx| {
+        tile.update(cx, |tile, cx| {
+            tile.preview_state(peepochat_stream::StreamState::Connecting, cx)
+        })
     });
     let frame = image::RgbaImage::from_fn(1920, 1080, |x, y| {
         let edge = x < 12 || y < 12 || x >= 1908 || y >= 1068;

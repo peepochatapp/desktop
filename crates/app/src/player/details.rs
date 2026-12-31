@@ -339,6 +339,7 @@ mod tests {
                 login: "channel".into(),
                 display_name: "Channel".into(),
                 profile_image_url: String::new(),
+                offline_image_url: String::new(),
                 description: "follow if you eat crayons.".into(),
                 created_at: None,
                 broadcaster_type: String::new(),

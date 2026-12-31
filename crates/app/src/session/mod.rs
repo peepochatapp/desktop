@@ -2817,6 +2817,7 @@ mod tests {
                 login: login.into(),
                 display_name: display_name.into(),
                 profile_image_url: format!("https://example.com/{login}.png"),
+                offline_image_url: String::new(),
                 description: String::new(),
                 broadcaster_type: String::new(),
                 created_at: None,

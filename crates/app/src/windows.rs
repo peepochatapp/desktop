@@ -935,6 +935,7 @@ pub(crate) mod tests {
                 login: "stranger".into(),
                 display_name: "Stranger".into(),
                 profile_image_url: "https://cdn.example/stranger.png".into(),
+                offline_image_url: String::new(),
                 description: String::new(),
                 broadcaster_type: String::new(),
                 created_at: None,

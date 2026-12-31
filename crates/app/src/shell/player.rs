@@ -1510,6 +1510,7 @@ mod tests {
 
     use super::*;
     use crate::background::{main_workspace, tests::close_to_tray};
+    use crate::images::ImageStore;
     use crate::session::Session;
     use crate::windows::tests::workspace;
 
@@ -2077,6 +2078,90 @@ mod tests {
             assert!(workspace.watch.is_empty());
             assert!(workspace.popout_windows.is_empty());
         });
+    }
+
+    #[gpui_kit::test]
+    fn offline_channels_show_their_banner_once_it_loads(cx: &mut TestAppContext) {
+        const BANNER: &str = "https://static-cdn.jtvnw.net/offline-1920x1080.png";
+
+        let (_dir, main, view, session) = docked_workspace(cx);
+        cx.update(|cx| {
+            ImageStore::install_failed_for_tests(&[BANNER], std::time::Instant::now(), cx);
+        });
+        session.update(cx, |session, _| {
+            session.cache_user(peepochat_model::TwitchUser {
+                id: "7".into(),
+                login: "other".into(),
+                display_name: "Other".into(),
+                profile_image_url: String::new(),
+                offline_image_url: BANNER.into(),
+                description: String::new(),
+                created_at: None,
+                broadcaster_type: String::new(),
+            });
+        });
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        tile.update(cx, |tile, cx| {
+            tile.preview_state(peepochat_stream::StreamState::Offline, cx)
+        });
+        let mut window = VisualTestContext::from_window(main, cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("player-offline").is_some());
+        assert!(window.debug_bounds("player-offline-banner").is_none());
+
+        window.update(|_, cx| {
+            ImageStore::insert_ready_for_tests(BANNER, image::RgbaImage::new(16, 9), cx);
+            cx.refresh_windows();
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("player-offline").is_none());
+        assert_eq!(
+            window.debug_bounds("player-offline-banner").unwrap(),
+            window.debug_bounds("player-video").unwrap()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ended_streams_play_out_before_showing_as_offline(cx: &mut TestAppContext) {
+        use peepochat_stream::StreamState;
+
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        tile.update(cx, |tile, cx| {
+            tile.preview_frame(image::RgbaImage::new(16, 9), cx);
+            tile.preview_drained(false);
+            tile.preview_state(StreamState::Offline, cx);
+            assert!(!tile.is_offline());
+            tile.preview_drained(true);
+            tile.preview_state(StreamState::Offline, cx);
+            assert!(tile.is_offline());
+        });
+        let mut window = VisualTestContext::from_window(main, cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("player-offline").is_some());
+        assert!(window.debug_bounds("player-frame").is_none());
+
+        tile.update(&mut window, |tile, cx| {
+            tile.preview_state(StreamState::Live, cx);
+            assert!(!tile.is_offline());
+            assert!(!tile.has_frame());
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("player-offline").is_none());
     }
 
     #[gpui_kit::test]

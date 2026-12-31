@@ -225,6 +225,7 @@ mod tests {
             login: login.to_string(),
             display_name: display_name.to_string(),
             profile_image_url: profile_image_url.to_string(),
+            offline_image_url: String::new(),
             description: String::new(),
             created_at: None,
             broadcaster_type: String::new(),

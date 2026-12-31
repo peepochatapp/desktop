@@ -16,11 +16,13 @@ use parking_lot::Mutex;
 use peepochat_media::{
     ByteStreamBridge, MpvPlayer, PlayerConfig as MpvConfig, PlayerStats, StreamLoader, VideoSurface,
 };
+use peepochat_model::TwitchUser;
 use peepochat_stream::{StreamConfig, StreamHandle, StreamSink, StreamState, StreamTelemetry};
 
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
-use crate::session::Session;
+use crate::images::{ImageStatus, ImageStore};
+use crate::session::{Session, SessionEvent};
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::surface;
 use crate::ui::layers;
@@ -141,6 +143,9 @@ pub struct PlayerTile {
     suspend_task: Option<Task<()>>,
     feed_suspended: bool,
     telemetry: StreamTelemetry,
+    offline: bool,
+    profile: Option<Arc<TwitchUser>>,
+    profile_task: Option<Task<()>>,
     stats: PlayerStats,
     current_frame: Option<Arc<RenderImage>>,
     pending_frame: Option<Arc<RenderImage>>,
@@ -224,6 +229,12 @@ impl PlayerTile {
             },
         );
 
+        let auth_sub = cx.subscribe(&session, |tile, _, event: &SessionEvent, cx| {
+            if matches!(event, SessionEvent::AuthChanged) && tile.offline {
+                tile.load_profile(cx);
+            }
+        });
+
         let mut tile = Self {
             login,
             session,
@@ -235,6 +246,9 @@ impl PlayerTile {
             suspend_task: None,
             feed_suspended: false,
             telemetry: StreamTelemetry::default(),
+            offline: false,
+            profile: None,
+            profile_task: None,
             stats: PlayerStats {
                 muted: initial_muted,
                 volume: initial_volume,
@@ -273,7 +287,11 @@ impl PlayerTile {
             settings_trigger: TriggerBounds::default(),
             _frame_task: None,
             _telemetry_task: None,
-            _subscriptions: vec![vol_sub, cx.observe_global::<UiPrefs>(Self::apply_prefs)],
+            _subscriptions: vec![
+                vol_sub,
+                auth_sub,
+                cx.observe_global::<UiPrefs>(Self::apply_prefs),
+            ],
         };
 
         tile.start_playback(cx);
@@ -326,6 +344,28 @@ impl PlayerTile {
         self.stats.captions_available = true;
         self.caption = caption.map(Into::into);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_state(&mut self, state: StreamState, cx: &mut Context<Self>) {
+        self.telemetry.state = state;
+        self.sync_offline(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_drained(&mut self, drained: bool) {
+        self.stats.core_idle = drained;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_frame(&self) -> bool {
+        self.current_frame.is_some() || self.pending_frame.is_some()
     }
 
     #[cfg(test)]
@@ -559,12 +599,7 @@ impl PlayerTile {
         self.stop_stream_feed();
         self.suspend_task = None;
         self.mpv = None;
-        if let Some(img) = self.current_frame.take() {
-            cx.drop_image(img, None);
-        }
-        if let Some(img) = self.pending_frame.take() {
-            cx.drop_image(img, None);
-        }
+        self.drop_frames(cx);
         self._frame_task = None;
         self._telemetry_task = None;
     }
@@ -725,6 +760,7 @@ impl PlayerTile {
                         tile.stats = next;
                         changed |= tile.sync_caption();
                     }
+                    changed |= tile.sync_offline(cx);
                     let elapsed = tile.presented_since.elapsed();
                     if elapsed >= DISPLAY_FPS_WINDOW {
                         tile.display_fps = f64::from(tile.presented_frames) / elapsed.as_secs_f64();
@@ -739,6 +775,50 @@ impl PlayerTile {
                     break;
                 }
             }
+        }));
+    }
+
+    fn sync_offline(&mut self, cx: &mut Context<Self>) -> bool {
+        let drained = !self.stats.paused && (self.stats.buffering || self.stats.core_idle);
+        let has_frame = self.current_frame.is_some() || self.pending_frame.is_some();
+        let offline =
+            self.telemetry.state == StreamState::Offline && (self.offline || !has_frame || drained);
+        if offline == self.offline {
+            return false;
+        }
+        self.offline = offline;
+        if offline {
+            self.load_profile(cx);
+        } else {
+            self.drop_frames(cx);
+        }
+        true
+    }
+
+    fn drop_frames(&mut self, cx: &mut Context<Self>) {
+        for frame in [self.current_frame.take(), self.pending_frame.take()]
+            .into_iter()
+            .flatten()
+        {
+            cx.drop_image(frame, None);
+        }
+    }
+
+    fn load_profile(&mut self, cx: &mut Context<Self>) {
+        if self.profile.is_some() {
+            return;
+        }
+        let lookup = self
+            .session
+            .update(cx, |session, cx| session.fetch_user(&self.login, cx));
+        self.profile_task = Some(cx.spawn(async move |this, cx| {
+            let Some(profile) = lookup.await else {
+                return;
+            };
+            let _ = this.update(cx, |tile, cx| {
+                tile.profile = Some(profile);
+                cx.notify();
+            });
         }));
     }
 
@@ -1740,6 +1820,67 @@ impl PlayerTile {
             .into_any_element()
     }
 
+    fn render_offline(&self, cx: &mut App) -> AnyElement {
+        let banner = self
+            .profile
+            .as_ref()
+            .map(|profile| SharedString::from(profile.offline_image_url.clone()))
+            .filter(|url| !url.is_empty());
+        if let Some(url) = banner
+            && let ImageStatus::Ready(loaded) = ImageStore::get_banner(&url, cx)
+        {
+            return img(ImageSource::Render(loaded.image))
+                .id("player-offline-banner")
+                .debug_selector(|| "player-offline-banner".into())
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element();
+        }
+
+        let present = |value: &String| !value.is_empty();
+        let channel = self.session.read(cx).channel(&self.login);
+        let name = channel
+            .and_then(|channel| channel.display_name.clone())
+            .filter(present)
+            .or_else(|| {
+                self.profile
+                    .as_ref()
+                    .map(|profile| profile.display_name.clone())
+                    .filter(present)
+            })
+            .unwrap_or_else(|| self.login.clone());
+        let avatar = channel
+            .and_then(|channel| channel.profile_image_url.clone())
+            .filter(present)
+            .or_else(|| {
+                self.profile
+                    .as_ref()
+                    .map(|profile| profile.profile_image_url.clone())
+                    .filter(present)
+            });
+        div()
+            .debug_selector(|| "player-offline".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_4()
+            .text_center()
+            .child(channel_avatar(&self.login, avatar.as_deref(), px(64.), cx))
+            .child(
+                div()
+                    .tw_text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(white())
+                    .child(format!("{name} is offline")),
+            )
+            .into_any_element()
+    }
+
     fn render_placeholder(&self, cx: &App) -> AnyElement {
         let palette = *cx.palette();
         if let Some(ref err) = self.mpv_error {
@@ -1773,11 +1914,6 @@ impl PlayerTile {
         }
 
         let (title, subtitle, show_spinner) = match &self.telemetry.state {
-            StreamState::Offline => (
-                format!("{} is offline", self.login),
-                "Checking automatically in case they go live…".to_owned(),
-                false,
-            ),
             StreamState::Error(msg) => ("Stream playback error".to_owned(), msg.clone(), false),
             StreamState::AdSkipped => (
                 "Skipping ad break…".to_owned(),
@@ -1857,7 +1993,8 @@ impl Render for PlayerTile {
         .absolute()
         .size_full();
 
-        let show_controls = self.controls_visible || self.stats.paused || self.menu.get().is_some();
+        let show_controls =
+            self.controls_visible || self.offline || self.stats.paused || self.menu.get().is_some();
         let settings_menu = self.render_settings_menu(window, cx);
 
         let video_area = div()
@@ -1886,6 +2023,7 @@ impl Render for PlayerTile {
             )
             .child(size_tracker)
             .map(|this| match &self.current_frame {
+                _ if self.offline => this.child(self.render_offline(cx)),
                 Some(frame) => this.child(
                     img(ImageSource::Render(frame.clone()))
                         .debug_selector(|| "player-frame".into())
@@ -1897,7 +2035,7 @@ impl Render for PlayerTile {
                 None => this.child(self.render_placeholder(cx)),
             })
             .when(
-                self.stats.buffering && self.current_frame.is_some(),
+                self.stats.buffering && self.current_frame.is_some() && !self.offline,
                 |this| {
                     this.child(
                         div()
@@ -1911,7 +2049,9 @@ impl Render for PlayerTile {
                     )
                 },
             )
-            .children(self.render_caption(show_controls, window))
+            .when(!self.offline, |this| {
+                this.children(self.render_caption(show_controls, window))
+            })
             .when(self.stats_visible, |this| {
                 this.child(self.render_stats_hud(cx))
             })
