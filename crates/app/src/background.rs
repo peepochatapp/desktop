@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 
 use crate::alerts::{self, Alert};
+use crate::menus;
 use crate::session::{Session, SessionEvent};
 use crate::shell::Workspace;
 use crate::theme::sync_theme;
@@ -49,6 +50,24 @@ pub fn init(session: Entity<Session>, cx: &mut App) {
 
 pub fn show(cx: &mut App) {
     with_workspace(|_, window, _| window.activate_window(), cx);
+}
+
+pub fn session(cx: &App) -> Entity<Session> {
+    cx.global::<Background>().session.clone()
+}
+
+pub fn main_workspace(cx: &App) -> Option<Entity<Workspace>> {
+    match &cx.global::<Background>().main {
+        MainWindow::Open(_, workspace) => workspace.upgrade(),
+        MainWindow::Closed | MainWindow::Opening(_) => None,
+    }
+}
+
+pub fn defer(
+    action: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    cx: &mut App,
+) {
+    cx.defer(|cx| with_workspace(action, cx));
 }
 
 fn with_workspace(
@@ -114,6 +133,8 @@ pub fn attach(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) 
         MainWindow::Opening(pending) => pending,
         MainWindow::Closed | MainWindow::Open(..) => Vec::new(),
     };
+    cx.observe(workspace, |_, cx| menus::sync(cx)).detach();
+    cx.defer(menus::sync);
     workspace.update(cx, |workspace, cx| {
         for action in pending {
             action(workspace, window, cx);
@@ -254,13 +275,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::windows::tests::{click, push_chat, workspace};
-
-    pub(crate) fn main_workspace(cx: &App) -> Option<Entity<Workspace>> {
-        match &cx.global::<Background>().main {
-            MainWindow::Open(_, workspace) => workspace.upgrade(),
-            MainWindow::Closed | MainWindow::Opening(_) => None,
-        }
-    }
 
     pub(crate) fn close_to_tray(cx: &mut TestAppContext) {
         cx.update(|cx| UiPrefs::update(cx, |state| state.close_to_tray = true));

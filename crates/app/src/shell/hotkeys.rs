@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use gpui_kit::{
     Action, App, Context, Div, Entity, Focusable, InteractiveElement, KeyBinding,
-    KeyBindingContextPredicate, Keystroke, Stateful, Window, actions,
+    KeyBindingContextPredicate, Keystroke, Stateful, Window, actions, prelude::FluentBuilder,
 };
 use peepochat_config::{
     AppConfig, active_channel_login, active_split, split_layout::SplitLayoutEdge,
@@ -11,8 +11,13 @@ use peepochat_config::{
 use super::Workspace;
 use super::sidebar::{SidebarEntry, sidebar_entries};
 use crate::chat::pane::{ChatPane, ClearSelection, CopySelection, SELECTION_KEY_CONTEXT};
+use crate::menus::{
+    self, OpenSettings, PopOutStream, SYSTEM_KEYS, SelectNextEntry, SelectPreviousEntry,
+    ToggleTheaterMode, WatchStream,
+};
 use crate::session::NoticeLevel;
 use crate::ui_state::UiPrefs;
+use crate::windows::zoom_actions;
 
 actions!(
     peepochat,
@@ -109,7 +114,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Workspace",
         ToggleSettings,
         "Toggle settings",
-        secondary!(".")
+        if cfg!(target_os = "macos") {
+            "cmd-,"
+        } else {
+            "ctrl-."
+        }
     ),
     shortcut!(
         "Workspace",
@@ -259,6 +268,8 @@ pub fn bind_keys(cx: &mut App) {
     let names = SHORTCUTS
         .iter()
         .map(|shortcut| (shortcut.action)().name())
+        .chain([OpenSettings.name()])
+        .chain(SYSTEM_KEYS.iter().map(|(_, action)| action().name()))
         .collect::<Vec<_>>();
     let mut bindings = cx
         .key_bindings()
@@ -285,19 +296,35 @@ pub fn bind_keys(cx: &mut App) {
             {
                 continue;
             }
-            for context in contexts {
+            let mut actions = vec![(shortcut.action)()];
+            if shortcut.id == "ToggleSettings" {
+                actions.insert(0, Box::new(OpenSettings));
+            }
+            for (action, context) in actions
+                .iter()
+                .flat_map(|action| contexts.iter().map(move |context| (action, context)))
+            {
                 let predicate =
                     context.map(|name| KeyBindingContextPredicate::parse(name).unwrap().into());
                 if let Ok(binding) =
-                    KeyBinding::load(key, (shortcut.action)(), predicate, false, None, cx)
+                    KeyBinding::load(key, action.boxed_clone(), predicate, false, None, cx)
                 {
                     bindings.push(binding);
                 }
             }
         }
     }
+    bindings.extend(
+        SYSTEM_KEYS
+            .iter()
+            .filter(|(key, _)| !assigned.contains(key))
+            .filter_map(|(key, action)| {
+                KeyBinding::load(key, action(), None, false, None, cx).ok()
+            }),
+    );
     cx.clear_key_bindings();
     cx.bind_keys(bindings);
+    menus::refresh(cx);
 }
 
 macro_rules! sidebar_actions {
@@ -363,6 +390,92 @@ impl Workspace {
     pub(super) fn register_actions(
         &self,
         element: Stateful<Div>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let element = element.key_context(KEY_CONTEXT).track_focus(&self.focus);
+        let element = zoom_actions(element);
+        if self.dialog.is_some() {
+            return element;
+        }
+        let element = element
+            .on_action(cx.listener(|workspace, _: &NextSidebarEntry, window, cx| {
+                workspace.cycle_sidebar(true, window, cx)
+            }))
+            .on_action(
+                cx.listener(|workspace, _: &PreviousSidebarEntry, window, cx| {
+                    workspace.cycle_sidebar(false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|workspace, _: &AddChannel, window, cx| {
+                if workspace.dialog.is_none() {
+                    workspace.open_add_channel(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &ToggleSettings, window, cx| {
+                if workspace.dialog.is_none() {
+                    workspace.open_settings(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &ToggleSidebar, _, cx| {
+                if workspace.dialog.is_none() {
+                    workspace.toggle_sidebar(cx);
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &SearchMessages, window, cx| {
+                if workspace.dialog.is_none() {
+                    workspace.open_search(None, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &ToggleNotifications, _, cx| {
+                if workspace.dialog.is_none() {
+                    workspace.toggle_notifications(cx);
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &ToggleDoNotDisturb, _, cx| {
+                if workspace.dialog.is_none() {
+                    workspace.toggle_do_not_disturb(cx);
+                }
+            }))
+            .when(sidebar_entries(self.config(cx)).len() > 1, |element| {
+                element
+                    .on_action(cx.listener(|workspace, _: &SelectNextEntry, window, cx| {
+                        workspace.cycle_sidebar(true, window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|workspace, _: &SelectPreviousEntry, window, cx| {
+                            workspace.cycle_sidebar(false, window, cx)
+                        }),
+                    )
+            })
+            .when(self.displayed_logins(cx).len() > 1, |element| {
+                element
+                    .on_action(cx.listener(|workspace, _: &FocusPaneLeft, window, cx| {
+                        workspace.focus_neighbor(SplitLayoutEdge::Left, window, cx)
+                    }))
+                    .on_action(cx.listener(|workspace, _: &FocusPaneRight, window, cx| {
+                        workspace.focus_neighbor(SplitLayoutEdge::Right, window, cx)
+                    }))
+                    .on_action(cx.listener(|workspace, _: &FocusPaneUp, window, cx| {
+                        workspace.focus_neighbor(SplitLayoutEdge::Top, window, cx)
+                    }))
+                    .on_action(cx.listener(|workspace, _: &FocusPaneDown, window, cx| {
+                        workspace.focus_neighbor(SplitLayoutEdge::Bottom, window, cx)
+                    }))
+            })
+            .when(self.can_toggle_theater(), |element| {
+                element.on_action(cx.listener(|workspace, _: &ToggleTheaterMode, _, cx| {
+                    workspace.toggle_theater_mode(cx)
+                }))
+            });
+        let element = self.register_channel_actions(element, window, cx);
+        self.register_sidebar_actions(element, cx)
+    }
+
+    fn register_channel_actions(
+        &self,
+        element: Stateful<Div>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         macro_rules! pane_actions {
@@ -374,6 +487,22 @@ impl Workspace {
                 })))*
             };
         }
+        let element = element.when(self.target_stream(window, cx).is_some(), |element| {
+            element
+                .on_action(cx.listener(|workspace, _: &WatchStream, window, cx| {
+                    if let Some(login) = workspace.target_stream(window, cx) {
+                        workspace.watch_channel(&login, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|workspace, _: &PopOutStream, window, cx| {
+                    if let Some(login) = workspace.target_stream(window, cx) {
+                        workspace.pop_out_stream(&login, window, cx);
+                    }
+                }))
+        });
+        if self.target_pane(window, cx).is_none() {
+            return element;
+        }
         let element = pane_actions!(
             element,
             OpenChatters => ChatPane::open_chatters,
@@ -383,87 +512,35 @@ impl Workspace {
             JumpToLatest => |pane: &mut ChatPane, _, cx| pane.jump_to_latest(cx),
             ToggleScrolling => |pane: &mut ChatPane, _, cx| pane.toggle_scrolling(cx),
         );
-        let element =
-            element
-                .key_context(KEY_CONTEXT)
-                .track_focus(&self.focus)
-                .on_action(cx.listener(|workspace, _: &NextSidebarEntry, window, cx| {
-                    workspace.cycle_sidebar(true, window, cx)
-                }))
-                .on_action(
-                    cx.listener(|workspace, _: &PreviousSidebarEntry, window, cx| {
-                        workspace.cycle_sidebar(false, window, cx)
-                    }),
-                )
-                .on_action(cx.listener(|workspace, _: &FocusPaneLeft, window, cx| {
-                    workspace.focus_neighbor(SplitLayoutEdge::Left, window, cx)
-                }))
-                .on_action(cx.listener(|workspace, _: &FocusPaneRight, window, cx| {
-                    workspace.focus_neighbor(SplitLayoutEdge::Right, window, cx)
-                }))
-                .on_action(cx.listener(|workspace, _: &FocusPaneUp, window, cx| {
-                    workspace.focus_neighbor(SplitLayoutEdge::Top, window, cx)
-                }))
-                .on_action(cx.listener(|workspace, _: &FocusPaneDown, window, cx| {
-                    workspace.focus_neighbor(SplitLayoutEdge::Bottom, window, cx)
-                }))
-                .on_action(cx.listener(|workspace, _: &CloseChannel, window, cx| {
-                    if workspace.dialog.is_none()
-                        && let Some(pane) = workspace.target_pane(window, cx)
-                    {
-                        let login = pane.read(cx).login().to_owned();
-                        let focused = pane.read(cx).composer_focused(window, cx);
-                        workspace.leave_channel(&login, cx);
-                        if focused {
-                            workspace.pending_composer_focus =
-                                workspace.displayed_logins(cx).into_iter().next();
-                        }
+        element
+            .on_action(cx.listener(|workspace, _: &CloseChannel, window, cx| {
+                if workspace.dialog.is_none()
+                    && let Some(pane) = workspace.target_pane(window, cx)
+                {
+                    let login = pane.read(cx).login().to_owned();
+                    let focused = pane.read(cx).composer_focused(window, cx);
+                    workspace.leave_channel(&login, cx);
+                    if focused {
+                        workspace.pending_composer_focus =
+                            workspace.displayed_logins(cx).into_iter().next();
                     }
-                }))
-                .on_action(cx.listener(|workspace, _: &AddChannel, window, cx| {
-                    if workspace.dialog.is_none() {
-                        workspace.open_add_channel(window, cx);
-                    }
-                }))
-                .on_action(cx.listener(|workspace, _: &ToggleSettings, window, cx| {
-                    if workspace.dialog.is_none() {
-                        workspace.open_settings(window, cx);
-                    }
-                }))
-                .on_action(cx.listener(|workspace, _: &ToggleSidebar, _, cx| {
-                    if workspace.dialog.is_none() {
-                        workspace.toggle_sidebar(cx);
-                    }
-                }))
-                .on_action(cx.listener(|workspace, _: &ToggleEmotePicker, window, cx| {
-                    workspace.toggle_target_emote_picker(window, cx)
-                }))
-                .on_action(cx.listener(|workspace, _: &ReloadEmotes, _, cx| {
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &ToggleEmotePicker, window, cx| {
+                workspace.toggle_target_emote_picker(window, cx)
+            }))
+            .on_action(
+                cx.listener(|workspace, _: &ReloadEmotes, _, cx| {
                     workspace.reload_visible_emotes(cx)
-                }))
-                .on_action(cx.listener(|workspace, _: &FocusComposer, window, cx| {
-                    if workspace.dialog.is_none()
-                        && let Some(pane) = workspace.target_pane(window, cx)
-                    {
-                        pane.update(cx, |pane, cx| pane.focus_composer(window, cx));
-                    }
-                }))
-                .on_action(cx.listener(|workspace, _: &SearchMessages, window, cx| {
-                    if workspace.dialog.is_none() {
-                        workspace.open_search(None, window, cx);
-                    }
-                }))
-                .on_action(cx.listener(|workspace, _: &ToggleNotifications, _, cx| {
-                    if workspace.dialog.is_none() {
-                        workspace.toggle_notifications(cx);
-                    }
-                }))
-                .on_action(cx.listener(|workspace, _: &ToggleDoNotDisturb, _, cx| {
-                    if workspace.dialog.is_none() {
-                        workspace.toggle_do_not_disturb(cx);
-                    }
-                }));
-        self.register_sidebar_actions(element, cx)
+                }),
+            )
+            .on_action(cx.listener(|workspace, _: &FocusComposer, window, cx| {
+                if workspace.dialog.is_none()
+                    && let Some(pane) = workspace.target_pane(window, cx)
+                {
+                    pane.update(cx, |pane, cx| pane.focus_composer(window, cx));
+                }
+            }))
     }
 
     fn visible_panes(&self, cx: &App) -> Vec<(String, Entity<ChatPane>)> {
@@ -744,6 +821,7 @@ mod tests {
             window.focus(&focus, cx);
         });
         cx.simulate_keystrokes(secondary!("."));
+        cx.simulate_keystrokes(secondary!(","));
         host.read_with(cx, |host, _| assert_eq!(host.settings, 2));
     }
 }

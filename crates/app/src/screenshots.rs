@@ -1044,7 +1044,7 @@ fn render_settings_menu_screenshots() {
                 .clone()
                 .downcast::<Settings>()
                 .expect("settings view");
-            view.update(cx, |view, cx| view.show_page(page, cx));
+            view.update(cx, |view, cx| view.show_page(page, window, cx));
         })
         .expect("show settings page");
         settle(&mut cx, settings);

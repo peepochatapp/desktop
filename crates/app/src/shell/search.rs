@@ -274,6 +274,24 @@ fn filter_badge(context: &InlineTokenContext, _: &mut Window, cx: &mut App) -> g
 }
 
 impl Search {
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        if !self.selection.state.has_selection() {
+            cx.propagate();
+            return;
+        }
+        let text = self.selection.state.copy_text(&self.row_ids, |index| {
+            let item = &self.rows[index].1;
+            if let Some(message) = item.as_chat() {
+                format!("{}: {}", message.display_name, message.text)
+            } else {
+                query::body(item).to_owned()
+            }
+        });
+        if !text.is_empty() {
+            crate::chat::pane::copy_text(text, cx);
+        }
+    }
+
     fn new(
         owner: &Entity<Workspace>,
         main: AnyWindowHandle,
@@ -960,23 +978,12 @@ impl Render for Search {
                 .overflow_hidden()
                 .track_focus(&self.selection.focus_handle)
                 .key_context(SELECTION_KEY_CONTEXT)
-                .on_action(cx.listener(|view, _: &CopySelection, _, cx| {
-                    if !view.selection.state.has_selection() {
-                        cx.propagate();
-                        return;
-                    }
-                    let text = view.selection.state.copy_text(&view.row_ids, |index| {
-                        let item = &view.rows[index].1;
-                        if let Some(message) = item.as_chat() {
-                            format!("{}: {}", message.display_name, message.text)
-                        } else {
-                            query::body(item).to_owned()
-                        }
-                    });
-                    if !text.is_empty() {
-                        crate::chat::pane::copy_text(text, cx);
-                    }
-                }))
+                .on_action(cx.listener(|view, _: &CopySelection, _, cx| view.copy_selection(cx)))
+                .on_action(
+                    cx.listener(|view, _: &gpui_kit::component::input::Copy, _, cx| {
+                        view.copy_selection(cx)
+                    }),
+                )
                 .on_action(cx.listener(|view, _: &ClearSelection, window, cx| {
                     view.selection.state.clear();
                     view.input.update(cx, |input, cx| input.focus(window, cx));

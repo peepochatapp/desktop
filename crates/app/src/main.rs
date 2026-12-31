@@ -13,6 +13,7 @@ mod download;
 mod images;
 mod instance;
 mod link_previews;
+mod menus;
 mod player;
 mod runtime;
 #[cfg(test)]
@@ -46,6 +47,8 @@ fn main() -> anyhow::Result<()> {
     let Instance::Primary { _lock, launches } = instance::claim(&runtime::config_dir()) else {
         return Ok(());
     };
+    #[cfg(target_os = "macos")]
+    menus::prepare();
     let app = gpui_kit::application().with_assets(AppAssets);
     app.on_reopen(|cx| {
         cx.spawn(async |cx| cx.update(background::show)).detach();
@@ -66,6 +69,9 @@ fn main() -> anyhow::Result<()> {
         let session = Session::init(cx);
         Autostart::init(cx);
         background::init(session, cx);
+        if cfg!(target_os = "macos") {
+            menus::init(cx);
+        }
         background::show(cx);
         cx.on_app_quit({
             let launches = launches.clone();

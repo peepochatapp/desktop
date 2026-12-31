@@ -26,7 +26,7 @@ mod licenses;
 const TITLE: &str = "About Peepochat";
 
 #[derive(Clone, Copy)]
-enum Page {
+pub enum Page {
     Overview,
     Licenses,
     License(&'static licenses::Component),
@@ -83,7 +83,7 @@ impl About {
         }
     }
 
-    fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.frame.set_title(page.title(), window);
         self.focus.focus(window, cx);

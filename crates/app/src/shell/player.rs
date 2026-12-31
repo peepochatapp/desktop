@@ -223,13 +223,47 @@ impl Workspace {
         if !UiPrefs::state(cx).player.open_in_popout || self.watch.is_watching(login) {
             return false;
         }
+        self.launch_stream_popout(login, window, cx);
+        true
+    }
+
+    fn launch_stream_popout(&self, login: &str, window: &Window, cx: &mut Context<Self>) {
         let muted = match self.config(cx).player.multi_audio {
             PlayerMultiAudio::All => false,
             PlayerMultiAudio::Muted => true,
             PlayerMultiAudio::First => StreamPopouts::count(cx) > 0 || !self.watch.is_empty(),
         };
         StreamPopouts::open(login.to_owned(), self.session.clone(), muted, window, cx);
-        true
+    }
+
+    pub(super) fn pop_out_stream(
+        &mut self,
+        login: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let login = normalize_login(login);
+        if login.is_empty() {
+            return;
+        }
+        if self.watch.is_watching(&login) {
+            self.popout_player(&login, window, cx);
+        } else if StreamPopouts::contains(&login, cx) {
+            StreamPopouts::activate(&login, cx);
+        } else {
+            self.launch_stream_popout(&login, window, cx);
+        }
+    }
+
+    pub(super) fn target_stream(&self, window: &Window, cx: &App) -> Option<String> {
+        self.target_pane(window, cx)
+            .map(|pane| pane.read(cx).login().to_owned())
+            .or_else(|| {
+                self.watch
+                    .view_active
+                    .then(|| self.watch.focused_login.clone())
+                    .flatten()
+            })
     }
 
     pub fn show_player(&mut self, login: Option<&str>, cx: &mut Context<Self>) {
@@ -393,8 +427,12 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn is_theater_active(&self) -> bool {
-        self.theater_mode && self.watch.view_active && !self.watch.is_empty()
+    pub(super) fn can_toggle_theater(&self) -> bool {
+        self.watch.view_active && !self.watch.is_empty()
+    }
+
+    pub(crate) fn is_theater_active(&self) -> bool {
+        self.theater_mode && self.can_toggle_theater()
     }
 
     pub(super) fn player_chat_login(&self, cx: &App) -> Option<String> {
@@ -1463,7 +1501,7 @@ mod tests {
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::background::tests::{close_to_tray, main_workspace};
+    use crate::background::{main_workspace, tests::close_to_tray};
     use crate::session::Session;
     use crate::windows::tests::workspace;
 

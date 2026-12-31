@@ -137,6 +137,8 @@ impl PopoutPlayerWindow {
                 cx.notify();
             },
         );
+        let focus = tile.focus_handle(cx);
+        window.focus(&focus, cx);
         Self {
             frame: WindowFrame::standalone(title, window, cx),
             tile,

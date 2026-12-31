@@ -578,7 +578,10 @@ impl Settings {
         cx.notify();
     }
 
-    pub fn show_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+    pub fn show_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.category != page {
+            window.focus(&self.focus, cx);
+        }
         self.select_category(page, cx);
     }
 

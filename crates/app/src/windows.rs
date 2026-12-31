@@ -4,12 +4,13 @@ mod macos;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyElement, App, Bounds, Div, Entity, FontWeight, ParentElement, Pixels, Point, SharedString,
-    Size, Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions, div,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, Bounds, Div, Entity, FontWeight, InteractiveElement, ParentElement, Pixels,
+    Point, SharedString, Size, Styled, Subscription, Window, WindowBounds, WindowDecorations,
+    WindowOptions, div, prelude::FluentBuilder, px, relative,
 };
 
 use crate::assets;
+use crate::menus::{ToggleFullScreen, ZoomWindow};
 use crate::theme::{ActivePalette, ui_font};
 use crate::ui::text::TailwindText;
 use crate::ui::tooltip::TooltipLayer;
@@ -72,9 +73,16 @@ pub fn secondary_options(
     }
 }
 
+pub fn zoom_actions<E: InteractiveElement>(element: E) -> E {
+    element
+        .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
+        .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
+}
+
 pub struct WindowFrame {
     title: SharedString,
     tooltips: Entity<TooltipLayer>,
+    zoomable: bool,
     _owner_release: Option<Subscription>,
 }
 
@@ -99,15 +107,17 @@ impl WindowFrame {
         Self {
             title,
             tooltips: TooltipLayer::new(window, cx),
+            zoomable: true,
             _owner_release: None,
         }
     }
 
-    pub fn without_zoom(self, window: &Window) -> Self {
+    pub fn without_zoom(mut self, window: &Window) -> Self {
         #[cfg(target_os = "macos")]
         macos::hide_zoom_button(window);
         #[cfg(not(target_os = "macos"))]
         let _ = window;
+        self.zoomable = false;
         self
     }
 
@@ -178,6 +188,7 @@ impl WindowFrame {
             .text_color(palette.popover_foreground)
             .font_family(ui_font(cx))
             .line_height(relative(1.5))
+            .when(self.zoomable, zoom_actions)
     }
 }
 

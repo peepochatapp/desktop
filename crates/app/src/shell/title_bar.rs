@@ -7,7 +7,8 @@ use gpui_kit::{
 use peepochat_config::TwitchChannel;
 
 use super::hotkeys;
-use super::{SecondaryWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
+use super::{AboutWindow, Workspace, WorkspaceMenu, sidebar::channel_label};
+use crate::about::{About, Page};
 use crate::chat::row::lucide;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
@@ -276,9 +277,45 @@ impl Workspace {
     }
 
     pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_about_window(None, window, cx);
+    }
+
+    pub(crate) fn open_about_page(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_about_window(Some(page), window, cx);
+    }
+
+    fn open_about_window(
+        &mut self,
+        page: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_menu(cx);
-        if SecondaryWindow::activate(&self.about, cx) {
-            return;
+        match &mut self.about {
+            Some(AboutWindow::Opening(pending)) => {
+                *pending = page.or(*pending);
+                return;
+            }
+            Some(AboutWindow::Open(handle, about)) => {
+                let about = about.clone();
+                if handle
+                    .update(cx, |_, window, cx| {
+                        if let Some(page) = page {
+                            let _ = about.update(cx, |about, cx| about.open(page, window, cx));
+                        }
+                        window.activate_window();
+                    })
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            None => {}
         }
         let options = crate::windows::floating_options(
             window,
@@ -287,17 +324,29 @@ impl Workspace {
             gpui_kit::size(px(400.), px(360.)),
             cx,
         );
-        self.about = Some(SecondaryWindow::Opening);
+        self.about = Some(AboutWindow::Opening(page));
         let owner = cx.entity();
         let session = self.session.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| crate::about::About::new(&owner, session, window, cx))
+            cx.new(|cx| About::new(&owner, session, window, cx))
         });
         cx.spawn(async move |this, cx| match opening.await {
-            Ok((handle, _)) => {
-                let _ = this.update(cx, |workspace, _| {
-                    workspace.about = Some(SecondaryWindow::Open(handle))
-                });
+            Ok((handle, about)) => {
+                let page = this
+                    .update(cx, |workspace, _| {
+                        let opened = AboutWindow::Open(handle, about.downgrade());
+                        match workspace.about.replace(opened) {
+                            Some(AboutWindow::Opening(page)) => page,
+                            _ => None,
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(page) = page {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        about.update(cx, |about, cx| about.open(page, window, cx))
+                    });
+                }
             }
             Err(error) => {
                 tracing::error!(%error, "failed to open About");

@@ -73,7 +73,7 @@ struct Catalog {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Component {
+pub struct Component {
     name: SharedString,
     version: Option<SharedString>,
     url: String,

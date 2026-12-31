@@ -24,6 +24,7 @@ use gpui_kit::{
 use peepochat_config::split_layout::SplitLayoutEdge;
 use peepochat_config::{AppConfig, active_channel_login, active_split, ops};
 
+use crate::about::{self, About};
 use crate::chat::pane::{ChatPane, PaneEvent, PlayerPaneHeader};
 use crate::dialogs::add_channel::AddChannelDialog;
 use crate::dialogs::login::{LoginDialog, LoginEvent};
@@ -78,6 +79,11 @@ enum SettingsWindow {
     Open(AnyWindowHandle, WeakEntity<Settings>),
 }
 
+enum AboutWindow {
+    Opening(Option<about::Page>),
+    Open(AnyWindowHandle, WeakEntity<About>),
+}
+
 #[derive(Default)]
 pub struct Geometry {
     pub containers: HashMap<String, Bounds<Pixels>>,
@@ -113,7 +119,7 @@ pub struct Workspace {
     dialog: Option<Entity<LoginDialog>>,
     search: Option<search::SearchWindow>,
     settings: Option<SettingsWindow>,
-    about: Option<SecondaryWindow>,
+    about: Option<AboutWindow>,
     add_channel: Option<SecondaryWindow>,
     closing_dialog: Option<Entity<LoginDialog>>,
     focus: FocusHandle,
@@ -268,9 +274,17 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn sidebar_visible(&self) -> bool {
+        self.sidebar_visible
+    }
+
+    pub fn notifications_open(&self) -> bool {
+        matches!(self.menu.get(), Some(WorkspaceMenu::Notifications))
+    }
+
     pub(crate) fn set_menu(&mut self, menu: Option<WorkspaceMenu>, cx: &mut Context<Self>) {
         let notifications = matches!(menu, Some(WorkspaceMenu::Notifications));
-        let was_notifications = matches!(self.menu.get(), Some(WorkspaceMenu::Notifications));
+        let was_notifications = self.notifications_open();
         if notifications != was_notifications {
             self.selection = None;
             self.session.update(cx, |session, cx| {
@@ -649,8 +663,8 @@ impl Workspace {
                 if handle
                     .update(cx, |_, window, cx| {
                         if let Some(page) = page {
-                            let _ =
-                                settings.update(cx, |settings, cx| settings.show_page(page, cx));
+                            let _ = settings
+                                .update(cx, |settings, cx| settings.show_page(page, window, cx));
                         }
                         window.activate_window();
                     })
@@ -685,7 +699,11 @@ impl Workspace {
                 workspace.settings = match result {
                     Ok((handle, settings)) => {
                         if requested != initial {
-                            settings.update(cx, |settings, cx| settings.show_page(requested, cx));
+                            let _ = handle.update(cx, |_, window, cx| {
+                                settings.update(cx, |settings, cx| {
+                                    settings.show_page(requested, window, cx)
+                                })
+                            });
                         }
                         Some(SettingsWindow::Open(handle, settings.downgrade()))
                     }
@@ -974,7 +992,7 @@ impl Render for Workspace {
                 .map(|_| gpui_kit::CursorStyle::ClosedHand)
         };
 
-        let root = self.register_actions(div().id("workspace"), cx);
+        let root = self.register_actions(div().id("workspace"), window, cx);
         root.relative()
             .on_modifiers_changed(cx.listener(
                 |workspace, event: &gpui_kit::ModifiersChangedEvent, window, cx| {

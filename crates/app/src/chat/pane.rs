@@ -1916,6 +1916,11 @@ impl Render for ChatPane {
             .track_focus(&self.selection.focus_handle)
             .key_context(SELECTION_KEY_CONTEXT)
             .on_action(cx.listener(|pane, _: &CopySelection, _, cx| pane.copy_selection(cx)))
+            .on_action(
+                cx.listener(|pane, _: &gpui_kit::component::input::Copy, _, cx| {
+                    pane.copy_selection(cx)
+                }),
+            )
             .on_action(cx.listener(|pane, _: &ClearSelection, _, cx| {
                 if pane.selection.state.clear() {
                     cx.notify();
