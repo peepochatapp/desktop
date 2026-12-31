@@ -536,6 +536,15 @@ impl Workspace {
         .detach();
     }
 
+    fn return_popout(&mut self, login: &str, cx: &mut Context<Self>) {
+        let Some(handle) = self.popout_windows.remove(login) else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        self.sync_player_visibility(cx);
+        cx.notify();
+    }
+
     fn sync_player_tiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_logins: Vec<String> = self.watch.logins();
         let stale: Vec<String> = self
@@ -1288,7 +1297,7 @@ impl Workspace {
     fn render_player_tile_slot(&self, login: &str, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         if self.is_popout_open(login, cx) {
-            let focus_login = login.to_owned();
+            let return_login = login.to_owned();
             return div()
                 .size_full()
                 .bg(gpui_kit::black())
@@ -1309,7 +1318,7 @@ impl Workspace {
                         .child(format!("{login} is playing in a pop-out window")),
                 )
                 .child(
-                    surface(ElementId::Name(format!("focus-popout-{login}").into()))
+                    surface(ElementId::Name(format!("return-popout-{login}").into()))
                         .colors(palette.secondary, palette.accent)
                         .foreground(palette.foreground, palette.foreground)
                         .px_3()
@@ -1317,12 +1326,11 @@ impl Workspace {
                         .tw_rounded_md()
                         .tw_text_xs()
                         .cursor_pointer()
+                        .debug_selector(|| "return-popout".into())
                         .on_click(cx.listener(move |workspace, _, _, cx| {
-                            if let Some(handle) = workspace.popout_windows.get(&focus_login) {
-                                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                            }
+                            workspace.return_popout(&return_login, cx);
                         }))
-                        .child("Bring window to front"),
+                        .child("Return to main window"),
                 )
                 .into_any_element();
         }
@@ -2017,6 +2025,37 @@ mod tests {
         });
         assert!(!is_fullscreen(main, cx));
         assert!(!tile.read_with(cx, |tile, _| tile.is_fullscreen()));
+    }
+
+    #[gpui_kit::test]
+    fn popouts_return_to_the_main_window(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+                workspace.popout_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        let tile = view.read_with(cx, |workspace, _| workspace.player_tiles["other"].clone());
+        toggle_fullscreen(&tile, cx);
+
+        let mut window = VisualTestContext::from_window(main, cx);
+        let button = window.debug_bounds("return-popout").unwrap();
+        window.simulate_click(button.center(), Modifiers::default());
+        window.run_until_parked();
+
+        assert_eq!(window.windows(), [main]);
+        assert!(window.debug_bounds("player-video").is_some());
+        view.read_with(&window, |workspace, cx| {
+            assert!(workspace.popout_windows.is_empty());
+            assert!(workspace.watch.is_watching("other"));
+            assert_eq!(workspace.player_tiles["other"], tile);
+            assert!(!tile.read(cx).is_popout());
+            assert!(!tile.read(cx).is_fullscreen());
+        });
     }
 
     #[gpui_kit::test]
