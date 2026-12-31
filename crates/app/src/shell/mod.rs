@@ -178,8 +178,11 @@ impl Workspace {
             cx.on_window_closed({
                 let workspace = cx.weak_entity();
                 move |cx, id| {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.player_window_closed(id, cx);
+                    let workspace = workspace.clone();
+                    cx.defer(move |cx| {
+                        let _ = workspace.update(cx, |workspace, cx| {
+                            workspace.player_window_closed(id, cx);
+                        });
                     });
                 }
             }),

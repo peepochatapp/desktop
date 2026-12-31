@@ -2020,6 +2020,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn closing_a_popped_out_stream_closes_its_window(cx: &mut TestAppContext) {
+        let (_dir, main, view, _) = docked_workspace(cx);
+        main.update(cx, |_, window, cx| {
+            view.update(cx, |workspace, cx| {
+                workspace.open_player("other", window, cx);
+                workspace.popout_player("other", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        view.update(cx, |workspace, cx| workspace.close_player("other", cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), [main]);
+        view.read_with(cx, |workspace, _| {
+            assert!(workspace.watch.is_empty());
+            assert!(workspace.popout_windows.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
     fn jumping_to_a_message_reveals_chats_covered_by_the_player(cx: &mut TestAppContext) {
         let (_dir, main, view, _) = docked_workspace(cx);
         main.update(cx, |_, window, cx| {
