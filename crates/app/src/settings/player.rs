@@ -1,34 +1,58 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use peepochat_config::{PlayerMode, PlayerMultiAudio};
 
-use super::widgets::{SwitchRow, group, row_text, section, select_row, tab};
-use super::{SelectKind, Settings, toggle};
+use super::watch_preview::watch_mode_preview;
+use super::widgets::{
+    SwitchRow, group, preview_corner, preview_tile, row_text, section, select_row, tab,
+};
+use super::{SelectKind, Settings, patch_config, toggle};
 use crate::chat::row::lucide;
 use crate::player::PlayerProxyMode;
 use crate::session::NoticeLevel;
 use crate::theme::ActivePalette;
-use crate::ui::button::{ButtonSize, ButtonVariant, button};
+use crate::ui::button::{Button, ButtonSize, ButtonVariant, button};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::UiPrefs;
 
-pub(super) const PLAYER_MODE_OPTIONS: [(Option<PlayerMode>, &str); 4] = [
-    (None, "Popout: each stream in its own window"),
-    (
-        Some(PlayerMode::Multi),
-        "Multi-stream view: streams side by side",
-    ),
-    (
-        Some(PlayerMode::Sidebar),
-        "Sidebar players: one stream at a time",
-    ),
-    (
-        Some(PlayerMode::Classic),
-        "Classic: only one channel at a time",
-    ),
+const WATCH_PREVIEW_HEIGHT: f32 = 96.;
+const WATCH_SINGLE_ROW_MIN_WIDTH: f32 = 900.;
+
+struct WatchModeOption {
+    id: &'static str,
+    mode: Option<PlayerMode>,
+    label: &'static str,
+    description: &'static str,
+}
+
+const WATCH_MODES: [WatchModeOption; 4] = [
+    WatchModeOption {
+        id: "settings-watch-popout",
+        mode: None,
+        label: "Popout",
+        description: "Each stream opens in its own window.",
+    },
+    WatchModeOption {
+        id: "settings-watch-multi",
+        mode: Some(PlayerMode::Multi),
+        label: "Multi-stream",
+        description: "Watch several streams side by side.",
+    },
+    WatchModeOption {
+        id: "settings-watch-sidebar",
+        mode: Some(PlayerMode::Sidebar),
+        label: "Sidebar",
+        description: "Keep streams open and switch from the sidebar.",
+    },
+    WatchModeOption {
+        id: "settings-watch-classic",
+        mode: Some(PlayerMode::Classic),
+        label: "Classic",
+        description: "One stream at a time. A new one replaces it.",
+    },
 ];
 
 pub(super) const MULTI_AUDIO_OPTIONS: [(PlayerMultiAudio, &str); 3] = [
@@ -63,13 +87,6 @@ pub(super) const PROXY_MODE_OPTIONS: [(PlayerProxyMode, &str); 3] = [
     (PlayerProxyMode::PlaylistRelay, "Custom playlist relay URL"),
 ];
 
-fn player_mode_label(mode: Option<PlayerMode>) -> &'static str {
-    PLAYER_MODE_OPTIONS
-        .iter()
-        .find_map(|(m, label)| (*m == mode).then_some(*label))
-        .unwrap_or("Multi-stream view")
-}
-
 fn multi_audio_label(audio: PlayerMultiAudio) -> &'static str {
     MULTI_AUDIO_OPTIONS
         .iter()
@@ -101,7 +118,40 @@ impl Settings {
         cx.notify();
     }
 
-    pub(super) fn render_player(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn watch_mode_tile(
+        &self,
+        option: WatchModeOption,
+        current: Option<PlayerMode>,
+        cx: &App,
+    ) -> Button {
+        let palette = *cx.palette();
+        let session = self.session.clone();
+        let mode = option.mode;
+        preview_tile(
+            option.id,
+            mode == current,
+            WATCH_PREVIEW_HEIGHT,
+            watch_mode_preview(mode, preview_corner(), &palette),
+            cx,
+        )
+        .on_click(move |_, _, cx| {
+            UiPrefs::update(cx, |state| state.player.open_in_popout = mode.is_none());
+            if let Some(mode) = mode {
+                patch_config(&session, cx, |config| config.player.mode = mode);
+            }
+        })
+        .child(
+            div().px_1().pb_1().text_center().child(option.label).child(
+                div()
+                    .tw_text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(palette.muted_foreground)
+                    .child(option.description),
+            ),
+        )
+    }
+
+    pub(super) fn render_player(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let player_cfg = self.config(cx).player.clone();
         let prefs = UiPrefs::state(cx).player.clone();
@@ -173,18 +223,17 @@ impl Settings {
             .into_any_element();
 
         let watch_mode = (!prefs.open_in_popout).then_some(player_cfg.mode);
-        let mode_btn = self.select_button(
-            "settings-player-mode",
-            SelectKind::PlayerMode,
-            player_mode_label(watch_mode),
-            cx,
-        );
-        let mut watching_rows = vec![select_row(
-            "Watch mode",
-            Some("Where streams open when you start watching."),
-            mode_btn,
-            cx,
-        )];
+        let columns = if window.viewport_size().width < px(WATCH_SINGLE_ROW_MIN_WIDTH) {
+            2
+        } else {
+            4
+        };
+        let modes = div()
+            .grid()
+            .grid_cols(columns)
+            .gap_2()
+            .children(WATCH_MODES.map(|option| self.watch_mode_tile(option, watch_mode, cx)));
+        let mut watching = div().flex().flex_col().gap_2().child(modes);
         if matches!(watch_mode, None | Some(PlayerMode::Multi)) {
             let audio_btn = self.select_button(
                 "settings-player-multi-audio",
@@ -192,10 +241,13 @@ impl Settings {
                 multi_audio_label(player_cfg.multi_audio),
                 cx,
             );
-            watching_rows.push(select_row(
-                "Stream audio",
-                Some("Whether streams start with sound when you watch several at once."),
-                audio_btn,
+            watching = watching.child(group(
+                vec![select_row(
+                    "Stream audio",
+                    Some("Whether streams start with sound when you watch several at once."),
+                    audio_btn,
+                    cx,
+                )],
                 cx,
             ));
         }
@@ -389,7 +441,12 @@ impl Settings {
 
         tab(vec![
             engine_banner,
-            section("Watching", None, group(watching_rows, cx), cx),
+            section(
+                "Watch mode",
+                Some("Where streams open when you start watching."),
+                watching,
+                cx,
+            ),
             section("Playback", None, playback_group, cx),
             section("Quality", None, quality_group, cx),
             section("Stream Proxy & Ads", None, group(proxy_rows, cx), cx),

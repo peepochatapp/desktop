@@ -249,24 +249,6 @@ impl Settings {
                     ));
                 }
             }
-            SelectKind::PlayerMode => {
-                let current =
-                    (!UiPrefs::state(cx).player.open_in_popout).then_some(config.player.mode);
-                for (value, label) in super::player::PLAYER_MODE_OPTIONS {
-                    let session = self.session.clone();
-                    menu = menu.entry(MenuEntry::Choice(
-                        MenuItem::new(label, move |_, cx| {
-                            UiPrefs::update(cx, |state| {
-                                state.player.open_in_popout = value.is_none()
-                            });
-                            if let Some(mode) = value {
-                                patch_config(&session, cx, |config| config.player.mode = mode);
-                            }
-                        }),
-                        value == current,
-                    ));
-                }
-            }
             SelectKind::PlayerMultiAudio => {
                 let current = config.player.multi_audio;
                 for (value, label) in super::player::MULTI_AUDIO_OPTIONS {

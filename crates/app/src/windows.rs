@@ -1170,6 +1170,27 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn settings_tiles_choose_the_watch_mode(cx: &mut TestAppContext) {
+        use peepochat_config::PlayerMode;
+        let (_dir, main, _, session) = workspace(cx);
+        cx.dispatch_action(main, hotkeys::ToggleSettings);
+        let mut view = VisualTestContext::from_window(secondary(cx, main), cx);
+        click(&mut view, "settings-nav-Player");
+        for (id, in_popout, mode) in [
+            ("settings-watch-multi", false, PlayerMode::Multi),
+            ("settings-watch-sidebar", false, PlayerMode::Sidebar),
+            ("settings-watch-classic", false, PlayerMode::Classic),
+            ("settings-watch-popout", true, PlayerMode::Classic),
+        ] {
+            click(&mut view, id);
+            view.update(|_, cx| {
+                assert_eq!(UiPrefs::state(cx).player.open_in_popout, in_popout);
+                assert_eq!(session.read(cx).config().player.mode, mode);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
     fn settings_assign_themes_to_light_and_dark_mode(cx: &mut TestAppContext) {
         use crate::theme::{ActivePalette, Look, ThemeChoice};
         let (_dir, main, _, _) = workspace(cx);

@@ -1,18 +1,19 @@
 use gpui_kit::{
-    AnyElement, App, Bounds, Div, ElementId, FontWeight, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
-    px, size,
+    AnyElement, App, Bounds, Div, ElementId, FontWeight, IntoElement, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    prelude::FluentBuilder, px, size,
 };
 
 use crate::chat::row::lucide;
 use crate::theme::{ActivePalette, mono_font};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant, disabled_when, icon_button, surface};
 use crate::ui::switch::Switch;
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::{ShadcnRadius, TailwindText, radius_inner};
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 pub const SWITCH_LINE_BOX: f32 = 22.4;
 const LINK_DASH: f32 = 3.;
+const PREVIEW_RADIUS: f32 = 6.;
 
 pub fn tab(children: Vec<AnyElement>) -> AnyElement {
     div()
@@ -99,6 +100,54 @@ pub fn group(rows: Vec<AnyElement>, cx: &App) -> Div {
         );
     }
     container
+}
+
+pub fn preview_corner() -> Pixels {
+    radius_inner(PREVIEW_RADIUS)
+}
+
+pub fn preview_tile(
+    id: impl Into<ElementId>,
+    selected: bool,
+    height: f32,
+    preview: Div,
+    cx: &App,
+) -> Button {
+    let palette = *cx.palette();
+    surface(id)
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .p_1p5()
+        .tw_rounded_lg()
+        .border_1()
+        .tw_text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .map(|this| {
+            if selected {
+                let fill = palette.primary.opacity(0.1);
+                this.colors(fill, fill)
+                    .border_colors(palette.primary, palette.primary)
+                    .foreground(palette.foreground, palette.foreground)
+            } else {
+                this.colors(gpui_kit::transparent_black(), palette.muted)
+                    .border_colors(palette.border, palette.border)
+                    .foreground(palette.muted_foreground, palette.foreground)
+            }
+        })
+        .child(
+            div()
+                .h(px(height))
+                .w_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .tw_rounded_sm()
+                .border_1()
+                .border_color(palette.border)
+                .child(preview),
+        )
 }
 
 pub fn row_text(title: &str, description: Option<&str>, cx: &App) -> Div {

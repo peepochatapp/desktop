@@ -13,7 +13,7 @@ const MESSAGES: [(u32, f32, f32, bool); 6] = [
     (0x2eb872, 0.18, 0.6, false),
 ];
 
-fn bar(color: Hsla) -> Div {
+pub(super) fn bar(color: Hsla) -> Div {
     div().h(px(5.)).flex_shrink_0().rounded_full().bg(color)
 }
 

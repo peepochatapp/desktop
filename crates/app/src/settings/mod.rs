@@ -11,6 +11,7 @@ mod system;
 mod theme_preview;
 mod themes;
 mod users;
+mod watch_preview;
 pub(crate) mod widgets;
 
 use std::collections::HashMap;
@@ -149,7 +150,6 @@ enum SelectKind {
     DeletedMessages,
     GifMessages,
     ChatModesVisibility,
-    PlayerMode,
     PlayerMultiAudio,
     PlayerPreferredQuality,
     PlayerUnfocusedQuality,
@@ -716,7 +716,7 @@ impl Settings {
             SettingsPage::Accounts => self.render_accounts(cx),
             SettingsPage::Appearance => self.render_appearance(cx),
             SettingsPage::Chat => self.render_chat(cx),
-            SettingsPage::Player => self.render_player(cx),
+            SettingsPage::Player => self.render_player(window, cx),
             SettingsPage::Users => self.render_users(cx),
             SettingsPage::Notifications => self.render_notifications(window, cx),
             SettingsPage::LinkPreviews => self.render_link_previews(cx),

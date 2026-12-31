@@ -1,24 +1,25 @@
 use gpui_kit::{
-    AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::Settings;
 use super::appearance::update_theme;
 use super::theme_preview::{split_theme_preview, theme_preview};
-use super::widgets::{group, link_divider, row_text, section_with_actions};
+use super::widgets::{
+    group, link_divider, preview_corner, preview_tile, row_text, section_with_actions,
+};
 use crate::chat::row::lucide;
 use crate::theme::{
     ActivePalette, ColorScheme, Look, ThemeChoice, ThemeLibrary, ThemeMode, linkable_theme,
     missing_fonts, supports_both_modes, theme_in_use, themes_linked,
 };
 use crate::ui::button::{Button, ButtonSize, ButtonVariant, button, surface};
-use crate::ui::text::{ShadcnRadius, TailwindText, radius_inner};
+use crate::ui::text::TailwindText;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::ui_state::UiPrefs;
 
 const PREVIEW_HEIGHT: f32 = 132.;
-const PREVIEW_RADIUS: f32 = 6.;
 const THEME_NAME_WIDTH: f32 = 148.;
 
 fn mode_of(is_dark: bool) -> ThemeMode {
@@ -30,47 +31,16 @@ fn mode_of(is_dark: bool) -> ThemeMode {
 }
 
 fn mode_tile(mode: ThemeMode, selected: bool, preview: Div, cx: &App) -> Button {
-    let palette = *cx.palette();
-    surface(SharedString::from(format!(
-        "settings-mode-{}",
-        mode.label()
-    )))
-    .min_w_0()
-    .flex()
-    .flex_col()
-    .gap_1p5()
-    .p_1p5()
-    .tw_rounded_lg()
-    .border_1()
-    .tw_text_sm()
-    .font_weight(FontWeight::MEDIUM)
-    .cursor_pointer()
-    .map(|this| {
-        if selected {
-            let fill = palette.primary.opacity(0.1);
-            this.colors(fill, fill)
-                .border_colors(palette.primary, palette.primary)
-                .foreground(palette.foreground, palette.foreground)
-        } else {
-            this.colors(gpui_kit::transparent_black(), palette.muted)
-                .border_colors(palette.border, palette.border)
-                .foreground(palette.muted_foreground, palette.foreground)
-        }
-    })
+    preview_tile(
+        SharedString::from(format!("settings-mode-{}", mode.label())),
+        selected,
+        PREVIEW_HEIGHT,
+        preview,
+        cx,
+    )
     .on_click(move |_, window, cx| {
         update_theme(window, cx, |state| state.theme_mode = mode);
     })
-    .child(
-        div()
-            .h(px(PREVIEW_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
-            .overflow_hidden()
-            .tw_rounded_sm()
-            .border_1()
-            .border_color(palette.border)
-            .child(preview),
-    )
     .child(
         div()
             .flex()
@@ -317,7 +287,7 @@ impl Settings {
         };
         let light = look(&light_options, false);
         let dark = look(&dark_options, true);
-        let corner = radius_inner(PREVIEW_RADIUS);
+        let corner = preview_corner();
         let current = UiPrefs::state(cx).theme_mode;
         let modes = div()
             .grid()

@@ -1029,7 +1029,7 @@ fn render_settings_menu_screenshots() {
         ),
         (
             SettingsPage::Player,
-            Some("settings-player-mode"),
+            Some("settings-watch-multi"),
             "settings-player-mode-dark",
         ),
         (
