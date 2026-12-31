@@ -1224,55 +1224,24 @@ impl Workspace {
                 Some(popup_at(*position, Anchor::TopLeft, menu))
             }
             WorkspaceMenu::Player { login, position } => {
+                let streams = self.watch.logins();
+                let target = login.as_ref().or(match streams.as_slice() {
+                    [only] => Some(only),
+                    _ => None,
+                });
                 let mut menu = Menu::new("player-sidebar-menu", dismiss).phase(phase);
-                if let Some(target) = login {
-                    let close_one = {
-                        let weak = weak.clone();
-                        let target = target.clone();
-                        move |_: &mut Window, cx: &mut App| {
-                            let _ = weak.update(cx, |workspace, cx| {
-                                workspace.close_player(&target, cx);
-                            });
-                        }
-                    };
-                    let popout = {
-                        let weak = weak.clone();
-                        let target = target.clone();
-                        move |window: &mut Window, cx: &mut App| {
-                            let _ = weak.update(cx, |workspace, cx| {
-                                workspace.popout_player(&target, window, cx);
-                            });
-                        }
-                    };
-                    menu = menu
-                        .entry(MenuItem::new("Pop out stream", popout).icon("picture-in-picture-2"))
-                        .entry(
-                            MenuItem::new(format!("Close {target}"), close_one)
-                                .icon("x")
-                                .destructive(),
-                        );
-                } else {
-                    for instance in &self.watch.instances {
-                        let target = instance.login.clone();
-                        let close_one = {
-                            let weak = weak.clone();
-                            let target = target.clone();
-                            move |_: &mut Window, cx: &mut App| {
-                                let _ = weak.update(cx, |workspace, cx| {
-                                    workspace.close_player(&target, cx);
-                                });
-                            }
-                        };
-                        menu = menu
-                            .entry(MenuItem::new(format!("Close {target}"), close_one).icon("x"));
-                    }
-                }
-                let close_all = {
+                if let Some(target) = target {
                     let weak = weak.clone();
-                    move |_: &mut Window, cx: &mut App| {
-                        let _ = weak.update(cx, |workspace, cx| workspace.close_all_players(cx));
-                    }
-                };
+                    let target = target.clone();
+                    let popout = move |window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.popout_player(&target, window, cx);
+                        });
+                    };
+                    menu = menu.entry(
+                        MenuItem::new("Pop out stream", popout).icon("picture-in-picture-2"),
+                    );
+                }
                 let open_settings = {
                     let weak = weak.clone();
                     move |window: &mut Window, cx: &mut App| {
@@ -1285,15 +1254,37 @@ impl Workspace {
                         });
                     }
                 };
-                let menu = menu
-                    .separator()
+                menu = menu
                     .entry(MenuItem::new("Player settings", open_settings).icon("settings"))
-                    .entry(
+                    .separator();
+
+                let closable = target.map_or(streams.as_slice(), std::slice::from_ref);
+                for login in closable {
+                    let weak = weak.clone();
+                    let target = login.clone();
+                    let close_one = move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.close_player(&target, cx);
+                        });
+                    };
+                    menu = menu.entry(
+                        MenuItem::new(format!("Close {login}"), close_one)
+                            .icon("x")
+                            .destructive(),
+                    );
+                }
+                if streams.len() > 1 {
+                    let weak = weak.clone();
+                    let close_all = move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| workspace.close_all_players(cx));
+                    };
+                    menu = menu.entry(
                         MenuItem::new("Close all streams", close_all)
                             .icon("trash")
                             .destructive(),
-                    )
-                    .render(cx);
+                    );
+                }
+                let menu = menu.render(cx);
                 Some(popup_at(*position, Anchor::TopLeft, menu))
             }
         }
