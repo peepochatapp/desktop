@@ -34,6 +34,7 @@ pub struct UiState {
     pub keybindings: crate::shell::hotkeys::Overrides,
     pub automatic_update_checks: bool,
     pub update_channel: crate::updates::Channel,
+    pub last_version: Option<String>,
     pub theme_mode: ThemeMode,
     pub light_theme: ThemeChoice,
     pub dark_theme: ThemeChoice,
@@ -80,6 +81,7 @@ impl Default for UiState {
             keybindings: Default::default(),
             automatic_update_checks: true,
             update_channel: crate::updates::Channel::installed(),
+            last_version: None,
             theme_mode: ThemeMode::System,
             light_theme: ThemeChoice::default(),
             dark_theme: ThemeChoice::default(),
@@ -104,6 +106,7 @@ impl UiState {
         *self = Self {
             automatic_update_checks: self.automatic_update_checks,
             update_channel: self.update_channel,
+            last_version: self.last_version.take(),
             sidebar_visible: self.sidebar_visible,
             window: self.window,
             ..Self::default()
@@ -200,23 +203,30 @@ pub struct UiPrefs {
     store: Arc<UiStateStore>,
     pending: Arc<Mutex<Option<UiState>>>,
     state: UiState,
+    had_saved_state: bool,
 }
 
 impl Global for UiPrefs {}
 
 impl UiPrefs {
     pub fn init(store: UiStateStore, cx: &mut App) -> UiState {
+        let had_saved_state = store.path().exists();
         let state = store.load();
         cx.set_global(UiPrefs {
             store: Arc::new(store),
             pending: Arc::default(),
             state: state.clone(),
+            had_saved_state,
         });
         state
     }
 
     pub fn state(cx: &App) -> &UiState {
         &cx.global::<UiPrefs>().state
+    }
+
+    pub fn had_saved_state(cx: &App) -> bool {
+        cx.global::<UiPrefs>().had_saved_state
     }
 
     pub fn update(cx: &mut App, update: impl FnOnce(&mut UiState)) {
@@ -327,6 +337,16 @@ mod tests {
     }
 
     #[test]
+    fn resetting_preferences_keeps_the_last_version() {
+        let mut state = UiState {
+            last_version: Some("1.0.0".into()),
+            ..UiState::default()
+        };
+        state.reset_preferences();
+        assert_eq!(state.last_version.as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
     fn round_trips_and_tolerates_missing_fields() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = UiStateStore::new(dir.path().to_path_buf());
@@ -339,6 +359,7 @@ mod tests {
             .into(),
             automatic_update_checks: false,
             update_channel: crate::updates::Channel::Nightly,
+            last_version: Some("1.0.0".into()),
             theme_mode: ThemeMode::Dark,
             light_theme: ThemeChoice::BuiltIn(ColorScheme::Purple),
             dark_theme: ThemeChoice::Custom("rose-pine".into()),
@@ -396,6 +417,7 @@ mod tests {
         assert_eq!(partial.dark_theme, ThemeChoice::default());
         assert!(partial.sidebar_visible);
         assert!(partial.automatic_update_checks);
+        assert_eq!(partial.last_version, None);
         assert!(!partial.stream_tooltip_preview);
         assert!(!partial.emote_tooltip_preview);
         assert!(!partial.emote_tooltip_details);

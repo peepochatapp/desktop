@@ -164,6 +164,43 @@ pub enum Status {
 
 impl Global for Status {}
 
+struct Updated(Version);
+
+impl Global for Updated {}
+
+pub fn release_url(version: &Version) -> String {
+    format!("{RELEASES}/tag/v{version}")
+}
+
+fn was_updated(last: Option<&str>, had_saved_state: bool, current: &Version) -> bool {
+    match last.and_then(|last| Version::parse(last).ok()) {
+        Some(last) => *current > last,
+        None => had_saved_state,
+    }
+}
+
+fn detect_update(current: Version, cx: &mut App) {
+    let last = UiPrefs::state(cx).last_version.as_deref();
+    if was_updated(last, UiPrefs::had_saved_state(cx), &current) {
+        cx.set_global(Updated(current));
+    } else {
+        record_version(&current, cx);
+    }
+}
+
+fn record_version(version: &Version, cx: &mut App) {
+    UiPrefs::update(cx, |prefs| prefs.last_version = Some(version.to_string()));
+}
+
+pub fn take_updated(cx: &mut App) -> Option<Version> {
+    if !cx.has_global::<Updated>() {
+        return None;
+    }
+    let Updated(version) = cx.remove_global::<Updated>();
+    record_version(&version, cx);
+    Some(version)
+}
+
 #[cfg(test)]
 pub(crate) fn available_fixture() -> Status {
     Status::Available(Update {
@@ -177,6 +214,10 @@ pub(crate) fn available_fixture() -> Status {
 pub fn init(cx: &mut App) {
     cx.set_global(Status::Idle);
     if !cfg!(debug_assertions) {
+        match Version::parse(runtime::APP_VERSION) {
+            Ok(current) => detect_update(current, cx),
+            Err(error) => tracing::error!(%error, "invalid app version"),
+        }
         automatic_check(cx);
         cx.spawn(async |cx| {
             loop {
@@ -300,6 +341,53 @@ mod tests {
             install(&Version::new(1, 0, 0), cx);
             assert!(matches!(cx.global::<Status>(), Status::Available(_)));
         });
+    }
+
+    #[test]
+    fn only_newer_versions_count_as_updates() {
+        let current = Version::parse("1.0.1-nightly.20270102.10").unwrap();
+        for (last, had_saved_state, expected) in [
+            (Some("1.0.0"), true, true),
+            (Some("1.0.1-nightly.20270102.9"), true, true),
+            (Some("1.0.1-nightly.20270102.10"), true, false),
+            (Some("1.0.1"), true, false),
+            (Some("invalid"), true, true),
+            (None, true, true),
+            (None, false, false),
+        ] {
+            assert_eq!(
+                was_updated(last, had_saved_state, &current),
+                expected,
+                "{last:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_update_is_recorded_once_it_has_been_announced(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            UiPrefs::init(crate::ui_state::UiStateStore::new(dir.path().into()), cx);
+            detect_update(Version::new(1, 0, 0), cx);
+            assert_eq!(take_updated(cx), None);
+            assert_eq!(UiPrefs::state(cx).last_version.as_deref(), Some("1.0.0"));
+
+            let next = Version::new(1, 1, 0);
+            detect_update(next.clone(), cx);
+            assert_eq!(UiPrefs::state(cx).last_version.as_deref(), Some("1.0.0"));
+            assert_eq!(take_updated(cx), Some(next));
+            assert_eq!(UiPrefs::state(cx).last_version.as_deref(), Some("1.1.0"));
+            assert_eq!(take_updated(cx), None);
+        });
+    }
+
+    #[test]
+    fn release_url_points_to_the_version_tag() {
+        let version = Version::parse("1.0.1-nightly.20270102.10").unwrap();
+        assert_eq!(
+            release_url(&version),
+            "https://github.com/peepochatapp/desktop/releases/tag/v1.0.1-nightly.20270102.10"
+        );
     }
 
     fn release(version: &str) -> Release {
