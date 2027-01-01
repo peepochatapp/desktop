@@ -270,7 +270,7 @@ impl Workspace {
                                     })),
                             )
                             .child(bell)
-                            .child(self.render_account_button(cx)),
+                            .child(self.render_account_button(window, cx)),
                     ),
             )
             .into_any_element()

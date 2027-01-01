@@ -37,6 +37,7 @@ use crate::ui::{layers, motion};
 use crate::ui_state::{UiPrefs, WindowGeometry};
 use crate::windows;
 
+const COMPACT_BREAKPOINT: Pixels = px(640.);
 const BOUNDS_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 pub enum WorkspaceMenu {
@@ -156,6 +157,10 @@ pub struct Workspace {
     logo_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tooltips: Entity<TooltipLayer>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn is_compact(window: &Window) -> bool {
+    window.viewport_size().width < COMPACT_BREAKPOINT
 }
 
 impl Workspace {

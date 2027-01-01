@@ -1,11 +1,11 @@
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
+    Anchor, AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, point,
     prelude::FluentBuilder, px,
 };
 
 use super::title_bar::icon_button;
-use super::{Workspace, WorkspaceMenu};
+use super::{Workspace, WorkspaceMenu, is_compact};
 use crate::chat::pane::channel_avatar;
 use crate::chat::row::lucide;
 use crate::session::AuthState;
@@ -13,14 +13,21 @@ use crate::settings::SettingsPage;
 use crate::theme::ActivePalette;
 use crate::ui::button::surface;
 use crate::ui::menu::{Menu, MenuEntry, MenuItem, Phase, capture_bounds, popup_at};
+use crate::ui::text::TailwindText;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 
 const AVATAR_BUTTON: Pixels = px(28.);
 const AVATAR_SIZE: Pixels = px(22.);
+const AVATAR_INSET: Pixels = px(3.);
+const LABEL_MAX_WIDTH: Pixels = px(160.);
 const MENU_AVATAR_SIZE: Pixels = px(20.);
 
 impl Workspace {
-    pub(super) fn render_account_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_account_button(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.palette();
         let session = self.session.read(cx);
         let Some(account) = session.account().cloned() else {
@@ -31,6 +38,9 @@ impl Workspace {
                 }))
                 .into_any_element();
         };
+        let label = (!is_compact(window))
+            .then(|| session.account_label().map(str::to_owned))
+            .flatten();
         let busy = matches!(session.auth(), AuthState::Validating);
         let expired = matches!(session.auth(), AuthState::Expired);
         let open = matches!(self.menu.get(), Some(WorkspaceMenu::Account));
@@ -38,17 +48,25 @@ impl Workspace {
             .colors(
                 if open {
                     palette.accent
+                } else if label.is_some() {
+                    palette.accent.opacity(0.5)
                 } else {
                     gpui_kit::transparent_black()
                 },
                 palette.accent,
             )
             .relative()
-            .size(AVATAR_BUTTON)
+            .h(AVATAR_BUTTON)
             .flex()
             .flex_shrink_0()
             .items_center()
-            .justify_center()
+            .map(|this| {
+                if label.is_some() {
+                    this.gap(px(6.)).pl(AVATAR_INSET).pr(px(10.))
+                } else {
+                    this.w(AVATAR_BUTTON).justify_center()
+                }
+            })
             .rounded_full()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -70,25 +88,41 @@ impl Workspace {
             .child(capture_bounds(self.account_bounds.clone()))
             .child(
                 div()
-                    .when(busy, |this| this.opacity(0.5))
-                    .child(channel_avatar(
-                        &account.login,
-                        Some(&account.profile_image_url),
-                        AVATAR_SIZE,
-                        cx,
-                    )),
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .when(busy, |this| this.opacity(0.5))
+                            .child(channel_avatar(
+                                &account.login,
+                                Some(&account.profile_image_url),
+                                AVATAR_SIZE,
+                                cx,
+                            )),
+                    )
+                    .when(expired, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .right(px(-2.))
+                                .bottom(px(-2.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(palette.sidebar)
+                                .bg(palette.destructive),
+                        )
+                    }),
             )
-            .when(expired, |this| {
+            .when_some(label, |this, label| {
                 this.child(
                     div()
-                        .absolute()
-                        .right(px(1.))
-                        .bottom(px(1.))
-                        .size(px(9.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(palette.sidebar)
-                        .bg(palette.destructive),
+                        .max_w(LABEL_MAX_WIDTH)
+                        .truncate()
+                        .tw_text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child(label),
                 )
             })
             .into_any_element()

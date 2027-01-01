@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use peepochat_config::ClockFormat;
 
-use super::{Workspace, WorkspaceMenu};
+use super::{Workspace, WorkspaceMenu, is_compact};
 use crate::chat::{pane::channel_avatar, row::lucide};
 use crate::session::pings::{Action, History, Ping, Selection};
 use crate::theme::ActivePalette;
@@ -59,8 +59,7 @@ impl Workspace {
     }
 
     pub(super) fn notifications_fill_window(&self, window: &Window) -> bool {
-        matches!(self.menu.get(), Some(WorkspaceMenu::Notifications))
-            && window.viewport_size().width < px(640.)
+        matches!(self.menu.get(), Some(WorkspaceMenu::Notifications)) && is_compact(window)
     }
 
     pub(super) fn render_notifications(

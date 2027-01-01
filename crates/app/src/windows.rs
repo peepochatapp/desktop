@@ -817,6 +817,32 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn account_name_shows_in_wide_title_bars(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (_dir, main, _, session) = workspace(cx);
+        session.update(cx, |session, cx| {
+            session.mock_saved_accounts(&["first", "second"], cx)
+        });
+        let mut view = VisualTestContext::from_window(main, cx);
+        for width in [640., 639., 980.] {
+            cx.simulate_window_resize(main, size(px(width), px(360.)));
+            view.run_until_parked();
+            view.update(|window, _| {
+                let button =
+                    gpui_kit::base::test_support::find(window, &[], &"account-menu-button".into())
+                        .unwrap()
+                        .bounds();
+                assert_eq!(button.size.height, px(28.));
+                if width < 640. {
+                    assert_eq!(button.size.width, px(28.));
+                } else {
+                    assert!(button.size.width > px(28.));
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
     fn notification_menu_marks_read_and_navigates_without_opening_a_window(
         cx: &mut TestAppContext,
     ) {
