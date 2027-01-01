@@ -6,8 +6,8 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
-    size, svg,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder, px, size, svg,
 };
 use peepochat_emotes::providers::{emote_page_url, fetch_seventv_details};
 use peepochat_model::{CatalogEmote, Emote, EmoteProvider};
@@ -221,21 +221,21 @@ impl EmoteMenu {
 
     pub fn render<T: 'static>(
         &self,
+        owner: WeakEntity<T>,
         session: &Entity<Session>,
         phase: Phase,
         dismiss: impl Fn(&mut Window, &mut App) + 'static,
-        cx: &Context<T>,
+        cx: &App,
     ) -> AnyElement {
         let menu_target = self.clone();
         let position = self.position;
-        let weak = cx.weak_entity();
         let owner_session = session.clone();
         let menu = Menu::new("emote-menu", dismiss)
             .phase(phase)
             .width(px(212.))
             .entry(
                 MenuItem::new("View emote card", move |window, cx| {
-                    let _ = weak.update(cx, |_, cx| menu_target.open(&owner_session, window, cx));
+                    let _ = owner.update(cx, |_, cx| menu_target.open(&owner_session, window, cx));
                 })
                 .icon("id-card"),
             );
@@ -255,7 +255,7 @@ impl Target {
         mut menu: Menu,
         position: Point<Pixels>,
         url: String,
-        session: gpui_kit::WeakEntity<Session>,
+        session: WeakEntity<Session>,
         cx: &App,
     ) -> AnyElement {
         if let Some((label, url)) = self.link() {

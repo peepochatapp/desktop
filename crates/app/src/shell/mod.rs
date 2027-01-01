@@ -462,6 +462,10 @@ impl Workspace {
                     let channel = pane.read(cx).login();
                     workspace.open_search(Some(format!("in:{channel} from:{login} ")), window, cx);
                 }
+                PaneEvent::JumpToMessage(id) => {
+                    let login = pane.read(cx).login().to_owned();
+                    workspace.jump_to_message(&login, id, window, cx);
+                }
                 PaneEvent::Mention(token) => {
                     let login = pane.read(cx).login().to_owned();
                     if !workspace.displayed_logins(cx).contains(&login) {

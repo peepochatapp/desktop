@@ -560,7 +560,10 @@ impl Session {
             client_id: String::new(),
             access_token: String::new(),
             access_token_expires_at: None,
-            scopes: vec![peepochat_twitch::commands::scopes::SCOPE_BANNED_USERS.into()],
+            scopes: vec![
+                peepochat_twitch::commands::scopes::SCOPE_BANNED_USERS.into(),
+                peepochat_twitch::commands::scopes::SCOPE_CHAT_MESSAGES.into(),
+            ],
         };
         self.roster
             .upsert(StoredAccount::from_twitch_account(&account, false));

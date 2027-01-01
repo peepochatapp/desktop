@@ -53,7 +53,9 @@ impl Search {
             });
         };
         Some(match menu {
-            ResultMenu::Emote(menu) => menu.render(&self.session, phase, dismiss, cx),
+            ResultMenu::Emote(menu) => {
+                menu.render(cx.weak_entity(), &self.session, phase, dismiss, cx)
+            }
             ResultMenu::Link(menu) => menu.render(&self.session, phase, dismiss, cx),
             ResultMenu::Timeout(timeout) => ChatPane::timeout_menu(
                 &self.session,
@@ -215,19 +217,19 @@ impl Search {
         env.search = Some(SearchPresentation {
             channel_label,
             highlights: Box::new(move |text| query.highlights(text)),
-            jump: Rc::new(move |id, window, cx| {
-                if main
-                    .update(cx, |_, main, cx| {
-                        owner.update(cx, |workspace, cx| {
-                            workspace.jump_to_message(&login, id, main, cx)
-                        })
-                    })
-                    .is_ok_and(|r| r.is_ok())
-                {
-                    window.remove_window();
-                }
-            }),
         });
+        env.jump = Some(Rc::new(move |id, window, cx| {
+            if main
+                .update(cx, |_, main, cx| {
+                    owner.update(cx, |workspace, cx| {
+                        workspace.jump_to_message(&login, id, main, cx)
+                    })
+                })
+                .is_ok_and(|r| r.is_ok())
+            {
+                window.remove_window();
+            }
+        }));
         env
     }
 

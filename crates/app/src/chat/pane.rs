@@ -14,6 +14,7 @@ use gpui_kit::{
     prelude::FluentBuilder, px, size,
 };
 use peepochat_config::AppConfig;
+use peepochat_emotes::catalog::EmoteCatalog;
 use peepochat_irc::threads::reply_for_message;
 use peepochat_model::{AutomodHeldMessage, BlockedUsers, ChatMessage, TimelineEntry, TimelineItem};
 use peepochat_twitch::profile_image::sized_profile_image_url;
@@ -66,6 +67,7 @@ gpui_kit::actions!(chat_pane, [CopySelection, ClearSelection]);
 
 pub enum PaneEvent {
     SearchUser(String),
+    JumpToMessage(String),
     Mention(String),
     RemoveFromSplit(String),
     HeaderPressed(Point<Pixels>),
@@ -82,7 +84,7 @@ pub struct PlayerPaneHeader {
     pub close_player: bool,
 }
 
-type ConfigSnapshot = (
+pub(super) type ConfigSnapshot = (
     peepochat_config::ChatConfig,
     peepochat_config::NicknamesConfig,
     peepochat_config::HighlightsConfig,
@@ -102,7 +104,7 @@ pub fn visible_items(items: &[TimelineItem], hidden: &BlockedUsers) -> Vec<Timel
         .collect()
 }
 
-fn config_snapshot(config: &AppConfig) -> ConfigSnapshot {
+pub(super) fn config_snapshot(config: &AppConfig) -> ConfigSnapshot {
     (
         config.chat.clone(),
         config.nicknames.clone(),
@@ -111,17 +113,17 @@ fn config_snapshot(config: &AppConfig) -> ConfigSnapshot {
     )
 }
 
-fn config_matches_snapshot(config: &AppConfig, snapshot: &ConfigSnapshot) -> bool {
+pub(super) fn config_matches_snapshot(config: &AppConfig, snapshot: &ConfigSnapshot) -> bool {
     config.chat == snapshot.0
         && config.nicknames == snapshot.1
         && config.highlights == snapshot.2
         && config.twitch.account == snapshot.3
 }
 
-struct Entry {
-    id: SharedString,
-    item: TimelineItem,
-    body: Option<Option<Rc<BodyModel>>>,
+pub(super) struct Entry {
+    pub(super) id: SharedString,
+    pub(super) item: TimelineItem,
+    pub(super) body: Option<Option<Rc<BodyModel>>>,
     ping: Option<Option<std::ops::Range<usize>>>,
     alternate: bool,
 }
@@ -138,14 +140,60 @@ impl Entry {
             alternate,
         }
     }
+
+    pub(super) fn match_ping(&mut self, pings: &PingMatcher) {
+        self.ping = entry_ping(&self.item, pings);
+    }
+
+    pub(super) fn row_state(&self) -> RowState {
+        RowState {
+            is_alternate: self.alternate,
+            ping_range: self.ping.clone(),
+        }
+    }
+
+    pub(super) fn body(
+        &mut self,
+        catalog: &EmoteCatalog,
+        zero_width: bool,
+        cached_bodies: &mut usize,
+    ) -> Option<Rc<BodyModel>> {
+        if self.body.is_none() {
+            let body = match &self.item.entry {
+                TimelineEntry::Chat(message) => Some(build_chat_body(message, catalog, zero_width)),
+                TimelineEntry::System(message) => {
+                    build_system_details(message, catalog, zero_width)
+                }
+                TimelineEntry::Automod(held) => {
+                    Some(build_chat_body(&held.message, catalog, zero_width))
+                }
+                TimelineEntry::Suspicious(suspicious) => {
+                    Some(build_chat_body(&suspicious.message, catalog, zero_width))
+                }
+            };
+            self.body = Some(body.map(Rc::new));
+            *cached_bodies += 1;
+        }
+        self.body.clone().flatten()
+    }
+
+    pub(super) fn copy_text(&self) -> String {
+        let message = match &self.item.entry {
+            TimelineEntry::System(message) => return message.text.clone(),
+            TimelineEntry::Chat(message) => message.as_ref(),
+            TimelineEntry::Automod(held) => &held.message,
+            TimelineEntry::Suspicious(suspicious) => &suspicious.message,
+        };
+        format!("{}: {}", message.display_name, message.text)
+    }
 }
 
-enum TimelineSync {
+pub(super) enum TimelineSync {
     Reset,
     Splices(Vec<(std::ops::Range<usize>, usize)>),
 }
 
-fn sync_entries_with_items(
+pub(super) fn sync_entries_with_items(
     entries: &mut Vec<Entry>,
     items: &[TimelineItem],
     pings: &PingMatcher,
@@ -324,7 +372,7 @@ fn paused_label(new_messages: usize) -> SharedString {
     }
 }
 
-fn prune_offscreen_bodies(
+pub(super) fn prune_offscreen_bodies(
     entries: &mut [Entry],
     cached_bodies: &mut usize,
     rendered_range: Option<(usize, usize)>,
@@ -380,7 +428,7 @@ enum PaneMenu {
 }
 
 #[derive(Clone, PartialEq)]
-struct EnvKey {
+pub(super) struct EnvKey {
     look: crate::theme::Look,
     badges: usize,
     member_badges: usize,
@@ -391,6 +439,63 @@ struct EnvKey {
     catalog: usize,
     scale_factor: u32,
     system_clock: peepochat_config::ClockFormat,
+}
+
+impl EnvKey {
+    pub(super) fn matches(
+        &self,
+        session: &Entity<Session>,
+        room: &Entity<Room>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let room = room.read(cx);
+        let session = session.read(cx);
+        let account_matches = match (&self.account, session.account()) {
+            (Some((id, scopes)), Some(account)) => *id == account.id && *scopes == account.scopes,
+            (None, None) => true,
+            _ => false,
+        };
+        self.look == *cx.look()
+            && self.badges == Arc::as_ptr(&room.badges) as usize
+            && self.member_badges == Arc::as_ptr(&session.member_badges()) as usize
+            && self.room_id.as_deref() == room.room_id.as_deref()
+            && self.self_state == room.self_state
+            && account_matches
+            && self.hidden_users
+                == session
+                    .hidden_users()
+                    .map(|hidden| Arc::as_ptr(&hidden) as usize)
+            && self.catalog == Arc::as_ptr(&room.catalog) as usize
+            && self.scale_factor == window.scale_factor().to_bits()
+            && self.system_clock == crate::clock::system(cx)
+    }
+
+    pub(super) fn new(
+        session: &Entity<Session>,
+        room: &Entity<Room>,
+        window: &Window,
+        cx: &App,
+    ) -> Self {
+        let room = room.read(cx);
+        let session = session.read(cx);
+        Self {
+            look: cx.look().clone(),
+            badges: Arc::as_ptr(&room.badges) as usize,
+            member_badges: Arc::as_ptr(&session.member_badges()) as usize,
+            room_id: room.room_id.clone(),
+            self_state: room.self_state.clone(),
+            account: session
+                .account()
+                .map(|account| (account.id.clone(), account.scopes.clone())),
+            hidden_users: session
+                .hidden_users()
+                .map(|hidden| Arc::as_ptr(&hidden) as usize),
+            catalog: Arc::as_ptr(&room.catalog) as usize,
+            scale_factor: window.scale_factor().to_bits(),
+            system_clock: crate::clock::system(cx),
+        }
+    }
 }
 
 enum ChattersWindow {
@@ -819,6 +924,7 @@ impl ChatPane {
             .collect();
         RowEnv {
             search: None,
+            jump: None,
             palette: *cx.palette(),
             metrics: ChatMetrics::from_config(&config.chat),
             font_family: resolve_font_family(&chat_font_family(&config.chat, ui_font(cx)), cx),
@@ -847,68 +953,26 @@ impl ChatPane {
         }
     }
 
-    fn env_key_matches(&self, window: &Window, cx: &App) -> bool {
-        let Some(current) = &self.env_key else {
-            return false;
-        };
-        let room = self.room.read(cx);
-        let session = self.session.read(cx);
-        let account_matches = match (&current.account, session.account()) {
-            (Some((id, scopes)), Some(account)) => *id == account.id && *scopes == account.scopes,
-            (None, None) => true,
-            _ => false,
-        };
-        current.look == *cx.look()
-            && current.badges == Arc::as_ptr(&room.badges) as usize
-            && current.member_badges == Arc::as_ptr(&session.member_badges()) as usize
-            && current.room_id.as_deref() == room.room_id.as_deref()
-            && current.self_state == room.self_state
-            && account_matches
-            && current.hidden_users
-                == session
-                    .hidden_users()
-                    .map(|hidden| Arc::as_ptr(&hidden) as usize)
-            && current.catalog == Arc::as_ptr(&room.catalog) as usize
-            && current.scale_factor == window.scale_factor().to_bits()
-            && current.system_clock == crate::clock::system(cx)
-    }
-
-    fn env_key(&self, window: &Window, cx: &App) -> EnvKey {
-        let room = self.room.read(cx);
-        let session = self.session.read(cx);
-        EnvKey {
-            look: cx.look().clone(),
-            badges: Arc::as_ptr(&room.badges) as usize,
-            member_badges: Arc::as_ptr(&session.member_badges()) as usize,
-            room_id: room.room_id.clone(),
-            self_state: room.self_state.clone(),
-            account: session
-                .account()
-                .map(|account| (account.id.clone(), account.scopes.clone())),
-            hidden_users: session
-                .hidden_users()
-                .map(|hidden| Arc::as_ptr(&hidden) as usize),
-            catalog: Arc::as_ptr(&room.catalog) as usize,
-            scale_factor: window.scale_factor().to_bits(),
-            system_clock: crate::clock::system(cx),
-        }
-    }
-
     fn refresh_env(&mut self, window: &Window, cx: &mut Context<Self>) {
         let config_changed = {
             let config = self.session.read(cx).config();
             !config_matches_snapshot(config, &self.config_snapshot)
         };
-        if !config_changed && self.env_key_matches(window, cx) {
+        if !config_changed
+            && self
+                .env_key
+                .as_ref()
+                .is_some_and(|key| key.matches(&self.session, &self.room, window, cx))
+        {
             return;
         }
-        let key = self.env_key(window, cx);
+        let key = EnvKey::new(&self.session, &self.room, window, cx);
         let config = self.session.read(cx).config().clone();
         if config_changed {
             self.config_snapshot = config_snapshot(&config);
             self.pings = Rc::new(PingMatcher::for_row_highlights(&config));
             for entry in &mut self.entries {
-                entry.ping = entry_ping(&entry.item, &self.pings);
+                entry.match_ping(&self.pings);
             }
         }
         let callbacks = self.env.callbacks.clone();
@@ -1076,13 +1140,9 @@ impl ChatPane {
     ) {
         self.menu.close(cx);
         cx.notify();
-        let options = windows::floating_options(
-            window,
-            position,
-            size(px(400.), px(560.)),
-            size(px(352.), px(352.)),
-            cx,
-        );
+        let (initial, minimum) =
+            UserCard::window_sizes(&target, self.session.read(cx), self.room.read(cx));
+        let options = windows::floating_options(window, position, initial, minimum, cx);
         let owner = cx.entity();
         let session = self.session.clone();
         let room = self.room.clone();
@@ -1134,34 +1194,9 @@ impl ChatPane {
         let Some(entry) = self.entries.get_mut(index) else {
             return div().into_any_element();
         };
-        if entry.body.is_none() {
-            let room = self.room.read(cx);
-            let zero_width = self.body_key.1;
-            entry.body = Some(match &entry.item.entry {
-                TimelineEntry::Chat(message) => {
-                    Some(Rc::new(build_chat_body(message, &room.catalog, zero_width)))
-                }
-                TimelineEntry::System(message) => {
-                    build_system_details(message, &room.catalog, zero_width).map(Rc::new)
-                }
-                TimelineEntry::Automod(held) => Some(Rc::new(build_chat_body(
-                    &held.message,
-                    &room.catalog,
-                    zero_width,
-                ))),
-                TimelineEntry::Suspicious(suspicious) => Some(Rc::new(build_chat_body(
-                    &suspicious.message,
-                    &room.catalog,
-                    zero_width,
-                ))),
-            });
-            self.cached_bodies += 1;
-        }
-        let body = entry.body.clone().flatten();
-        let state = RowState {
-            is_alternate: entry.alternate,
-            ping_range: entry.ping.clone(),
-        };
+        let state = entry.row_state();
+        let catalog = &self.room.read(cx).catalog;
+        let body = entry.body(catalog, self.body_key.1, &mut self.cached_bodies);
         let row = self.env.render_item(&entry.item, body.as_deref(), &state);
         if self
             .jump
@@ -1192,19 +1227,7 @@ impl ChatPane {
         let text = self.selection.state.copy_text(&self.row_ids, |index| {
             entries
                 .get(index)
-                .map_or_else(String::new, |entry| match &entry.item.entry {
-                    TimelineEntry::Chat(message) => {
-                        format!("{}: {}", message.display_name, message.text)
-                    }
-                    TimelineEntry::System(message) => message.text.clone(),
-                    TimelineEntry::Automod(held) => {
-                        format!("{}: {}", held.message.display_name, held.message.text)
-                    }
-                    TimelineEntry::Suspicious(suspicious) => format!(
-                        "{}: {}",
-                        suspicious.message.display_name, suspicious.message.text
-                    ),
-                })
+                .map_or_else(String::new, Entry::copy_text)
         });
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1626,7 +1649,7 @@ impl ChatPane {
             }
         };
         match menu {
-            PaneMenu::Emote(menu) => Some(menu.render(&self.session, phase, dismiss, cx)),
+            PaneMenu::Emote(menu) => Some(menu.render(weak, &self.session, phase, dismiss, cx)),
             PaneMenu::Link(menu) => Some(menu.render(&self.session, phase, dismiss, cx)),
             PaneMenu::Options(position) => {
                 let login = self.login.clone();

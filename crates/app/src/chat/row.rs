@@ -92,17 +92,17 @@ pub struct RowCallbacks {
     pub automod_pending: Rc<std::cell::RefCell<HashMap<String, bool>>>,
 }
 
-type JumpHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+pub(crate) type JumpHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 type HighlightRanges = Box<dyn Fn(&str) -> Vec<Range<usize>>>;
 
 pub(crate) struct SearchPresentation {
     pub channel_label: Option<String>,
-    pub jump: JumpHandler,
     pub highlights: HighlightRanges,
 }
 
 pub struct RowEnv {
     pub(crate) search: Option<SearchPresentation>,
+    pub(crate) jump: Option<JumpHandler>,
     pub palette: Palette,
     pub metrics: ChatMetrics,
     pub font_family: SharedString,
@@ -1126,7 +1126,7 @@ impl RowEnv {
     }
 
     fn jump_button(&self, id: &str) -> Option<AnyElement> {
-        let jump = self.search.as_ref()?.jump.clone();
+        let jump = self.jump.clone()?;
         let id = id.to_owned();
         let palette = self.palette;
         Some(
@@ -1708,11 +1708,14 @@ impl RowEnv {
         );
         self.row_shell(id, state, historical, false)
             .child(banner)
+            .when_some(self.jump_button(&held.id), |shell, jump| {
+                shell.child(self.action_strip(vec![jump]))
+            })
             .into_any_element()
     }
 
     fn render_suspicious(
-        &self,
+        self: &Rc<Self>,
         suspicious: &Arc<SuspiciousUserMessage>,
         historical: bool,
         body: Option<&BodyModel>,
@@ -1739,6 +1742,9 @@ impl RowEnv {
         let banner = self.moderation_banner(title, None, div().flex().flex_col().children(flows));
         self.row_shell(id, state, dimmed, pinged)
             .child(banner)
+            .when(self.jump.is_some(), |shell| {
+                shell.child(self.quick_actions(&Arc::new(message.clone())))
+            })
             .into_any_element()
     }
 

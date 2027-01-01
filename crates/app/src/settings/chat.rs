@@ -577,7 +577,7 @@ impl Settings {
                     "Recent messages",
                     chat.user_card.recent_messages_enabled,
                 )
-                .description("The user's latest messages in the loaded chat history.")
+                .description("Everything the user said in the loaded chat history. Hover a message to jump to it, copy it or delete it.")
                 .icon("messages-square")
                 .render(
                     toggle(session, |config, checked| {

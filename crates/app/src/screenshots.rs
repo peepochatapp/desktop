@@ -120,6 +120,30 @@ fn fixture_lines(channel: &str) -> Vec<String> {
         .collect()
 }
 
+fn user_card_lines() -> Vec<String> {
+    let texts = [
+        ("", "first message of the day"),
+        ("emotes=425618:0-2;", "LUL that was amazing"),
+        ("", "schedule is at https://www.twitch.tv/lirik/schedule"),
+        (
+            "reply-parent-display-name=Alice;reply-parent-msg-body=hello\\severyone;reply-parent-msg-id=fixture-lirik-0;reply-parent-user-id=100;reply-parent-user-login=alice;",
+            "@Alice hey, it's going great so far. This one is long enough to wrap onto a second line in the card.",
+        ),
+        ("", "@Dave are you playing later?"),
+        ("emotes=425618:0-2,4-6;", "LUL LUL"),
+    ];
+    let now = chrono::Utc::now().timestamp_millis();
+    texts
+        .iter()
+        .enumerate()
+        .map(|(index, (tags, text))| {
+            format!(
+                "@badges=moderator/1,subscriber/12;mod=1;color=#FF69B4;display-name=rcwlol;id=card-{index};{tags}room-id=1;tmi-sent-ts={now};user-id=194814599 :rcwlol!rcwlol@rcwlol.tmi.twitch.tv PRIVMSG #lirik :{text}"
+            )
+        })
+        .collect()
+}
+
 const PLAYER_MUTE: Point<Pixels> = point(px(130.), px(606.));
 
 fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
@@ -864,6 +888,11 @@ fn render_screenshots() {
     });
 
     cx.update(|cx| {
+        let events = parse_recent_chat_messages(&user_card_lines(), chrono::Utc::now())
+            .into_iter()
+            .map(|message| ChatEvent::Message(Box::new(message)))
+            .collect();
+        session.update(cx, |session, cx| session.handle_read_events(events, cx));
         let pane = workspace.read(cx).pane_for("lirik").expect("chat pane");
         let composer = pane.read(cx).composer().clone();
         composer.update(cx, |_, cx| {
@@ -891,9 +920,11 @@ fn render_screenshots() {
     .expect("pin user card");
     hover(&mut cx, card, point(px(68.), px(205.)));
     capture(&mut cx, card, &output, "user-card-pinned-dark");
-    hover(&mut cx, card, point(px(35.), px(501.)));
+    hover(&mut cx, card, point(px(210.), px(560.)));
+    capture(&mut cx, card, &output, "user-card-message-hover-dark");
+    hover(&mut cx, card, point(px(35.), px(601.)));
     capture(&mut cx, card, &output, "user-card-timeout-hover-dark");
-    hover(&mut cx, card, point(px(214.), px(538.)));
+    hover(&mut cx, card, point(px(224.), px(638.)));
     capture(&mut cx, card, &output, "user-card-pardon-hover-dark");
     unhover(&mut cx, card);
     cx.update_window(card, |_, window, cx| {

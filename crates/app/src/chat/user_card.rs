@@ -1,6 +1,7 @@
 mod actions;
 pub(super) use actions::{action_button, action_footer, action_group, user_links, user_safety};
 mod info;
+mod messages;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,29 +10,32 @@ use chrono::{DateTime, Utc};
 
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, Task, Window, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, Pixels, Render, Size, StatefulInteractiveElement,
+    Styled, Subscription, Task, Window, div, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder, px, size,
 };
 use peepochat_config::nicknames::find_nickname_by_login;
-use peepochat_model::{ChatMessage, TimelineEntry, TwitchUser};
+use peepochat_model::TwitchUser;
 
 use super::pane::{ChatPane, channel_avatar, copy_text};
-use super::presentation::format_timestamp;
-use super::row::{UserTarget, lucide};
+use super::row::{ModerationContext, UserTarget, lucide};
 use crate::images::remote_image;
 use crate::runtime;
 use crate::session::{FollowKey, ModerationAction, Room, Session};
 use crate::theme::{ActivePalette, mono_font, radius};
 use crate::ui::menu::{Dismissible, TriggerBounds, capture_bounds};
-use crate::ui::text::{ShadcnRadius, TailwindText};
+use crate::ui::text::ShadcnRadius;
 use crate::ui::tooltip::{Tooltip, TooltipExt};
 use crate::windows::WindowFrame;
 use peepochat_twitch::ivr::IvrUserProfile;
 use peepochat_twitch::user_card::twitch_channel_url;
 
-const RECENT_LIMIT: usize = 30;
+const HEADER_HEIGHT: f32 = 164.;
+const INFO_HEIGHT: f32 = 210.;
+const MIN_INFO_HEIGHT: f32 = 130.;
+const MODERATION_HEIGHT: f32 = 83.;
+const MENU_CLEARANCE: f32 = 280.;
 
 pub struct UserCard {
     owner: gpui_kit::WeakEntity<ChatPane>,
@@ -54,6 +58,7 @@ pub struct UserCard {
     menu_trigger: TriggerBounds,
     moderation_pending: Option<ModerationAction>,
     block_pending: bool,
+    messages: messages::Messages,
 }
 
 pub(super) fn card_pin(
@@ -124,6 +129,36 @@ fn card_control(
 }
 
 impl UserCard {
+    pub(super) fn window_sizes(
+        target: &UserTarget,
+        session: &Session,
+        room: &Room,
+    ) -> (Size<Pixels>, Size<Pixels>) {
+        let config = &session.config().chat.user_card;
+        let (height, minimum) = if config.recent_messages_enabled {
+            (660., 440.)
+        } else {
+            let moderated = config.moderation_actions_enabled
+                && ModerationContext::new(session, room).can_target_user(
+                    Some(target.user_id.as_deref().unwrap_or_default()),
+                    &target.login,
+                    false,
+                    false,
+                );
+            let fixed = HEADER_HEIGHT + if moderated { MODERATION_HEIGHT } else { 0. };
+            let (info, min_info) = if config.info_cards_enabled {
+                (INFO_HEIGHT, MIN_INFO_HEIGHT)
+            } else {
+                (0., 0.)
+            };
+            (
+                (fixed + info).max(MENU_CLEARANCE),
+                (fixed + min_info).max(MENU_CLEARANCE),
+            )
+        };
+        (size(px(420.), px(height)), size(px(352.), px(minimum)))
+    }
+
     pub fn new(
         owner: &Entity<ChatPane>,
         target: UserTarget,
@@ -140,6 +175,7 @@ impl UserCard {
             cx.observe_window_activation(window, |card, window, cx| {
                 if !window.is_window_active() {
                     card.menu.close(cx);
+                    card.messages.close_menu(cx);
                     if !card.pinned {
                         window.remove_window();
                     }
@@ -178,8 +214,10 @@ impl UserCard {
             });
         })
         .detach();
+        let owner_pane = owner.downgrade();
+        let messages = messages::Messages::new(&owner_pane, &channel, &target.login, &session, cx);
         let mut card = Self {
-            owner: owner.downgrade(),
+            owner: owner_pane,
             frame: WindowFrame::new(owner, title, window, cx).without_zoom(window),
             focus,
             pinned: false,
@@ -199,6 +237,7 @@ impl UserCard {
             menu_trigger: TriggerBounds::default(),
             moderation_pending: None,
             block_pending: false,
+            messages,
         };
         card.load_channel_info(cx);
         card.sync_following(cx);
@@ -232,26 +271,6 @@ impl UserCard {
                 .map(|profile| profile.id.as_str())
                 .filter(|id| !id.is_empty())
         })
-    }
-
-    fn recent_messages(&self, cx: &App) -> Vec<Arc<ChatMessage>> {
-        let login = self.target.login.to_lowercase();
-        let room = self.room.read(cx);
-        let mut messages: Vec<Arc<ChatMessage>> = room
-            .timeline
-            .items()
-            .iter()
-            .rev()
-            .filter_map(|item| match &item.entry {
-                TimelineEntry::Chat(message) if message.user_name.eq_ignore_ascii_case(&login) => {
-                    Some(message.clone())
-                }
-                _ => None,
-            })
-            .take(RECENT_LIMIT)
-            .collect();
-        messages.reverse();
-        messages
     }
 
     fn display_name(&self, cx: &App) -> String {
@@ -573,40 +592,17 @@ fn twitch_image(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn stamped_text(stamp: Option<String>, text: &str, stamp_color: gpui_kit::Hsla) -> StyledText {
-    let Some(stamp) = stamp else {
-        return StyledText::new(text.to_owned());
-    };
-    let combined = format!("{stamp}  {text}");
-    let highlight = HighlightStyle {
-        color: Some(stamp_color),
-        ..HighlightStyle::default()
-    };
-    StyledText::new(combined).with_highlights([(0..stamp.len(), highlight)])
-}
-
 impl Render for UserCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         self.frame.set_title(&self.display_name(cx), window);
         let config = self.session.read(cx).config().chat.user_card.clone();
-        let recent = if config.recent_messages_enabled {
-            self.recent_messages(cx)
-        } else {
-            Vec::new()
-        };
-        let clock = self
-            .session
-            .read(cx)
-            .config()
-            .chat
-            .message_timestamp_format
-            .for_messages(crate::clock::system(cx));
         let scroll = crate::ui::scroll::scroll_handle("card-body-scroll", window, cx);
-        let mut body = div()
+        let info = config.info_cards_enabled.then(|| self.render_info(cx));
+        let body = div()
             .id("card-body")
-            .flex_1()
             .min_h_0()
+            .when(!config.recent_messages_enabled, |body| body.flex_1())
             .overflow_y_scroll()
             .track_scroll(&scroll)
             .flex()
@@ -614,53 +610,11 @@ impl Render for UserCard {
             .gap_4()
             .px_4()
             .pt_3()
-            .pb_4();
-        if config.info_cards_enabled {
-            body = body.child(self.render_info(cx));
-        }
-        if config.recent_messages_enabled {
-            let mut list = div().flex_shrink_0().flex().flex_col().gap_1p5();
-            if recent.is_empty() {
-                list = list.child(
-                    div()
-                        .tw_text_xs()
-                        .text_color(palette.muted_foreground)
-                        .child("No recent messages in this channel."),
-                );
-            }
-            for message in &recent {
-                let stamp = clock.map(|clock| format_timestamp(message.received_at, clock));
-                list = list.child(
-                    div()
-                        .tw_rounded_lg()
-                        .bg(palette.muted.opacity(0.5))
-                        .px_2p5()
-                        .py_2()
-                        .tw_text_xs()
-                        .line_height(px(16.))
-                        .text_color(palette.popover_foreground)
-                        .when(message.deleted_at.is_some(), |this| {
-                            this.line_through().opacity(0.6)
-                        })
-                        .child(stamped_text(stamp, &message.text, palette.muted_foreground)),
-                );
-            }
-            body = body.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .tw_text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.muted_foreground)
-                            .child("RECENT MESSAGES"),
-                    )
-                    .child(list),
-            );
-        }
+            .pb_4()
+            .children(info);
+        let messages = config
+            .recent_messages_enabled
+            .then(|| self.render_messages(window, cx));
 
         self.frame
             .render(
@@ -680,7 +634,7 @@ impl Render for UserCard {
                 cx.listener(|card, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
-                        if card.menu.close(cx) {
+                        if card.menu.close(cx) || card.messages.close_menu(cx) {
                             cx.notify();
                         } else {
                             window.remove_window();
@@ -689,12 +643,16 @@ impl Render for UserCard {
                 }),
             )
             .child(self.render_header(cx))
-            .child(body.child(crate::ui::scroll::vertical_scrollbar(
-                "card-body-scrollbar",
-                &scroll,
-            )))
+            .when(config.info_cards_enabled || messages.is_none(), |card| {
+                card.child(body.child(crate::ui::scroll::vertical_scrollbar(
+                    "card-body-scrollbar",
+                    &scroll,
+                )))
+            })
+            .children(messages)
             .children(self.render_moderation(cx))
             .children(self.render_menu(window, cx))
+            .children(self.render_message_menu(window, cx))
     }
 }
 

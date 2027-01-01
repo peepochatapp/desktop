@@ -1509,6 +1509,215 @@ pub(crate) mod tests {
         assert_eq!(cx.windows(), vec![main]);
     }
 
+    fn push_lines(
+        session: &Entity<Session>,
+        lines: &[&str],
+        edit: impl Fn(&mut peepochat_model::ChatMessage),
+        cx: &mut TestAppContext,
+    ) {
+        let room = session.read_with(cx, |session, _| session.room("channel").unwrap());
+        let lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+        let messages =
+            peepochat_irc::recent::parse_recent_chat_messages(&lines, chrono::Utc::now());
+        room.update(cx, |room, cx| {
+            for mut message in messages {
+                edit(&mut message);
+                room.push_message(message.into(), None, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn find_bounds(
+        view: &mut VisualTestContext,
+        id: &'static str,
+    ) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        view.update(|window, _| {
+            gpui_kit::base::test_support::find(window, &[], &id.into()).map(|found| found.bounds())
+        })
+    }
+
+    fn open_active_card(
+        composer: &Entity<Composer>,
+        main: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> VisualTestContext {
+        open_card(composer, cx);
+        let mut card = VisualTestContext::from_window(secondary(cx, main), cx);
+        card.update(|window, _| window.activate_window());
+        card.run_until_parked();
+        card
+    }
+
+    #[gpui_kit::test]
+    fn user_card_messages_have_their_own_quick_actions(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        push_lines(
+            &session,
+            &["@id=bob1 :bob!bob@bob.tmi.twitch.tv PRIVMSG #channel :not alice"],
+            |_| {},
+            cx,
+        );
+        seed_chat(&session, "channel", cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.update_config(cx, |config| {
+                let mut config = config.clone();
+                let actions = &mut config.chat.message_quick_actions;
+                actions.copy_enabled = false;
+                actions.timeout_enabled = true;
+                actions.ban_enabled = true;
+                config
+            });
+        });
+        let pane = workspace.read_with(cx, |view, _| view.pane_for("channel").unwrap());
+        let composer = pane.read_with(cx, |pane, _| pane.composer().clone());
+        let mut card = open_active_card(&composer, main, cx);
+        assert!(find_bounds(&mut card, "card-message-bob1").is_none());
+        let list = find_bounds(&mut card, "card-messages").unwrap();
+        let hover = |card: &mut VisualTestContext, id: &'static str| {
+            card.simulate_mouse_move(gpui_kit::Point::default(), None, Modifiers::default());
+            card.run_until_parked();
+            let row = find_bounds(card, id).unwrap();
+            let position = gpui_kit::point(row.center().x, row.bottom() - gpui_kit::px(4.));
+            card.simulate_mouse_move(position, None, Modifiers::default());
+            card.run_until_parked();
+        };
+        let newest = find_bounds(&mut card, "card-message-ping99").unwrap();
+        assert!(newest.bottom() <= list.bottom() && newest.top() > list.top());
+        hover(&mut card, "card-message-ping99");
+        for (id, shown) in [
+            ("jump-ping99", true),
+            ("qa-copy-ping99", true),
+            ("qa-delete-ping99", false),
+            ("qa-reply-ping99", false),
+        ] {
+            assert_eq!(find_bounds(&mut card, id).is_some(), shown, "{id}");
+        }
+        click(&mut card, "qa-copy-ping99");
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some("hello number99")
+        );
+
+        session.update(cx, |session, cx| session.mock_broadcaster("channel", cx));
+        cx.run_until_parked();
+        hover(&mut card, "card-message-ping99");
+        for (id, shown) in [
+            ("qa-delete-ping99", true),
+            ("qa-timeout-ping99", false),
+            ("qa-ban-ping99", false),
+        ] {
+            assert_eq!(find_bounds(&mut card, id).is_some(), shown, "{id}");
+        }
+
+        click(&mut card, "card-pin");
+        hover(&mut card, "card-message-ping99");
+        click(&mut card, "jump-ping99");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position().map(|(id, _)| id), Some("ping99"))
+        });
+
+        push_lines(
+            &session,
+            &["@id=latest :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :newest"],
+            |_| {},
+            cx,
+        );
+        let latest = find_bounds(&mut card, "card-message-latest").unwrap();
+        assert!(latest.bottom() <= list.bottom() + gpui_kit::px(1.));
+
+        card.update(|window, _| window.activate_window());
+        card.run_until_parked();
+        click(&mut card, "card-pin");
+        hover(&mut card, "card-message-latest");
+        click(&mut card, "jump-latest");
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![main]);
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.jump_position().map(|(id, _)| id), Some("latest"))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn user_cards_shrink_when_sections_are_disabled(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        let composer = workspace.read_with(cx, |view, cx| {
+            view.pane_for("channel")
+                .unwrap()
+                .read(cx)
+                .composer()
+                .clone()
+        });
+        let height = |recent: bool, info: bool, cx: &mut TestAppContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.update_config(cx, |config| {
+                    let mut config = config.clone();
+                    config.chat.user_card.recent_messages_enabled = recent;
+                    config.chat.user_card.info_cards_enabled = info;
+                    config
+                });
+            });
+            let mut card = open_active_card(&composer, main, cx);
+            assert_eq!(find_bounds(&mut card, "card-messages").is_some(), recent);
+            card.update(|window, _| {
+                let height = window.viewport_size().height;
+                window.remove_window();
+                f32::from(height)
+            })
+        };
+        assert_eq!(height(true, true, cx), 660.);
+        assert_eq!(height(false, true, cx), 374.);
+        assert_eq!(height(false, false, cx), 280.);
+        session.update(cx, |session, cx| session.mock_broadcaster("channel", cx));
+        assert_eq!(height(false, true, cx), 457.);
+        assert_eq!(height(false, false, cx), 280.);
+    }
+
+    #[gpui_kit::test]
+    fn emote_cards_outlive_the_user_card_they_were_opened_from(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        let url = "https://example.invalid/emote.webp";
+        cx.update(|cx| {
+            crate::images::ImageStore::install_failed_for_tests(
+                &[url],
+                std::time::Instant::now(),
+                cx,
+            )
+        });
+        push_lines(
+            &session,
+            &["@id=example;emotes=25:0-4 :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :Kappa"],
+            |message| {
+                message.emotes[0].provider = peepochat_model::EmoteProvider::Bttv;
+                message.emotes[0].image = peepochat_model::EmoteImage::single(url);
+            },
+            cx,
+        );
+        let composer = workspace.read_with(cx, |view, cx| {
+            view.pane_for("channel")
+                .unwrap()
+                .read(cx)
+                .composer()
+                .clone()
+        });
+        let mut card = open_active_card(&composer, main, cx);
+        let user_card = secondary(cx, main);
+        let list = find_bounds(&mut card, "card-messages").unwrap();
+        let row = find_bounds(&mut card, "card-message-example").unwrap();
+        assert_eq!(row.top(), list.top());
+        click(&mut card, "emote-25-0");
+        cx.run_until_parked();
+        let _ = user_card.update(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        let emote_card = secondary(cx, main);
+        assert_ne!(emote_card, user_card);
+        let mut emote_card = VisualTestContext::from_window(emote_card, cx);
+        assert!(find_bounds(&mut emote_card, "emote-copy").is_some());
+    }
+
     #[gpui_kit::test]
     fn card_menu_dismissal_and_moderation_follow_current_permissions(cx: &mut TestAppContext) {
         let (_dir, main, workspace, session) = workspace(cx);
