@@ -13,7 +13,7 @@ use super::{SelectKind, Settings, patch_config, toggle};
 use crate::chat::row::lucide;
 use crate::player::PlayerProxyMode;
 use crate::session::NoticeLevel;
-use crate::theme::ActivePalette;
+use crate::theme::{ActivePalette, Palette};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant, button};
 use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::UiPrefs;
@@ -108,6 +108,46 @@ fn unfocused_quality_label(pref: Option<&str>) -> &str {
         .unwrap_or("360p")
 }
 
+fn engine_missing_banner(palette: &Palette) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .tw_rounded_lg()
+        .border_1()
+        .border_color(palette.destructive.opacity(0.45))
+        .bg(palette.destructive.opacity(0.08))
+        .px_4()
+        .py_3()
+        .child(
+            lucide("shield-alert")
+                .size(px(18.))
+                .text_color(palette.destructive),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .tw_text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child("libmpv library not found"),
+                )
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .tw_text_xs()
+                        .text_color(palette.muted_foreground)
+                        .child(
+                            "Install libmpv (or set PEEPOCHAT_LIBMPV_PATH) to enable native video playback.",
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 impl Settings {
     pub(super) fn commit_player_proxy_url(&mut self, cx: &mut Context<Self>) {
         let value = self.player_proxy_url.read(cx).value().trim().to_owned();
@@ -155,72 +195,6 @@ impl Settings {
         let palette = *cx.palette();
         let player_cfg = self.config(cx).player.clone();
         let prefs = UiPrefs::state(cx).player.clone();
-        let mpv = peepochat_media::availability();
-
-        let engine_banner = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .tw_rounded_lg()
-            .border_1()
-            .border_color(if mpv.available {
-                palette.border
-            } else {
-                palette.destructive.opacity(0.45)
-            })
-            .bg(if mpv.available {
-                palette.sidebar
-            } else {
-                palette.destructive.opacity(0.08)
-            })
-            .px_4()
-            .py_3()
-            .child(
-                lucide(if mpv.available { "play" } else { "shield-alert" })
-                    .size(px(18.))
-                    .text_color(if mpv.available {
-                        palette.primary
-                    } else {
-                        palette.destructive
-                    }),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .tw_text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.foreground)
-                            .child(if mpv.available {
-                                let ver = mpv
-                                    .api_version
-                                    .map(|(maj, min)| format!(" (API {maj}.{min})"))
-                                    .unwrap_or_default();
-                                let kind = if mpv.bundled { "Bundled" } else { "System" };
-                                format!("{kind} libmpv engine ready{ver}")
-                            } else {
-                                "libmpv library not found".to_owned()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .tw_text_xs()
-                            .text_color(palette.muted_foreground)
-                            .child(if mpv.available {
-                                format!(
-                                    "Loaded from {}. Hardware decoding and low-latency HLS prefetch are supported.",
-                                    mpv.source.as_deref().unwrap_or("system library")
-                                )
-                            } else {
-                                "Install libmpv (or set PEEPOCHAT_LIBMPV_PATH) to enable native video playback."
-                                    .to_owned()
-                            }),
-                    ),
-            )
-            .into_any_element();
 
         let watch_mode = (!prefs.open_in_popout).then_some(player_cfg.mode);
         let columns = if window.viewport_size().width < px(WATCH_SINGLE_ROW_MIN_WIDTH) {
@@ -439,8 +413,11 @@ impl Settings {
             );
         }
 
-        tab(vec![
-            engine_banner,
+        let mut sections = Vec::new();
+        if !peepochat_media::is_available() {
+            sections.push(engine_missing_banner(&palette));
+        }
+        sections.extend([
             section(
                 "Watch mode",
                 Some("Where streams open when you start watching."),
@@ -450,6 +427,7 @@ impl Settings {
             section("Playback", None, playback_group, cx),
             section("Quality", None, quality_group, cx),
             section("Stream Proxy & Ads", None, group(proxy_rows, cx), cx),
-        ])
+        ]);
+        tab(sections)
     }
 }
