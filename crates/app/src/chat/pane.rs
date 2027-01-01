@@ -25,6 +25,7 @@ use super::emote_card::{EmoteHandler, EmoteMenu};
 use super::emote_picker::{EmotePicker, EmotePickerEvent, PICKER_WIDTH};
 use super::highlights::PingMatcher;
 use super::link_menu::{LinkHandler, LinkMenu};
+use super::modes::ModesMenu;
 use super::presentation::{ChatMetrics, chat_font_family};
 use super::reply_tray::ReplyTray;
 use super::row::{
@@ -509,6 +510,7 @@ pub struct ChatPane {
     session: Entity<Session>,
     room: Entity<Room>,
     composer: Entity<Composer>,
+    modes: Entity<ModesMenu>,
     pub(crate) hint_keys: crate::shell::hints::HintKeys,
     list: ListState,
     jump: Option<(String, Task<()>)>,
@@ -561,6 +563,7 @@ impl ChatPane {
     ) -> Self {
         let composer =
             cx.new(|cx| Composer::new(login.clone(), room.clone(), session.clone(), window, cx));
+        let modes = cx.new(|cx| ModesMenu::new(login.clone(), room.clone(), session.clone(), cx));
         let list = ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW));
         list.set_follow_mode(FollowMode::Tail);
         track_follow_state(&list, cx.weak_entity(), |pane: &mut Self, following| {
@@ -570,6 +573,7 @@ impl ChatPane {
         });
         let subscriptions = vec![
             cx.observe(&room, |_, _, cx| cx.notify()),
+            cx.observe(&modes, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -605,6 +609,7 @@ impl ChatPane {
             session,
             room,
             composer,
+            modes,
             list,
             jump: None,
             entries: Vec::new(),
@@ -651,6 +656,11 @@ impl ChatPane {
         &self.composer
     }
 
+    #[cfg(test)]
+    pub(crate) fn modes(&self) -> &Entity<ModesMenu> {
+        &self.modes
+    }
+
     pub(crate) fn set_hint_keys(
         &mut self,
         keys: crate::shell::hints::HintKeys,
@@ -661,6 +671,8 @@ impl ChatPane {
             composer.hint_keys = keys;
             cx.notify();
         });
+        self.modes
+            .update(cx, |modes, cx| modes.set_hint_keys(keys, cx));
         cx.notify();
     }
 
@@ -1074,8 +1086,9 @@ impl ChatPane {
     }
 
     pub(crate) fn toggle_chat_modes(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.composer
-            .update(cx, |composer, cx| composer.toggle_modes_menu(cx));
+        self.menu.close(cx);
+        self.modes.update(cx, |modes, cx| modes.toggle(cx));
+        cx.notify();
     }
 
     fn channel<'a>(&self, cx: &'a App) -> Option<&'a peepochat_config::TwitchChannel> {
@@ -1514,6 +1527,9 @@ impl ChatPane {
                                     },
                                 )),
                         )
+                    })
+                    .when(self.modes.read(cx).is_visible(cx), |this| {
+                        this.child(self.modes.clone())
                     })
                     .child(
                         icon_button("pane-options", "ellipsis")

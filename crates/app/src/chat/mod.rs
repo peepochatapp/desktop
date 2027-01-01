@@ -7,6 +7,7 @@ pub mod highlights;
 pub mod hover_overlay;
 pub mod inline_flow;
 pub mod link_menu;
+pub(crate) mod modes;
 pub mod notice_banner;
 pub mod pane;
 pub mod presentation;

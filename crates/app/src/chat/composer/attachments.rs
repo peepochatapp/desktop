@@ -648,7 +648,6 @@ impl Composer {
         });
         self.notice = None;
         self.notice_task = None;
-        self.modes.close();
         self.banner_hovered = false;
         self.upload = Some(Upload {
             label,

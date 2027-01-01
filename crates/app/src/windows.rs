@@ -1077,9 +1077,20 @@ pub(crate) mod tests {
         for open in [true, false] {
             cx.simulate_keystrokes(main, "ctrl-m");
             right.read_with(cx, |pane, cx| {
-                assert_eq!(pane.composer().read(cx).modes_open(), open)
+                assert_eq!(pane.modes().read(cx).is_open(), open)
             });
         }
+        cx.simulate_keystrokes(main, "ctrl-m");
+        workspace.update(cx, |workspace, cx| {
+            workspace.update_config(cx, |config| {
+                let mut config = config.clone();
+                config.chat.chat_modes_visibility = peepochat_config::ChatModesVisibility::Hidden;
+                config
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "ctrl-m");
+        right.read_with(cx, |pane, cx| assert!(!pane.modes().read(cx).is_open()));
         cx.update(|cx| {
             hotkeys::save(
                 [

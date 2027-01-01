@@ -796,11 +796,17 @@ fn render_screenshots() {
     }
     cx.update(|cx| {
         if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
-            let composer = pane.read(cx).composer().clone();
-            composer.update(cx, |composer, cx| composer.open_modes_menu(cx));
+            let modes = pane.read(cx).modes().clone();
+            modes.update(cx, |modes, cx| modes.toggle(cx));
         }
     });
     capture(&mut cx, window, &output, "chat-modes-dark");
+    cx.update(|cx| {
+        if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
+            let modes = pane.read(cx).modes().clone();
+            modes.update(cx, |modes, cx| modes.toggle(cx));
+        }
+    });
     cx.update(|cx| {
         if let Some(pane) = workspace.read(cx).pane_for("pokimane") {
             let composer = pane.read(cx).composer().clone();

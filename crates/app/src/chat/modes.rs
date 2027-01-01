@@ -1,7 +1,7 @@
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, point, prelude::FluentBuilder, px,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, point, prelude::FluentBuilder, px,
 };
 use peepochat_config::ChatModesVisibility as ConfigVisibility;
 use peepochat_irc::modes::{
@@ -12,8 +12,9 @@ use peepochat_irc::modes::{
 use peepochat_model::ChatModes;
 use peepochat_twitch::helix::ChatSettingsUpdate;
 
-use super::Composer;
 use crate::chat::row::lucide;
+use crate::session::{Room, Session};
+use crate::shell::hints::HintKeys;
 use crate::theme::{ActivePalette, Palette, radius};
 use crate::ui::button::surface;
 use crate::ui::menu::{
@@ -53,7 +54,12 @@ struct OpenSelect {
     trigger: Bounds<Pixels>,
 }
 
-pub(super) struct ModesMenu {
+pub(crate) struct ModesMenu {
+    login: String,
+    room: Entity<Room>,
+    session: Entity<Session>,
+    hint_keys: HintKeys,
+    visible: bool,
     open: bool,
     pending: bool,
     preferred_followers: u64,
@@ -63,11 +69,26 @@ pub(super) struct ModesMenu {
     followers_trigger: TriggerBounds,
     slow_trigger: TriggerBounds,
     task: Option<Task<()>>,
+    _subscriptions: [Subscription; 2],
 }
 
-impl Default for ModesMenu {
-    fn default() -> Self {
+impl ModesMenu {
+    pub(super) fn new(
+        login: String,
+        room: Entity<Room>,
+        session: Entity<Session>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscriptions = [
+            cx.observe(&room, |this, _, cx| this.sync(cx)),
+            cx.observe(&session, |this, _, cx| this.sync(cx)),
+        ];
         Self {
+            login,
+            room,
+            session,
+            hint_keys: HintKeys::default(),
+            visible: false,
             open: false,
             pending: false,
             preferred_followers: DEFAULT_FOLLOWERS_ONLY_MINUTES,
@@ -77,12 +98,27 @@ impl Default for ModesMenu {
             followers_trigger: TriggerBounds::default(),
             slow_trigger: TriggerBounds::default(),
             task: None,
+            _subscriptions: subscriptions,
         }
     }
-}
 
-impl ModesMenu {
-    pub(super) fn close(&mut self) {
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let visible = self.is_visible(cx);
+        if !visible {
+            self.close();
+        }
+        if self.open || self.visible != visible {
+            self.visible = visible;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_hint_keys(&mut self, keys: HintKeys, cx: &mut Context<Self>) {
+        self.hint_keys = keys;
+        cx.notify();
+    }
+
+    fn close(&mut self) {
         self.open = false;
         self.select.clear();
     }
@@ -176,8 +212,8 @@ fn duration_settings(kind: DurationKind, value: u64) -> ChatSettingsUpdate {
     }
 }
 
-impl Composer {
-    pub(super) fn show_modes_button(&self, cx: &App) -> bool {
+impl ModesMenu {
+    pub(super) fn is_visible(&self, cx: &App) -> bool {
         let session = self.session.read(cx);
         should_show_chat_modes_menu(
             visibility(session.config().chat.chat_modes_visibility),
@@ -185,45 +221,39 @@ impl Composer {
         )
     }
 
-    fn modes_read_only(&self, cx: &App) -> bool {
+    fn read_only(&self, cx: &App) -> bool {
         !self.session.read(cx).can_manage_chat_modes(&self.login, cx)
             || self.room.read(cx).room_id.is_none()
     }
 
     #[cfg(test)]
-    pub(crate) fn modes_open(&self) -> bool {
-        self.modes.open
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
     }
 
-    #[cfg(test)]
-    pub(crate) fn open_modes_menu(&mut self, cx: &mut Context<Self>) {
-        self.modes.open = true;
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_modes_menu(&mut self, cx: &mut Context<Self>) {
-        if self.modes.open {
-            self.modes.close();
-        } else {
-            self.modes.open = true;
+    pub(crate) fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.close();
+        } else if self.is_visible(cx) {
+            self.open = true;
         }
         cx.notify();
     }
 
     fn apply_chat_settings(&mut self, settings: ChatSettingsUpdate, cx: &mut Context<Self>) {
-        if self.modes.pending || self.modes_read_only(cx) {
+        if self.pending || self.read_only(cx) {
             return;
         }
         let login = self.login.clone();
         let request = self.session.update(cx, |session, cx| {
             session.update_chat_settings(&login, settings, cx)
         });
-        self.modes.pending = true;
-        self.modes.task = Some(cx.spawn(async move |this, cx| {
+        self.pending = true;
+        self.task = Some(cx.spawn(async move |this, cx| {
             request.await;
             let _ = this.update(cx, |this, cx| {
-                this.modes.pending = false;
-                this.modes.task = None;
+                this.pending = false;
+                this.task = None;
                 cx.notify();
             });
         }));
@@ -235,8 +265,8 @@ impl Composer {
         let settings = toggle_settings(
             key,
             !mode_enabled(&modes, key),
-            followers_duration(&modes, self.modes.preferred_followers),
-            slow_duration(&modes, self.modes.preferred_slow),
+            followers_duration(&modes, self.preferred_followers),
+            slow_duration(&modes, self.preferred_slow),
         );
         self.apply_chat_settings(settings, cx);
     }
@@ -245,11 +275,11 @@ impl Composer {
         let modes = self.room.read(cx).modes;
         let active = match kind {
             DurationKind::Followers => {
-                self.modes.preferred_followers = value;
+                self.preferred_followers = value;
                 modes.followers_only
             }
             DurationKind::Slow => {
-                self.modes.preferred_slow = value;
+                self.preferred_slow = value;
                 modes.slow_mode
             }
         };
@@ -259,17 +289,13 @@ impl Composer {
         cx.notify();
     }
 
-    pub(super) fn render_modes_button(
-        &self,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let open = self.modes.open;
-        let trigger = self.modes.trigger.clone();
+    fn render_button(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.open;
+        let trigger = self.trigger.clone();
         surface("chat-modes-button")
             .map(|this| {
                 if open {
-                    this.colors(palette.accent, palette.accent)
+                    this.colors(palette.foreground.opacity(0.1), palette.accent)
                         .foreground(palette.foreground, palette.foreground)
                 } else {
                     this.colors(gpui_kit::transparent_black(), palette.accent)
@@ -277,16 +303,16 @@ impl Composer {
                 }
             })
             .relative()
-            .size(px(28.))
+            .size(px(24.))
             .flex()
             .items_center()
             .justify_center()
             .tw_rounded_md()
             .cursor_pointer()
             .app_tooltip(Tooltip::text("Chat modes"))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_modes_menu(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle(cx)))
             .child(capture_bounds(trigger))
-            .child(lucide("sword").size(px(16.)))
+            .child(lucide("sword").size(px(14.)))
             .children(
                 self.hint_keys
                     .badge(&crate::shell::hotkeys::ToggleChatModes, cx),
@@ -294,21 +320,17 @@ impl Composer {
             .into_any_element()
     }
 
-    pub(super) fn render_modes_popover(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.modes.open {
+    fn render_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.open {
             return None;
         }
-        if !self.show_modes_button(cx) {
-            self.modes.close();
-            return None;
-        }
-        let anchor = self.modes.trigger.get()?;
+        let anchor = self.trigger.get()?;
         let palette = *cx.palette();
         let modes = self.room.read(cx).modes;
-        let disabled = self.modes_read_only(cx) || self.modes.pending;
-        let followers = followers_duration(&modes, self.modes.preferred_followers);
-        let slow = slow_duration(&modes, self.modes.preferred_slow);
-        let trigger = self.modes.trigger.clone();
+        let disabled = self.read_only(cx) || self.pending;
+        let followers = followers_duration(&modes, self.preferred_followers);
+        let slow = slow_duration(&modes, self.preferred_slow);
+        let trigger = self.trigger.clone();
 
         let rows = MODE_ROWS.iter().map(|&(key, label)| {
             let checked = mode_enabled(&modes, key);
@@ -356,10 +378,10 @@ impl Composer {
             .shadow_md()
             .on_mouse_down_out(
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    if this.modes.select.is_open() || menu::contains(&trigger, event.position) {
+                    if this.select.is_open() || menu::contains(&trigger, event.position) {
                         return;
                     }
-                    this.modes.close();
+                    this.close();
                     cx.notify();
                 }),
             )
@@ -400,8 +422,8 @@ impl Composer {
             );
 
         Some(popover_at(
-            point(anchor.right(), anchor.top() - px(4.)),
-            Anchor::BottomRight,
+            point(anchor.right(), anchor.bottom() - px(2.)),
+            Anchor::TopRight,
             panel.into_any_element(),
         ))
     }
@@ -415,11 +437,7 @@ impl Composer {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = self
-            .modes
-            .select
-            .get()
-            .is_some_and(|select| select.kind == kind);
+        let open = self.select.get().is_some_and(|select| select.kind == kind);
         let trigger = surface(SharedString::from(format!("chat-modes-duration-{kind:?}")))
             .map(|this| {
                 let rest = if palette.is_dark {
@@ -449,21 +467,14 @@ impl Composer {
             .tw_text_sm()
             .text_color(palette.foreground)
             .relative()
-            .child(capture_select_bounds(
-                self.modes.select_trigger(kind).clone(),
-            ))
+            .child(capture_select_bounds(self.select_trigger(kind).clone()))
             .when(!disabled, |this| {
                 this.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this
-                            .modes
-                            .select
-                            .get()
-                            .is_some_and(|select| select.kind == kind)
-                        {
-                            this.modes.select.close(cx);
-                        } else if let Some(trigger) = this.modes.select_trigger(kind).get() {
-                            this.modes.select.open(OpenSelect { kind, trigger });
+                        if this.select.get().is_some_and(|select| select.kind == kind) {
+                            this.select.close(cx);
+                        } else if let Some(trigger) = this.select_trigger(kind).get() {
+                            this.select.open(OpenSelect { kind, trigger });
                         }
                         cx.notify();
                     }))
@@ -489,20 +500,16 @@ impl Composer {
             .into_any_element()
     }
 
-    pub(super) fn render_modes_select(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.modes.open {
+    fn render_select(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.open {
             return None;
         }
-        let (select, phase) = self.modes.select.visible(window, cx)?;
+        let (select, phase) = self.select.visible(window, cx)?;
         let kind = select.kind;
         let modes = self.room.read(cx).modes;
         let (current, options) = match kind {
             DurationKind::Followers => {
-                let current = followers_duration(&modes, self.modes.preferred_followers);
+                let current = followers_duration(&modes, self.preferred_followers);
                 (
                     current,
                     duration_options_with_current(
@@ -513,7 +520,7 @@ impl Composer {
                 )
             }
             DurationKind::Slow => {
-                let current = slow_duration(&modes, self.modes.preferred_slow);
+                let current = slow_duration(&modes, self.preferred_slow);
                 (
                     current,
                     duration_options_with_current(
@@ -529,7 +536,7 @@ impl Composer {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.modes.select.close(cx);
+                    this.select.close(cx);
                     cx.notify();
                 });
             }
@@ -548,6 +555,17 @@ impl Composer {
             ));
         }
         Some(select_at(select.trigger, menu, cx))
+    }
+}
+
+impl Render for ModesMenu {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.palette();
+        div()
+            .flex_shrink_0()
+            .child(self.render_button(&palette, cx))
+            .children(self.render_popover(cx))
+            .children(self.render_select(window, cx))
     }
 }
 

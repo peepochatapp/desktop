@@ -43,7 +43,6 @@ use crate::ui::text::{ShadcnRadius, TailwindText};
 use crate::ui_state::UiPrefs;
 
 mod attachments;
-mod modes;
 mod spelling;
 
 const MESSAGE_LIMIT: usize = 500;
@@ -90,7 +89,6 @@ pub struct Composer {
     banner_timer: Option<BannerTimer>,
     banner_hovered: bool,
     banner_ghost: Option<BannerGhost>,
-    modes: modes::ModesMenu,
     pub(super) hint_keys: crate::shell::hints::HintKeys,
     emote_trigger: TriggerBounds,
     colon: ColonState,
@@ -181,7 +179,6 @@ impl Composer {
             banner_timer: None,
             banner_hovered: false,
             banner_ghost: None,
-            modes: modes::ModesMenu::default(),
             hint_keys: Default::default(),
             emote_trigger: TriggerBounds::default(),
             colon: ColonState::default(),
@@ -243,7 +240,6 @@ impl Composer {
 
     #[cfg(test)]
     pub(crate) fn set_banner_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.modes.close();
         self.banner_hovered = hovered;
         cx.notify();
     }
@@ -1147,11 +1143,9 @@ impl Composer {
         } else {
             palette.background.opacity(0.4)
         };
-        let show_modes = self.show_modes_button(cx);
-        let modes_button = show_modes.then(|| self.render_modes_button(palette, cx));
         let show_attach = UiPrefs::state(cx).file_uploader.enabled && can_send;
         let attach_button = show_attach.then(|| self.render_attach_button(palette, cx));
-        let buttons = 1 + usize::from(show_modes) + usize::from(show_attach);
+        let buttons = 1 + usize::from(show_attach);
         div()
             .relative()
             .capture_action(cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)))
@@ -1189,7 +1183,6 @@ impl Composer {
                     .bottom_1()
                     .flex()
                     .items_center()
-                    .children(modes_button)
                     .children(attach_button)
                     .child(
                         surface("emote-picker-button")
@@ -1441,8 +1434,6 @@ impl Render for Composer {
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let suggestions = self.render_suggestions(window.scale_factor(), cx);
         let (banner, banner_presence) = self.render_banner(window, cx);
-        let modes_popover = self.render_modes_popover(cx);
-        let modes_select = self.render_modes_select(window, cx);
 
         let notice_sample = motion::presence(
             "composer-hint",
@@ -1485,60 +1476,54 @@ impl Render for Composer {
                     .child(notice.message.clone())
             });
 
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .children(modes_popover)
-            .children(modes_select)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_end()
-                    .gap_1()
-                    .p_2()
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .children(notice)
-                            .children(suggestions)
-                            .child(
-                                div()
-                                    .relative()
-                                    .mt(px(BANNER_OFFSET * banner_presence))
-                                    .children(banner)
-                                    .child(self.render_input_box(can_send, &palette, window, cx)),
-                            ),
-                    )
-                    .child({
-                        let enabled = can_send && has_text && self.upload.is_none();
-                        let hover = motion::hover("send-button", motion::colors(), window, cx);
-                        let brightness = if enabled {
-                            1. + 0.1 * hover.progress
-                        } else {
-                            1.
-                        };
-                        div()
-                            .id("send-button")
-                            .relative()
-                            .size(px(38.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(palette.shine_foreground)
-                            .on_hover(hover.listener())
-                            .when(!enabled, |this| this.opacity(0.5))
-                            .when(enabled, |this| {
-                                this.cursor_pointer().active(|style| style.top(px(1.)))
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                            .child(shine_surface(radius(10.), px(2.), brightness, &palette))
-                            .child(lucide("send-horizontal").size(px(16.)).relative())
-                    }),
-            )
+        div().flex_shrink_0().flex().flex_col().child(
+            div()
+                .relative()
+                .flex()
+                .items_end()
+                .gap_1()
+                .p_2()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .children(notice)
+                        .children(suggestions)
+                        .child(
+                            div()
+                                .relative()
+                                .mt(px(BANNER_OFFSET * banner_presence))
+                                .children(banner)
+                                .child(self.render_input_box(can_send, &palette, window, cx)),
+                        ),
+                )
+                .child({
+                    let enabled = can_send && has_text && self.upload.is_none();
+                    let hover = motion::hover("send-button", motion::colors(), window, cx);
+                    let brightness = if enabled {
+                        1. + 0.1 * hover.progress
+                    } else {
+                        1.
+                    };
+                    div()
+                        .id("send-button")
+                        .relative()
+                        .size(px(38.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette.shine_foreground)
+                        .on_hover(hover.listener())
+                        .when(!enabled, |this| this.opacity(0.5))
+                        .when(enabled, |this| {
+                            this.cursor_pointer().active(|style| style.top(px(1.)))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                        .child(shine_surface(radius(10.), px(2.), brightness, &palette))
+                        .child(lucide("send-horizontal").size(px(16.)).relative())
+                }),
+        )
     }
 }

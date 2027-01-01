@@ -536,21 +536,6 @@ impl Settings {
             .find(|(value, _)| *value == chat.chat_modes_visibility)
             .map(|(_, label)| *label)
             .unwrap_or_default();
-        let composer = group(
-            vec![select_row(
-                "Chat modes button",
-                None,
-                self.select_button(
-                    "settings-chat-modes-select",
-                    SelectKind::ChatModesVisibility,
-                    chat_modes_label,
-                    cx,
-                ),
-                cx,
-            )],
-            cx,
-        );
-
         let quick_actions_description = if can_delete || can_moderate {
             "Buttons shown when you hover a message. Drag to reorder them. Some actions only appear in chats you have permissions for."
         } else {
@@ -604,6 +589,17 @@ impl Settings {
 
         let header = group(
             vec![
+                select_row(
+                    "Chat modes button",
+                    None,
+                    self.select_button(
+                        "settings-chat-modes-select",
+                        SelectKind::ChatModesVisibility,
+                        chat_modes_label,
+                        cx,
+                    ),
+                    cx,
+                ),
                 SwitchRow::new(
                     "settings-header-viewers",
                     "View count",
@@ -766,7 +762,6 @@ impl Settings {
                 cx,
             ),
             section("Message content", None, content, cx),
-            section("Composer", None, composer, cx),
             section(
                 "Message quick actions",
                 Some(quick_actions_description),
@@ -781,7 +776,9 @@ impl Settings {
             ),
             section(
                 "Channel header",
-                Some("Details shown when you expand a channel header in chat."),
+                Some(
+                    "The chat modes button, and the stream details shown when you expand a channel header.",
+                ),
                 header,
                 cx,
             ),
