@@ -217,7 +217,10 @@ impl Composer {
             _ if !session.can_send() => format!("Connecting to #{}…", self.login),
             _ => self
                 .ban_block(cx)
-                .unwrap_or_else(|| format!("Message #{}", self.login)),
+                .unwrap_or_else(|| match session.account_label() {
+                    Some(name) => format!("Chat as {name}..."),
+                    None => "Send a message...".into(),
+                }),
         }
     }
 
@@ -290,6 +293,11 @@ impl Composer {
         self.reply = reply;
         cx.emit(ComposerEvent::ReplyChanged);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn applied_placeholder(&self) -> Option<&str> {
+        self.applied_placeholder.as_deref()
     }
 
     #[cfg(test)]

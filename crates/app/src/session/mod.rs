@@ -614,6 +614,16 @@ impl Session {
         self.config.twitch.account.as_ref()
     }
 
+    pub fn account_label(&self) -> Option<&str> {
+        self.account().map(|account| {
+            if account.display_name.is_empty() {
+                account.login.as_str()
+            } else {
+                account.display_name.as_str()
+            }
+        })
+    }
+
     pub fn self_login(&self) -> Option<&str> {
         self.account().map(|account| account.login.as_str())
     }

@@ -793,6 +793,30 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn composer_placeholder_follows_the_active_account(cx: &mut TestAppContext) {
+        let (_dir, main, workspace, session) = workspace(cx);
+        session.update(cx, |session, cx| {
+            session.mock_connection(cx);
+            session.mock_saved_accounts(&["first", "second"], cx);
+        });
+        let mut view = VisualTestContext::from_window(main, cx);
+        view.run_until_parked();
+        let placeholder = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                let pane = workspace.read(cx).pane_for("channel").unwrap();
+                let composer = pane.read(cx).composer().clone();
+                composer.read(cx).applied_placeholder().map(str::to_owned)
+            })
+        };
+        assert_eq!(placeholder(&mut view).as_deref(), Some("Chat as first..."));
+        session.update(cx, |session, cx| {
+            session.mock_saved_accounts(&["second"], cx)
+        });
+        view.run_until_parked();
+        assert_eq!(placeholder(&mut view).as_deref(), Some("Chat as second..."));
+    }
+
+    #[gpui_kit::test]
     fn notification_menu_marks_read_and_navigates_without_opening_a_window(
         cx: &mut TestAppContext,
     ) {
